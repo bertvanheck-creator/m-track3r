@@ -385,7 +385,10 @@ private:
         // layers engine (engine 5, 0.3.124): the oscillator layer's own phases (the wavetable layer keeps `phase` / `uph`), the sample layer's play position, filter 2
         double oph = 0.0, ouph[16] {}, smpPos = 0.0;
         bool smpDone = false;
-        float f2ic1[2] {}, f2ic2[2] {}, f2a1 = 0.0f, f2a2 = 0.0f, f2a3 = 0.0f, f2k = 1.0f;
+        float f2ic1[2] {}, f2ic2[2] {}, f2a1 = 0.0f, f2a2 = 0.0f, f2a3 = 0.0f, f2k = 1.0f;   // (unused since 0.3.263)
+        // the filters of the classic voice (engines 0-3, 5-7) since 0.3.263: the saturating models of the analog engine (AnalogSynth.h)
+        va::LadderK cLk; va::SvfK cKa, cK2;
+        va::LadderS cLad[2]; va::SvfS cA[2], cB[2], c2[2];
         int f2count = 0;
         va::VaState vs;                          // analog engine (engine 4): everything the voice remembers
         ovs::Half dec[2][2];                     // oversampling: the filters that bring the voice back down ([4x -> 2x, 2x -> 1x][left, right])

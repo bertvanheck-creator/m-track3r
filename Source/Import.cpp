@@ -542,7 +542,7 @@ bool importMadTracker (const juce::File& file, Song& song, juce::String& err)
             else candidates.add (file.getParentDirectory().getChildFile (ext));
             candidates.add (file.getSiblingFile (ext.fromLastOccurrenceOf ("/", false, false)));
             for (auto path : candidates)
-                if (path.existsAsFile() && tmp.loadSource (path.getFullPathName()))
+                if (pathMayBeOpened (path.getFullPathName()) && path.existsAsFile() && tmp.loadSource (path.getFullPathName()))   // (0.3.262: no other computer of the network)
                 {
                     s.buf = std::move (tmp.sample);
                     s.freq = (juce::uint32) tmp.sampleRate;

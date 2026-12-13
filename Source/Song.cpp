@@ -36,6 +36,14 @@ static juce::var pluginToVar (const PluginRef& p)
     return juce::var (o);
 }
 
+// A sample rate from a song file: a damaged one (0, negative, huge, not a number) is 44.1 kHz (0.3.262: an endless rate made the sampler read
+// outside the sample)
+static double sampleRateFromVar (const juce::var& v)
+{
+    const double r = (double) v;
+    return std::isfinite (r) && r >= 1000.0 && r <= 1536000.0 ? r : 44100.0;
+}
+
 static PluginRef pluginFromVar (const juce::var& v)
 {
     PluginRef p;
@@ -75,7 +83,18 @@ static void fxFromVar (const juce::var& v, EffectSlot* fx)
             resetSlot (fx[i], ty);
             fx[i].bypass = (bool) o["bypass"];
             if (auto* p = o["p"].getArray())
-                for (int k = 0; k < juce::jmin (kMaxFxParams, p->size()); ++k) fx[i].p[k] = (float) (double) (*p)[k];
+            {
+                // (0.3.262: inside the range of each setting - a damaged file could hand an effect a delay time or size it was never made for)
+                const auto& d = effectDef (fx[i].type);
+                for (int k = 0; k < juce::jmin (kMaxFxParams, p->size()); ++k)
+                {
+                    const double x = (double) (*p)[k];
+                    if (k < d.numParams && fx[i].type != kPluginFx)
+                        fx[i].p[k] = std::isfinite (x) ? (float) juce::jlimit ((double) d.params[k].min, (double) d.params[k].max, x) : d.params[k].def;
+                    else
+                        fx[i].p[k] = std::isfinite (x) ? (float) x : 0.0f;
+                }
+            }
             if (o.hasProperty ("plugin")) fx[i].plugin = pluginFromVar (o["plugin"]);
         }
 }
@@ -843,10 +862,11 @@ static std::shared_ptr<const std::vector<SampleZone>> zonesFromVar (const juce::
         z.root = juce::jlimit (0, 127, (int) e["r"]);
         z.keyLo = juce::jlimit (0, 127, (int) e["kl"]); z.keyHi = juce::jlimit (0, 127, (int) e["kh"]);
         z.velLo = juce::jlimit (0, 127, (int) e["vl"]); z.velHi = juce::jlimit (0, 127, (int) e["vh"]);
-        z.loopStart = (int) e["ls"]; z.loopEnd = (int) e["le"];
+        z.loopStart = juce::jmax (0, (int) e["ls"]); z.loopEnd = juce::jmax (0, (int) e["le"]);
         z.gain = juce::jlimit (0.0f, 64.0f, (float) (double) e["g"]);
-        z.tuneCents = (float) (double) e["t"];
-        z.sampleRate = (double) e["sr"] > 0.0 ? (double) e["sr"] : 44100.0;
+        const double tc = (double) e["t"];
+        z.tuneCents = std::isfinite (tc) ? (float) juce::jlimit (-9600.0, 9600.0, tc) : 0.0f;
+        z.sampleRate = sampleRateFromVar (e["sr"]);
         z.stereo = (int) e["st"] != 0;
         juce::MemoryBlock mb;
         if (! mb.fromBase64Encoding (e["flac"].toString()) || mb.getSize() == 0) continue;
@@ -1251,7 +1271,7 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
             in.envCurveD = o.hasProperty ("cd") ? juce::jlimit (-1.0f, 1.0f, (float) (double) o["cd"]) : 0.0f;
             in.envCurveR = o.hasProperty ("cr") ? juce::jlimit (-1.0f, 1.0f, (float) (double) o["cr"]) : 0.0f;
             in.gain = (float) (double) o["gain"];
-            in.rootNote = (int) o["root"];
+            in.rootNote = juce::jlimit (0, 127, (int) o["root"]);
             if (o.hasProperty ("ft"))
             {
                 auto f = [&] (const char* k, float& dst) { if (o.hasProperty (k)) dst = (float) (double) o[k]; };
@@ -1422,8 +1442,8 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
             in.keepLength = (int) o["kl"] != 0;
             if (o.hasProperty ("sbpm")) { in.sampleBpm = juce::jlimit (0.0f, 600.0f, (float) (double) o["sbpm"]); in.bpmSync = (int) o["bsync"] != 0; in.syncMode = juce::jlimit (0, 3, (int) o["smode"]); }
             if (o.hasProperty ("gm")) in.grainMs = juce::jlimit (10.0f, 200.0f, (float) (double) o["gm"]);
-            in.loopStart = (int) o["ls"];
-            in.loopEnd = (int) o["le"];
+            in.loopStart = juce::jmax (0, (int) o["ls"]);   // (0.3.262: never below 0 - the sampler read before the start of the sample)
+            in.loopEnd = juce::jmax (0, (int) o["le"]);
             in.loopMode = juce::jlimit (0, 2, (int) o["lm"]);
             in.loopXfade = juce::jlimit (0.0f, 1000.0f, (float) (double) o["lxf"]);
             in.loopInRel = (int) o["lrel"] != 0;
@@ -1435,7 +1455,7 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
             in.chokeGroup = juce::jlimit (0, 4, (int) o["chk"]);
             in.sliceRunOn = (int) o["sro"] != 0 ? 1 : 0;
             in.sliceFade = juce::jlimit (0.0f, 50.0f, (float) (double) o["sfd"]);
-            if (auto* sa = o["slices"].getArray()) for (auto& x : *sa) in.slices.push_back ((int) x);
+            if (auto* sa = o["slices"].getArray()) for (auto& x : *sa) if (in.slices.size() < 4096) in.slices.push_back (juce::jmax (0, (int) x));
             if (o.hasProperty ("pcm"))
             {
                 juce::MemoryBlock mb;
@@ -1447,12 +1467,12 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                 for (int c = 0; c < nc; ++c)
                     for (int k = 0; k < n; ++k)
                         in.sample.setSample (c, k, d[(size_t) k * (size_t) nc + (size_t) c] / 32768.0f);
-                in.sampleRate = (double) o["rate"] > 0.0 ? (double) o["rate"] : 44100.0;
+                in.sampleRate = sampleRateFromVar (o["rate"]);
             }
             if (o.hasProperty ("zsrc"))
             {
                 const juce::File zf (o["zsrc"].toString());
-                if (zf.existsAsFile())
+                if (pathMayBeOpened (o["zsrc"].toString()) && juce::File::isAbsolutePath (o["zsrc"].toString()) && zf.existsAsFile())
                 {
                     const int zp = (int) o["zpre"];
                     auto r = zf.getFileExtension().equalsIgnoreCase (".sfz") ? ms::loadSfz (zf) : ms::loadSf2 (zf, zp);
@@ -1465,6 +1485,10 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
             if (src.isNotEmpty() && (int) o["edited"] != 0 && in.sample.getNumSamples() > 0)
             {
                 in.source = src; in.sampleEdited = true;   // an edited sample: the audio comes from the song, not from the original file
+            }
+            else if (src.isNotEmpty() && ! pathMayBeOpened (src))
+            {
+                in.source = src;   // a sample on another computer of the network is not opened (see pathMayBeOpened); the path is kept so it saves again
             }
             else if (src.isNotEmpty())
             {
@@ -1489,7 +1513,12 @@ Pattern Song::patternFromVar (const juce::var& o)
             {
                 const int r = c[0], t = c[1];
                 if (r < 0 || r >= p.numRows || t < 0 || t >= kMaxTracks) continue;
-                p.at (r, t) = { (int) c[2], (int) c[3], (int) c[4], (char) (int) c[5], (int) c[6] };
+                // (0.3.262: every field inside what the program writes - note 0..127 / off / none, instrument 0..255 / none, volume 0..128 / none, effect value 0..255)
+                const int nt = (int) c[2], in = (int) c[3], vo = (int) c[4];
+                p.at (r, t) = { nt == kNoteOff ? kNoteOff : (nt >= 0 && nt <= 127 ? nt : kNone),
+                                in >= 0 && in < kMaxInstruments ? in : kNone,
+                                vo >= 0 ? juce::jmin (vo, 128) : kNone,
+                                (char) (int) c[5], juce::jlimit (0, 255, (int) c[6]) };
                 if (legacyFx) fxc::migrateLegacyCell (p.at (r, t));
                 if (c.size() > 8) { p.at (r, t).prob = juce::jlimit (0, 100, (int) c[7]); p.at (r, t).cond = juce::jlimit (0, kNumConds - 1, (int) c[8]); }
             }
@@ -1508,7 +1537,7 @@ Pattern Song::patternFromVar (const juce::var& o)
             {
                 ChordMark m;
                 m.row = juce::jlimit (0, p.numRows - 1, (int) c[0]); m.root = juce::jlimit (0, 11, (int) c[1]);
-                m.type = juce::jmax (0, (int) c[2]); m.bass = (int) c[3];
+                m.type = juce::jmax (0, (int) c[2]); m.bass = juce::jlimit (-1, 127, (int) c[3]);
                 p.chords.push_back (m);
             }
         return p;

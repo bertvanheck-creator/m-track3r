@@ -150,6 +150,36 @@ inline int rackIndex (int track) { return kRackBase - track; }
 constexpr int kOutAuto = -1;     // the track that plays the note
 constexpr int kOutMaster = -2;   // the master bus, past every track strip
 
+// Paths that a song file, an imported module or a co-op peer names (0.3.262). A path on another computer of the network (\\server\share\...)
+// is not opened by itself: only looking at such a path makes Windows log in to that computer with the user's account, which hands it a hash
+// of the user's password. A network path is only used when it is on the same server as the song file that was opened (a song kept on a NAS
+// with its samples next to it keeps working). The server of the file being opened is set with TrustedShare while it is read.
+inline bool isNetworkPath (const juce::String& p)
+{
+    const auto t = p.trim();
+    return t.startsWith ("\\\\") || t.startsWith ("//");
+}
+inline juce::String networkServer (const juce::String& p)   // "\\server\" (lower case) of a network path, "" for any other
+{
+    if (! isNetworkPath (p)) return {};
+    const auto host = p.trim().replaceCharacter ('/', '\\').substring (2).upToFirstOccurrenceOf ("\\", false, false).toLowerCase();
+    if (host.isEmpty() || host == "." || host == "?") return {};   // (\\.\ and \\?\ device paths are no server)
+    return "\\\\" + host + "\\";
+}
+inline juce::String& trustedNetworkServer() { thread_local juce::String s; return s; }   // (per thread: a song read elsewhere trusts nothing)
+struct TrustedShare
+{
+    explicit TrustedShare (const juce::File& opened) : old (trustedNetworkServer()) { trustedNetworkServer() = networkServer (opened.getFullPathName()); }
+    ~TrustedShare() { trustedNetworkServer() = old; }
+    juce::String old;
+};
+inline bool pathMayBeOpened (const juce::String& p)
+{
+    if (! isNetworkPath (p)) return true;
+    const auto& t = trustedNetworkServer();
+    return t.isNotEmpty() && networkServer (p) == t;
+}
+
 // A hosted VST3 plug-in: its PluginDescription (as XML), display name and last saved state.
 struct PluginRef
 {

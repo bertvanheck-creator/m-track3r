@@ -504,7 +504,7 @@ void Engine::startVoiceEx (int t, int ii, int note, float vol, char fx, int fxVa
         const int idx = note - in.rootNote;
         if (idx < 0 || idx >= (int) in.slices.size()) { v->active = false; return; }
         v->step = in.sampleRate / sr;
-        v->pos = v->startPos = (double) in.slices[(size_t) idx];
+        v->pos = v->startPos = (double) juce::jmax (0, in.slices[(size_t) idx]);
         v->endPos = idx + 1 < (int) in.slices.size() && in.sliceRunOn == 0 ? (double) in.slices[(size_t) idx + 1] : 0.0;   // (0.3.217: Runs on: no end)
     }
     else if (in.type == Instrument::Sampler && ! (in.zones && ! in.zones->empty()) && (in.smpStart > 0 || in.smpVelStart > 0.0f))   // (0.3.216) the start point, later for softer notes
@@ -966,6 +966,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
     const float driveGain = 1.0f + in.drive * 9.0f, driveNorm = 1.0f / std::tanh (driveGain);
     // more synth (0.3.48): filter drive / slope / morph, velocity, tone tilt, width, LFO fade-in
     const bool fdOn = in.fltDrive > 0.0f, slope24 = in.fltSlope != 0;
+    const bool ladder = slope24 && in.filtType == Instrument::LowPass;   // the 24 dB low-pass is a transistor ladder (0.3.263; before: two state-variable stages)
     const float fdG = 1.0f + in.fltDrive * 6.0f, fdN = 1.0f / std::tanh (fdG);
     const float mMorph = juce::jlimit (0.0f, 1.0f, in.fltMorph);
     const float mLp = mMorph < 0.5f ? 1.0f - 2.0f * mMorph : 0.0f, mBp = mMorph < 0.5f ? 2.0f * mMorph : 2.0f - 2.0f * mMorph, mHp = mMorph < 0.5f ? 0.0f : 2.0f * mMorph - 1.0f;
@@ -1988,29 +1989,33 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                     if (mmUse[ms::DstCut1]) octAll += mm[ms::DstCut1] * 4.0f;
                     const float fc = juce::jlimit (20.0f, fcMax, in.cutoff * std::exp2 (octAll));
                     v.wCut = fc;
-                    const float g = std::tan (MathConstants<float>::pi * fc / (float) vsr);
-                    v.fk = 2.0f - 1.95f * juce::jlimit (0.0f, 1.0f, in.reso + resoMod);
-                    v.fa1 = 1.0f / (1.0f + g * (g + v.fk)); v.fa2 = g * v.fa1; v.fa3 = g * v.fa2;
+                    const float rs = juce::jlimit (0.0f, 1.0f, in.reso + resoMod);
+                    const float push = 1.0f + 2.0f * in.fltDrive;   // (the filter drive also drives the filter circuit itself)
+                    if (ladder) v.cLk.setK (fc, (float) vsr, juce::jmin (3.98f, 4.0f * rs), 4, 0.75f, 0.1f * push);   // (the edge of self-oscillation is 4: the classic voice stays just below it)
+                    else v.cKa.setK (fc, (float) vsr, 2.0f - 1.95f * rs, 0.12f * push);
                 }
                 float* ch[2] = { &sL, &sR };
-                auto stage = [&] (float x, float& s1, float& s2) -> float   // one state-variable stage (12 dB per octave)
+                const float sc = ! ladder && (in.filtType == Instrument::BandPass || in.filtType == Instrument::Notch) ? v.cKa.k
+                               : in.filtType == Instrument::Morph ? 1.0f + mBp * (v.cKa.k - 1.0f) : 1.0f;   // the level inside the filter (see va::SvfS)
+                auto stage = [&] (float x, va::SvfS& f) -> float   // one state-variable stage (12 dB per octave)
                 {
-                    const float v3 = x - s2;
-                    const float v1 = v.fa1 * s1 + v.fa2 * v3;
-                    const float v2 = s2 + v.fa2 * s1 + v.fa3 * v3;
-                    s1 = 2.0f * v1 - s1;
-                    s2 = 2.0f * v2 - s2;
-                    return in.filtType == Instrument::LowPass ? v2 : in.filtType == Instrument::HighPass ? x - v.fk * v1 - v2
-                         : in.filtType == Instrument::Notch ? x - v.fk * v1
-                         : in.filtType == Instrument::Peak ? 2.0f * v2 - x + v.fk * v1
-                         : in.filtType == Instrument::Morph ? mLp * v2 + mBp * (v1 * v.fk) + mHp * (x - v.fk * v1 - v2) : v1 * v.fk;
+                    float lp, bp, hp;
+                    f.run (v.cKa, x, lp, bp, hp, sc);
+                    return in.filtType == Instrument::LowPass ? lp : in.filtType == Instrument::HighPass ? hp
+                         : in.filtType == Instrument::Notch ? x - bp
+                         : in.filtType == Instrument::Peak ? lp - hp
+                         : in.filtType == Instrument::Morph ? mLp * lp + mBp * bp + mHp * hp : bp;
                 };
                 for (int c = 0; c < 2; ++c)
                 {
                     float x = *ch[c];
                     if (fdOn) x = std::tanh (x * fdG) * fdN;
-                    x = stage (x, v.ic1[c], v.ic2[c]);
-                    if (slope24) x = stage (x, v.ic1b[c], v.ic2b[c]);
+                    if (ladder) x = v.cLad[c].process (v.cLk, x);
+                    else
+                    {
+                        x = stage (x, v.cA[c]);
+                        if (slope24) x = stage (x, v.cB[c]);
+                    }
                     *ch[c] = x;
                 }
             }
@@ -2027,17 +2032,16 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                         if (lfo2On && in.lfo2Target == 2) octAll += lfo2 * lfo2D * 3.0f;
                         if (mmUse[ms::DstCut2]) octAll += mm[ms::DstCut2] * 4.0f;
                         const float fc = juce::jlimit (20.0f, fcMax, in.f2Cut * std::exp2 (octAll));
-                        const float g = std::tan (MathConstants<float>::pi * fc / (float) vsr);
-                        v.f2k = 2.0f - 1.95f * juce::jlimit (0.0f, 1.0f, in.f2Reso + (mmUse[ms::DstReso2] ? mm[ms::DstReso2] * 0.5f : 0.0f));
-                        v.f2a1 = 1.0f / (1.0f + g * (g + v.f2k)); v.f2a2 = g * v.f2a1; v.f2a3 = g * v.f2a2;
+                        v.cK2.setK (fc, (float) vsr, 2.0f - 1.95f * juce::jlimit (0.0f, 1.0f, in.f2Reso + (mmUse[ms::DstReso2] ? mm[ms::DstReso2] * 0.5f : 0.0f)), 0.12f);
                     }
                     float* ch2[2] = { &x2L, &x2R };
+                    const bool band2 = in.f2Type == 3 || in.f2Type == 4;
                     for (int c = 0; c < 2; ++c)
                     {
-                        const float x = *ch2[c], v3 = x - v.f2ic2[c];
-                        const float v1 = v.f2a1 * v.f2ic1[c] + v.f2a2 * v3, v2 = v.f2ic2[c] + v.f2a2 * v.f2ic1[c] + v.f2a3 * v3;
-                        v.f2ic1[c] = 2.0f * v1 - v.f2ic1[c]; v.f2ic2[c] = 2.0f * v2 - v.f2ic2[c];
-                        *ch2[c] = in.f2Type == 1 ? v2 : in.f2Type == 2 ? x - v.f2k * v1 - v2 : in.f2Type == 3 ? v1 * v.f2k : x - v.f2k * v1;   // low-pass, high-pass, band-pass, notch
+                        const float x = *ch2[c];
+                        float lp, bp, hp;
+                        v.c2[c].run (v.cK2, x, lp, bp, hp, band2 ? v.cK2.k : 1.0f);
+                        *ch2[c] = in.f2Type == 1 ? lp : in.f2Type == 2 ? hp : in.f2Type == 3 ? bp : x - bp;   // low-pass, high-pass, band-pass, notch
                     }
                 }
                 if (in.f2Mode == 0) { sL = x2L + bdL; sR = x2R + bdR; }
@@ -2136,7 +2140,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
             const double bp = v.pos * sc;
             const int ip = (int) bp;
             // (0.3.216: a loop that ends at the last frame of the sample plays that frame too and goes on; before, the note stopped there)
-            if (ip >= blen || (ip + 1 >= blen && ! looping))
+            if (ip < 0 || ip >= blen || (ip + 1 >= blen && ! looping))   // (ip < 0, 0.3.262: a damaged loop or slice must not read before the sample)
             {
                 if (v.retrigTicks > 0 && v.gate)   // a retrigger (E9x, Rxy) is going: a short sample that has played out waits silently for the next hit of the row
                 {
@@ -3904,7 +3908,7 @@ void Engine::frozenTrigger (int ld, int pat, int row, int col, int note, int ins
     *v = FzVoice {};
     v->on = true;
     v->id = nextVoiceId++;
-    v->pos = (double) in.slices[(size_t) slice];
+    v->pos = (double) juce::jmax (0, in.slices[(size_t) slice]);
     v->end = slice + 1 < (int) in.slices.size() ? (double) in.slices[(size_t) slice + 1] : (double) in.sample.getNumSamples();
     v->step = (in.sampleRate > 0.0 ? in.sampleRate : 44100.0) / sr * ratio;
 }
@@ -3935,7 +3939,7 @@ void Engine::renderFrozen (int n)
             if (! v.on) continue;
             for (int i = 0; i < n; ++i)
             {
-                if (v.pos >= v.end || v.pos + 1.0 >= (double) len) { v.on = false; break; }
+                if (v.pos < 0.0 || v.pos >= v.end || v.pos + 1.0 >= (double) len) { v.on = false; break; }
                 const int k = (int) v.pos;
                 const float f = (float) (v.pos - k);
                 ol[i] += (a[k] + (a[k + 1] - a[k]) * f) * v.gain;

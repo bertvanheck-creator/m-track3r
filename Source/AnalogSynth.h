@@ -144,71 +144,107 @@ struct SyncSlave
 };
 
 //==============================================================================
-// Moog-style ladder: four (or three) one-pole low-pass stages with the feedback solved without a delay (zero-delay feedback, trapezoidal
-// integrators), so the cutoff and the resonance stay exact at every frequency and the resonance can run into self-oscillation. The input of the loop
-// is saturated, which is where the warmth and the way it limits itself when it sings come from.
+// tanh (x) / x, the same rational curve as fastTanh (1 at 0, 1/|x| from |x| = 3 on): the gain a saturating stage has at the level x
+inline float tanhDiv (float x)
+{
+    const float x2 = x * x;
+    if (x2 >= 9.0f) return 1.0f / std::sqrt (x2);
+    return (27.0f + x2) / (27.0f + 9.0f * x2);
+}
+
+// Transistor ladder (0.3.263): four (or three) one-pole low-pass stages, each one saturating like the transistor pair it models (the stage follows
+// tanh (input) - tanh (output), as in the analog circuit), the feedback around all of them solved without a delay. The saturations are linearised at
+// the state the stage is in (the "cheap" zero-delay method), so the cutoff and the resonance stay exact, the loop stays stable at every setting, and the
+// filter bends a loud signal and limits its own resonance the way the hardware does - instead of only the input being clipped, which flattened the
+// resonance (before 0.3.263). The signal enters at `drive` (the level of the circuit): the stages stay near their linear range for a normal signal,
+// a resonance peak or a driven input bends, and the loudest the filter can get is about 1 / drive. A very quiet noise, as in every real circuit, lets
+// the resonance start to sing by itself at the top of the knob.
 struct LadderK
 {
-    float G = 0.1f, k = 0.0f, comp = 1.0f;
+    float g = 0.1f, k = 0.0f, comp = 1.0f, drive = 0.5f;
     int poles = 4;
-    void set (float fc, float sr, float reso, int p)
+    // reso 0..1 of the analog engine: 4.0 (four poles) is the edge of self-oscillation; the last tenth of the knob goes past it
+    void set (float fc, float sr, float reso, int p, float drv = 0.2f)
     {
-        const float g = std::tan (kPi * std::min (fc, sr * 0.49f) / sr);
-        G = g / (1.0f + g);
-        poles = p;
-        const float rr = clampf (reso, 0.0f, 1.0f), kk = 4.0f * rr + 6.0f * std::max (0.0f, rr - 0.9f);   // 4.0 = the edge of self-oscillation; the last tenth of the knob goes past it
-        k = (p == 4 ? 1.0f : 2.0f) * kk;
-        comp = 1.0f + 0.5f * k * (p == 4 ? 1.0f : 0.5f);   // the pass band loses level as the resonance rises; give part of it back
+        const float rr = clampf (reso, 0.0f, 1.0f), kk = 4.0f * rr + 6.0f * std::max (0.0f, rr - 0.9f);
+        setK (fc, sr, (p == 4 ? 1.0f : 2.0f) * kk, p, 0.5f, drv);
+    }
+    // the raw feedback k, the bass that comes back (bassBack * k: the pass band loses level as the resonance rises), the level of the circuit
+    void setK (float fc, float sr, float kRaw, int p, float bassBack, float drv)
+    {
+        g = std::tan (kPi * std::min (fc, sr * 0.49f) / sr);
+        poles = p; k = kRaw; drive = drv;
+        comp = 1.0f + bassBack * k;
     }
 };
 struct LadderS
 {
-    float s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+    float s[4] {}, y = 0.0f;
+    uint32_t seed = 0x2545F491u;
     float process (const LadderK& c, float x)
     {
-        const float G = c.G, a = 1.0f - G;
-        float S, Gp;
-        if (c.poles == 4) { S = a * (G * G * G * s1 + G * G * s2 + G * s3 + s4); Gp = G * G * G * G; }
-        else { S = a * (G * G * s1 + G * s2 + s3); Gp = G * G * G; }
-        const float u = fastTanh ((x * c.comp - c.k * S) / (1.0f + c.k * Gp));
-        const float v1 = (u - s1) * G;  const float y1 = v1 + s1;  s1 = y1 + v1;
-        const float v2 = (y1 - s2) * G; const float y2 = v2 + s2;  s2 = y2 + v2;
-        const float v3 = (y2 - s3) * G; const float y3 = v3 + s3;  s3 = y3 + v3;
-        float y = y3;
-        if (c.poles == 4) { const float v4 = (y3 - s4) * G; y = v4 + s4; s4 = y + v4; }
-        if (! (y > -64.0f && y < 64.0f)) { s1 = s2 = s3 = s4 = 0.0f; return 0.0f; }   // never let a blown filter through (and NaN fails the test too)
-        return y;
+        seed = seed * 1664525u + 1013904223u;
+        const float noise = (float) (int32_t) seed * (1.0e-6f / 2147483648.0f);
+        const float in = x * c.drive * c.comp + noise;   // (the bass that comes back enters with the signal, as in the circuits that add it)
+        const float g = c.g, k = c.k;
+        const int np = c.poles;
+        // every stage: y_i = G_i * u_i + S_i, with the saturations taken at the level the stage is at now
+        float G[4], S[4];
+        float aIn = tanhDiv (in - k * y);
+        for (int i = 0; i < np; ++i)
+        {
+            const float aOut = tanhDiv (s[i]);
+            const float d = 1.0f / (1.0f + g * aOut);
+            G[i] = g * aIn * d; S[i] = s[i] * d;
+            aIn = aOut;   // (the next stage hears this one's output through the same transistor curve)
+        }
+        float Gt = G[0], St = S[0];
+        for (int i = 1; i < np; ++i) { Gt *= G[i]; St = St * G[i] + S[i]; }
+        const float yl = (Gt * in + St) / (1.0f + k * Gt);
+        float u = in - k * yl;
+        for (int i = 0; i < np; ++i)
+        {
+            const float yi = G[i] * u + S[i];
+            s[i] = 2.0f * yi - s[i];
+            u = yi;
+        }
+        y = u;
+        if (! (y > -16.0f && y < 16.0f)) { reset(); return 0.0f; }   // never let a blown filter through (and NaN fails the test too)
+        return y / c.drive;
     }
-    void reset() { s1 = s2 = s3 = s4 = 0.0f; }
+    void reset() { s[0] = s[1] = s[2] = s[3] = 0.0f; y = 0.0f; }
 };
 
-// State-variable filter (trapezoidal), 12 dB per octave: low-pass, band-pass, high-pass, notch from one structure. Resonance 0..1 maps the damping
-// from 2 (no peak) down to 0.025 (Q = 40): very resonant but not unstable. The band-pass state is soft-limited.
+// State-variable filter (0.3.263), 12 dB per octave: low-pass, band-pass, high-pass from one structure, its two integrators saturating like the OTAs
+// of an analog state-variable filter (linearised at their present level, solved without a delay). A loud signal and a tall resonance peak are rounded
+// off instead of growing without end. `scale` sets the level inside: 1 for the low and high pass, the damping k for the band modes (their peak then
+// sits at the input level, so a narrow band-pass is not lost in the saturation - before 0.3.263 it fell by 25 dB at a high resonance, and the notch
+// stopped notching). The analog engine maps resonance 0..1 to a damping of 2 (no peak) .. 0.025 (Q = 40).
 struct SvfK
 {
-    float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, k = 2.0f;
-    void set (float fc, float sr, float reso)
-    {
-        const float g = std::tan (kPi * std::min (fc, sr * 0.49f) / sr);
-        k = 2.0f * std::exp (-4.3820266f * clampf (reso, 0.0f, 1.0f));
-        a1 = 1.0f / (1.0f + g * (g + k)); a2 = g * a1; a3 = g * a2;
-    }
+    float g = 0.1f, k = 2.0f, drive = 0.15f;
+    void set (float fc, float sr, float reso, float drv = 0.15f) { setK (fc, sr, 2.0f * std::exp (-4.3820266f * clampf (reso, 0.0f, 1.0f)), drv); }
+    void setK (float fc, float sr, float kDamp, float drv) { g = std::tan (kPi * std::min (fc, sr * 0.49f) / sr); k = kDamp; drive = drv; }
 };
 struct SvfS
 {
-    float ic1 = 0.0f, ic2 = 0.0f;
-    void run (const SvfK& c, float x, float& lp, float& bp, float& hp)
+    float ic1 = 0.0f, ic2 = 0.0f, h = 0.0f;
+    // lp / bp / hp of x; bp is normalised (its peak is 1 at every resonance)
+    void run (const SvfK& c, float x, float& lp, float& bp, float& hp, float scale = 1.0f)
     {
-        const float v3 = x - ic2;
-        const float v1 = c.a1 * ic1 + c.a2 * v3;
-        const float v2 = ic2 + c.a2 * ic1 + c.a3 * v3;
-        const float v1s = v1 > 1.5f || v1 < -1.5f ? 1.5f * fastTanh (v1 * (1.0f / 1.5f)) : v1;
-        ic1 = 2.0f * v1s - ic1;
-        ic2 = 2.0f * v2 - ic2;
-        if (! (ic1 > -64.0f && ic1 < 64.0f && ic2 > -64.0f && ic2 < 64.0f)) { ic1 = ic2 = 0.0f; lp = bp = hp = 0.0f; return; }
-        lp = v2; bp = v1 * c.k; hp = x - c.k * v1 - v2;
+        const float sc = c.drive * scale, u = x * sc;
+        const float ga1 = c.g * tanhDiv (h), ga2 = c.g * tanhDiv (ic1);
+        const float hh = (u - (c.k + ga2) * ic1 - ic2) / (1.0f + ga1 * (c.k + ga2));
+        const float b = ga1 * hh + ic1;
+        const float l = ga2 * b + ic2;
+        ic1 = 2.0f * b - ic1;
+        ic2 = 2.0f * l - ic2;
+        h = hh;
+        if (! (ic1 > -64.0f && ic1 < 64.0f && ic2 > -64.0f && ic2 < 64.0f)) { reset(); lp = bp = hp = 0.0f; return; }
+        const float inv = 1.0f / sc;
+        lp = l * inv; bp = b * c.k * inv; hp = hh * inv;
     }
-    void reset() { ic1 = ic2 = 0.0f; }
+    void reset() { ic1 = ic2 = h = 0.0f; }
 };
 
 //==============================================================================

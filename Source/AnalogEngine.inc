@@ -237,8 +237,9 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
         const float fc = juce::jlimit (20.0f, fcMax, in.cutoff * std::exp2 (oct));
         v.wCut = fType < 6 ? fc : 0.0f;
         const float res = juce::jlimit (0.0f, 1.0f, in.reso + S.tolRes + resoMod);
-        if (fType == 0 || fType == 1) lk.set (fc, srf, res, fType == 0 ? 4 : 3);
-        else if (fType < 6) sk1.set (fc, srf, res);
+        const float push = 1.0f + 2.0f * in.fltDrive;   // (0.3.263: the filter drive also drives the filter circuit itself)
+        if (fType == 0 || fType == 1) lk.set (fc, srf, res, fType == 0 ? 4 : 3, 0.2f * push);
+        else if (fType < 6) sk1.set (fc, srf, res, 0.15f * push);
         if (f2Type > 0) sk2.set (juce::jlimit (20.0f, fcMax, fc * std::exp2 (in.vaFilt2Off)), srf, in.vaReso2);
 
         // chorus: three delay taps, each moved by its own slow modulator
@@ -347,13 +348,14 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
             else if (fType < 6)
             {
                 float lp, bp, hp;
-                S.f1[c].run (sk1, x, lp, bp, hp);
-                y = fType == 2 ? lp : fType == 3 ? hp : fType == 4 ? bp : lp + hp;   // 5: notch = low + high
+                const bool band = fType >= 4;   // (band-pass and notch: the level inside follows the damping, see SvfS)
+                S.f1[c].run (sk1, x, lp, bp, hp, band ? sk1.k : 1.0f);
+                y = fType == 2 ? lp : fType == 3 ? hp : fType == 4 ? bp : x - bp;   // 5: notch = what the band-pass leaves
             }
             if (f2Type > 0)
             {
                 float lp, bp, hp;
-                S.f2[c].run (sk2, f2Par ? x : y, lp, bp, hp);
+                S.f2[c].run (sk2, f2Par ? x : y, lp, bp, hp, f2Type == 3 ? sk2.k : 1.0f);
                 const float y2 = f2Type == 1 ? lp : f2Type == 2 ? hp : bp;
                 y = f2Par ? 0.7f * (y + y2) : y2;
             }

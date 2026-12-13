@@ -47,6 +47,7 @@ inline Result loadSfz (const juce::File& file)
     Result res;
     const auto text = file.loadFileAsString();
     if (text.isEmpty()) { res.error = "Could not read " + file.getFileName(); return res; }
+    const TrustedShare share (file);   // (0.3.262: its samples may be on the server the .sfz is on, not on any other computer of the network)
     auto zones = std::make_shared<std::vector<SampleZone>>();
     juce::StringPairArray ctl, grp, reg;
     juce::String defPath;
@@ -63,7 +64,7 @@ inline Result loadSfz (const juce::File& file)
         if (smp.isEmpty()) return;
         const auto path = (defPath + smp).replaceCharacter ('\\', '/');
         juce::File f = file.getParentDirectory().getChildFile (path);
-        if (! f.existsAsFile()) { ++failed; return; }
+        if (! pathMayBeOpened (f.getFullPathName()) || ! f.existsAsFile()) { ++failed; return; }
         auto key = f.getFullPathName();
         auto it = cache.find (key);
         if (it == cache.end())
@@ -253,9 +254,16 @@ inline Result loadSf2 (const juce::File& file, int presetIndex)
 
     const int pb0 = sf.presets[(size_t) presetIndex].bag, pb1 = sf.presets[(size_t) presetIndex + 1].bag;
     std::vector<Sf2::Gen> pGlobal;
-    for (int pb = pb0; pb < pb1 && pb + 1 < (int) sf.pbag.size(); ++pb)
+    // (0.3.262: the bag and generator numbers come from the file: a range that runs backwards or past the list is skipped - before, a damaged
+    // SoundFont ended the program)
+    auto gens = [] (const std::vector<Sf2::Gen>& all, const std::vector<int>& bags, int b)
     {
-        std::vector<Sf2::Gen> pg (sf.pgen.begin() + sf.pbag[(size_t) pb], sf.pgen.begin() + juce::jmin ((int) sf.pgen.size(), sf.pbag[(size_t) pb + 1]));
+        const int a = bags[(size_t) b], e = juce::jmin ((int) all.size(), bags[(size_t) b + 1]);
+        return a >= 0 && a < e ? std::vector<Sf2::Gen> (all.begin() + a, all.begin() + e) : std::vector<Sf2::Gen>();
+    };
+    for (int pb = juce::jmax (0, pb0); pb < pb1 && pb + 1 < (int) sf.pbag.size(); ++pb)
+    {
+        std::vector<Sf2::Gen> pg = gens (sf.pgen, sf.pbag, pb);
         int instId = -1; for (auto& g : pg) if (g.op == 41) instId = g.amt;
         if (instId < 0 || instId + 1 >= (int) sf.insts.size()) { if (pb == pb0) pGlobal = pg; continue; }
         int pkl = 0, pkh = 127, pvl = 0, pvh = 127;
@@ -263,9 +271,9 @@ inline Result loadSf2 (const juce::File& file, int presetIndex)
         int pTune = 0; for (auto& g : pg) if (g.op == 51) pTune += g.amt * 100; else if (g.op == 52) pTune += g.amt;
         const int ib0 = sf.insts[(size_t) instId].bag, ib1 = sf.insts[(size_t) instId + 1].bag;
         std::vector<Sf2::Gen> iGlobal;
-        for (int ib = ib0; ib < ib1 && ib + 1 < (int) sf.ibag.size(); ++ib)
+        for (int ib = juce::jmax (0, ib0); ib < ib1 && ib + 1 < (int) sf.ibag.size(); ++ib)
         {
-            std::vector<Sf2::Gen> ig (sf.igen.begin() + sf.ibag[(size_t) ib], sf.igen.begin() + juce::jmin ((int) sf.igen.size(), sf.ibag[(size_t) ib + 1]));
+            std::vector<Sf2::Gen> ig = gens (sf.igen, sf.ibag, ib);
             int sid = -1; for (auto& g : ig) if (g.op == 53) sid = g.amt;
             if (sid < 0 || sid >= (int) sf.smps.size()) { if (ib == ib0) iGlobal = ig; continue; }
             auto get = [&] (int op, int def) { int v = def; for (auto& g : iGlobal) if (g.op == op) v = g.amt; for (auto& g : ig) if (g.op == op) v = g.amt; return v; };

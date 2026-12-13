@@ -930,7 +930,14 @@ inline juce::String runAnalogPresetTests()
                 if (pk > worstPeak) { worstPeak = pk; worstP = i; }
                 const bool capped = pk > 0.55f || in.gain >= 1.49f || in.gain <= 0.0205f;
                 if (capped) ++nCapped;
-                if (db > 1.0f || (db < -1.0f && ! capped) || db < -9.0f) bad.add (nm + " loudness " + juce::String (db, 1) + " dB");
+                if (db > 1.0f || (db < -1.0f && ! capped) || db < -9.0f)
+                {
+                    // (what goes wrong: the same render again, and the gain the importer finds for this sound now)
+                    const auto x2 = vaRenderInst (in, vaTestNote (i), hold, total);
+                    bad.add (nm + " loudness " + juce::String (db, 1) + " dB (again " + juce::String (20.0f * std::log10 (juce::jmax (1.0e-9f, vaLoudest (x2) / kVaTargetRms)), 1)
+                             + " dB; gain " + juce::String (in.gain, 3) + ", importer now " + juce::String (vaImportRawGain (in, nm), 3) + "; filter " + juce::String (in.vaFilt) + " reso " + juce::String (in.reso, 2)
+                             + " cut " + juce::String (in.cutoff, 0) + " tol " + juce::String (in.vaTol, 2) + " drive " + juce::String (in.fltDrive, 2) + ")");
+                }
                 if (pk > 0.9f) bad.add (nm + " peak " + juce::String (pk, 2));
                 if (! vaFiniteBounded (x, 2.0f)) bad.add (nm + " not finite / too large");
                 if (tail > 0.0015f) bad.add (nm + " still sounds after the release (" + juce::String (tail, 4) + ")");
@@ -1935,9 +1942,9 @@ inline std::vector<Instrument> goldenInstruments()
 inline juce::String runEngineGoldenTest (bool listHashes)
 {
     // reference: the hash of (left, right) of every render (note 52 held 0.5 s, and note 76 held 0.4 s, 1.2 s in all)
-    static const juce::uint64 ref[] = { 0x13894bc96fcdf6c3ull, 0x22ea3065b3723feaull, 0x4db6d3c31d3d88f5ull, 0xb4e47e7d6be63f7ull, 0x9e06e7a7e5211481ull, 0xda6d0eee5420f4f9ull, 0xe15654479d6fc171ull, 0x86f173109b130fa3ull,
-                                        0xe48097eaa754d7fdull, 0x8e49c81e3472ff69ull, 0x69ed469f0c73fe5bull, 0xbd21d07c5fb187bfull, 0x125308f782b5195bull, 0x5138aa66bda44ea8ull, 0x70b008097403790aull, 0x27bfeb2b097f1b4eull,
-                                        0x2f9602b2325097fbull, 0x826b8e2b6cc5b273ull, 0xd674b26a82e572b7ull, 0x239d2f2b2ec9630cull, 0xdf92b37610b4ab44ull, 0xbc2580fb346bf8b7ull, 0x6f1271b4d31dc2f3ull, 0x89dbbcfb7c2b5763ull,
+    static const juce::uint64 ref[] = { 0x6f8aa30d960bf288ull, 0xb4715eba6f68df0ull, 0x4db6d3c31d3d88f5ull, 0xb4e47e7d6be63f7ull, 0x47d47647b860fc9dull, 0x2e549993b727a2a4ull, 0xe15654479d6fc171ull, 0x86f173109b130fa3ull,
+                                        0xe48097eaa754d7fdull, 0x8e49c81e3472ff69ull, 0xb6da46ac4a08d06full, 0x1aa1d4131e1e31a3ull, 0x125308f782b5195bull, 0x5138aa66bda44ea8ull, 0xcf2d6ce323dfc3feull, 0x27c22fde3b5a68e6ull,
+                                        0x2f9602b2325097fbull, 0x826b8e2b6cc5b273ull, 0x8b802a4151981c0ull, 0x8c0ff59284e48ab6ull, 0xda51779bdaa7ccc3ull, 0x9254c482e10524cull, 0x6f1271b4d31dc2f3ull, 0x89dbbcfb7c2b5763ull,
                                         0x279d194fe1c6799eull, 0x90939def7203c642ull, 0xb6684fffd35c5fddull, 0xefd451e8ff0f77ceull, 0 };   // (the last 0 only keeps the array from being empty)
     const auto list = goldenInstruments();
     juce::String line, hashes; int bad = 0, n = 0;
@@ -1955,7 +1962,7 @@ inline juce::String runEngineGoldenTest (bool listHashes)
             ++n;
         }
     const bool haveRef = true;
-    line << "engine golden: " << n << " renders of the classic, wavetable, granular and additive engines " << (haveRef ? juce::String (bad == 0 ? "are bit for bit what they were before the Layers engine" : "CHANGED (" + juce::String (bad) + ")") : juce::String ("(no reference yet)"))
+    line << "engine golden: " << n << " renders of the classic, wavetable, granular and additive engines " << (haveRef ? juce::String (bad == 0 ? "are bit for bit what they were with the analog filters of 0.3.263" : "CHANGED (" + juce::String (bad) + ")") : juce::String ("(no reference yet)"))
          << (bad != 0 ? "  FAIL" : "") << "\n";
     if (listHashes) line << "GOLDEN " << hashes << "\n";
     return line;

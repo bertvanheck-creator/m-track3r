@@ -66,13 +66,25 @@ inline int vaImportTestNote (const Instrument& in, const juce::String& name)
 // the gain that brings the preset to the target loudness (before the limits 0.02 .. 1.5: a silent preset gives 1000)
 inline float vaImportRawGain (Instrument in, const juce::String& name)
 {
-    in.gain = 0.25f;   // measured well below the master limiter, then scaled (the voice gain is linear)
+    // the voice gain is linear, but the master limiter after it is not: a very loud sound measured at the first gain is held back there and would come
+    // out too loud. So: measure, scale, and measure again at the new gain until it settles (0.3.263; as --syn-gain-gen does)
     const double hold = juce::jmax (1.5, (double) in.attack * 1.6 + 0.8);
-    const auto x = vaImportRender (in, vaImportTestNote (in, name), hold, hold + 1.0);
-    float r = 0.0f;
-    for (double t = 0.0; t + 0.1 < (double) x.size() / 44100.0; t += 0.025) r = juce::jmax (r, vaImportRms (x, t, t + 0.1));
-    float pk = 0.0f; for (float v : x) pk = juce::jmax (pk, std::abs (v));
-    return r <= 1.0e-6f ? 1000.0f : juce::jmin (0.25f * kVaTargetRms / r, pk > 1.0e-6f ? 0.25f * kVaPeakCap / pk : 1.5f);
+    float g = 0.25f;
+    for (int it = 0; it < 5; ++it)
+    {
+        const float used = juce::jlimit (0.02f, 1.5f, g);
+        in.gain = used;
+        const auto x = vaImportRender (in, vaImportTestNote (in, name), hold, hold + 1.0);
+        float r = 0.0f;
+        for (double t = 0.0; t + 0.1 < (double) x.size() / 44100.0; t += 0.025) r = juce::jmax (r, vaImportRms (x, t, t + 0.1));
+        float pk = 0.0f; for (float v : x) pk = juce::jmax (pk, std::abs (v));
+        if (r <= 1.0e-6f) return 1000.0f;
+        const float next = juce::jmin (used * kVaTargetRms / r, pk > 1.0e-6f ? used * kVaPeakCap / pk : 1.5f);
+        const bool settled = std::abs (next / used - 1.0f) < 0.01f || (used >= 1.5f && next >= 1.5f) || (used <= 0.02f && next <= 0.02f);
+        g = next;
+        if (settled) break;
+    }
+    return g;
 }
 
 // ---------------------------------------------------------------- the AN1x voice

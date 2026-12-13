@@ -402,7 +402,7 @@ private:
         mix ((juce::uint64) n); mix ((juce::uint64) nc); mix ((juce::uint64) in.sampleRate);
         if (n > 0 && nc > 0)
             for (int k = 0; k < 2048; ++k) mix ((juce::uint64) juce::roundToInt (in.sample.getSample (k % nc, (int) ((juce::int64) (n - 1) * k / 2047)) * 32767.0f) + 40000u);
-        if (Song::embedsZones (in)) mix ((juce::uint64) Song::zonesId (*in.zones));
+        if (in.zones != nullptr && ! in.zones->empty()) mix ((juce::uint64) Song::zonesId (*in.zones));   // (also a multisample from a file: it is sent as audio)
         return h;
     }
 
@@ -541,13 +541,25 @@ private:
             c.sampleFp = sampleFingerprint (in);
             c.v = Song::instrumentToVar (in, false);
             sanitisePluginVar (c.v, in);
+            zonesAsAudio (c.v, in, false);
             c.hash = hashVar (c.v) ^ (c.sampleFp * 31u);
             const bool sampleChanged = i >= (int) knownSampleFp.size() || knownSampleFp[(size_t) i] != c.sampleFp;
-            if (withPcm || (changedOnly && sampleChanged)) { c.v = Song::instrumentToVar (in, true, true); sanitisePluginVar (c.v, in); }
+            if (withPcm || (changedOnly && sampleChanged)) { c.v = Song::instrumentToVar (in, true, true); sanitisePluginVar (c.v, in); zonesAsAudio (c.v, in, true); }
             return c;
         }
         c.hash = hashVar (c.v);
         return c;
+    }
+
+    // A multisample loaded from a file of this machine (.sf2 / .sfz) goes out as its audio, like an embedded one, never as the file's path:
+    // peers do not open paths another player names (0.3.262; before, the path was sent and the peer loaded whatever file it named).
+    static void zonesAsAudio (juce::var& v, const Instrument& in, bool withPcm)
+    {
+        auto* o = v.getDynamicObject();
+        if (o == nullptr || ! o->hasProperty ("zsrc") || in.zones == nullptr || in.zones->empty()) return;
+        o->removeProperty ("zsrc"); o->removeProperty ("zpre");
+        o->setProperty ("zid", juce::String (Song::zonesId (*in.zones)));
+        if (withPcm) Song::addZones (*o, in);
     }
 
     // A hosted plug-in instrument is sent as its identity only (format, id, name, maker, version): never a file path of this machine.
@@ -714,6 +726,7 @@ private:
                 {
                     const auto src = io->getProperty ("source").toString();
                     if (src.isNotEmpty() && ! src.startsWith ("builtin:")) io->setProperty ("source", juce::String());
+                    io->removeProperty ("zsrc"); io->removeProperty ("zpre");   // (0.3.262: nor a SoundFont / SFZ file)
                 }
                 const int idx = key.substring (1).getIntValue();
                 instHasPcm[idx] = nv.value.hasProperty ("pcm");
@@ -755,7 +768,7 @@ private:
                 if (in.owner.isEmpty()) in.owner = sender;      // nobody was recorded as owner: the one who sent it added it
                 if (! instHasPcm[kv.first] && in.source.isEmpty() && in.type == Instrument::Sampler && in.sample.getNumSamples() == 0 && dst.sample.getNumSamples() > 0)
                 { in.sample = dst.sample; in.sampleRate = dst.sampleRate; }
-                if (instKeepsZones[kv.first] && ! in.zones) in.zones = dst.zones;
+                if (instKeepsZones[kv.first] && ! in.zones) { in.zones = dst.zones; in.zonesSource = dst.zonesSource; in.zonesPreset = dst.zonesPreset; }   // (ours, and still from our file)
                 dst = std::move (in);
             }
             if (meta.isObject())

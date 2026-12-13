@@ -7,6 +7,7 @@
 #include "ToolsTest.h"
 #include "ToolsStress.h"
 #include "AnalogTest.h"
+#include "FilterTest.h"
 #include "SessionTest.h"
 #include "Bench.h"
 #include "Mp3Writer.h"
@@ -1499,6 +1500,11 @@ MainComponent::MainComponent()
         const bool verbose = args.contains ("--verbose");
         juce::MessageManager::callAsync ([out, verbose] { out.replaceWithText (runGrooveAudit (verbose)); juce::JUCEApplication::quit(); });
     }
+    if (args.contains ("--filter-report")) // dev: how the synth filters answer sine probes, resonance, loud inputs and fast sweeps (0.3.263), written to the given file
+    {
+        const auto out = juce::File (argValue ("--filter-report"));
+        juce::MessageManager::callAsync ([out] { out.replaceWithText (runFilterReport()); juce::JUCEApplication::quit(); });
+    }
     if (args.contains ("--va-gain-gen")) // dev: writes the loudness gains of the analog presets (AnalogGains.inc)
     {
         const auto out = juce::File (argValue ("--va-gain-gen"));
@@ -1521,7 +1527,7 @@ MainComponent::MainComponent()
     if (args.contains ("--test-analog")) // dev: self-test of the analog engine and its presets, written to the given file
     {
         const auto out = juce::File (argValue ("--test-analog"));
-        juce::MessageManager::callAsync ([out] { out.replaceWithText (runAnalogTests()); juce::JUCEApplication::quit(); });
+        juce::MessageManager::callAsync ([out] { out.replaceWithText (runAnalogTests() + runFilterTests()); juce::JUCEApplication::quit(); });
     }
     if (args.contains ("--test-visuals")) // dev: the Visual synth: its drawing on this graphics card, its windows and the full screen (report and pictures in the given folder)
     {
@@ -1835,6 +1841,11 @@ MainComponent::MainComponent()
         const auto out = juce::File (argValue ("--shot-spectral"));
         juce::MessageManager::callAsync ([out] { shotSpectral (out); juce::JUCEApplication::quit(); });
     }
+    if (args.contains ("--test-security")) // dev: what a damaged or hostile song file / peer can and cannot make the program do (0.3.262; also part of --test-features)
+    {
+        const auto out = juce::File (argValue ("--test-security"));
+        juce::MessageManager::callAsync ([this, out] { out.replaceWithText (runSecurityTests()); juce::JUCEApplication::quit(); });
+    }
     if (args.contains ("--test-spectral")) // dev: self-test of the Spectral effect only (0.3.260; also part of --test-features)
     {
         const auto out = juce::File (argValue ("--test-spectral"));
@@ -2016,6 +2027,7 @@ MainComponent::MainComponent()
             text << runRollSelectTests();
             text << ftDemoSongs();
             text << ftSpectral();
+            text << runSecurityTests();
             const int pat = song.order[0];
             text << "pattern 0 rows " << song.patterns[(size_t) pat].numRows << " bpm " << song.bpm << " lpb " << song.lpb << " -> expected " << juce::String (song.patterns[(size_t) pat].numRows * 60.0 / song.bpm / song.lpb, 3) << " s\n";
             out.replaceWithText (text);
@@ -6353,6 +6365,7 @@ void MainComponent::loadFile (const juce::File& f)
     const auto ext = f.getFileExtension().toLowerCase();
     const bool imported = ext == ".xrns" || ext == ".mt2";
     {
+        const TrustedShare share (f);   // (network paths in the file only on the server the file itself is on)
         const juce::ScopedLock sl (song.lock);
         if (ext == ".xrns") ok = importRenoise (f, song, err);
         else if (ext == ".mt2") ok = importMadTracker (f, song, err);
@@ -6369,6 +6382,24 @@ void MainComponent::loadFile (const juce::File& f)
     if (Config::get().playAfterLoad) playSong();
     else if (engine.isPlaying()) engine.stop();   // opening a song never starts it unless "Play after loading" is on
     juce::Logger::writeToLog ("Opened " + f.getFullPathName() + (engine.isPlaying() ? " (playing)" : " (stopped)"));
+    {
+        // samples / multisamples the song names on another computer of the network were not opened (see pathMayBeOpened)
+        juce::StringArray blocked;
+        const TrustedShare share (f);
+        const juce::ScopedLock sl (song.lock);
+        auto add = [&] (const juce::String& p) { const auto s = networkServer (p); blocked.addIfNotAlreadyThere (s.isNotEmpty() ? s : p); };
+        for (const auto& in : song.instruments)
+        {
+            if (in.source.isNotEmpty() && in.sample.getNumSamples() == 0 && ! pathMayBeOpened (in.source)) add (in.source);
+            if (in.zonesSource.isNotEmpty() && in.zones == nullptr && ! pathMayBeOpened (in.zonesSource)) add (in.zonesSource);
+        }
+        if (! blocked.isEmpty())
+        {
+            const auto msg = "Not opened: samples this song keeps on another computer (" + blocked.joinIntoString (", ") + "). Open the song from that computer's share, or copy the samples here.";
+            statusLbl.setText (msg, juce::dontSendNotification);
+            juce::Logger::writeToLog (msg);
+        }
+    }
 }
 
 MainComponent::ExportOptions MainComponent::exportOptionsFromConfig()
@@ -6960,13 +6991,27 @@ static juce::File findVst2File (const juce::String& dllName, const juce::KnownPl
 bool MainComponent::resolveLocalPlugin (PluginRef& r)
 {
     if (! r.isSet()) return false;
-    if (! r.remote)
-    {
-        const auto f = pluginFilePath (r);
-        if (f.isNotEmpty() && juce::File::isAbsolutePath (f) && juce::File (f).exists()) return true;   // saved here: the path works
-    }
     const auto fmt = pluginFormatName (r), uid = pluginDescAttr (r, "uid");
     const auto nm = r.name.toLowerCase(), mk = pluginDescAttr (r, "manufacturer").toLowerCase();
+    if (! r.remote)
+    {
+        // The path saved in the song is used only when it is a plug-in of this computer's own plug-in list (the ones the plug-in scan found), the
+        // same plug-in (format and id or name): a song file can say anything, and before 0.3.262 any DLL it named (also on a network share) was
+        // loaded and run. The file system is not even looked at for the song's path; a plug-in that is not in the list is found by identity below.
+        juce::String saved;
+        if (auto x = juce::parseXML (r.desc)) saved = x->getStringAttribute ("file");
+        if (saved.isNotEmpty())
+            for (const auto& d : plugins.getList().getTypes())
+            {
+                if (! d.fileOrIdentifier.replaceCharacter ('/', '\\').equalsIgnoreCase (saved.replaceCharacter ('/', '\\'))) continue;
+                PluginRef cand; cand.desc = descToXml (d);
+                if (pluginFormatName (cand) != fmt) continue;
+                const bool same = (uid.isNotEmpty() && uid != "0" && pluginDescAttr (cand, "uid") == uid) || d.name.toLowerCase() == nm;
+                if (! same) continue;
+                r.desc = cand.desc;   // (the description of the list, not the song's)
+                return true;
+            }
+    }
     for (const auto& d : plugins.getList().getTypes())
     {
         PluginRef cand; cand.desc = descToXml (d);
@@ -6980,7 +7025,8 @@ bool MainComponent::resolveLocalPlugin (PluginRef& r)
     }
     // Imported from a MadTracker song: only the file name of the DLL is known. The plug-in need not be in the scanned list (it may not have been scanned yet).
     const auto dll = pluginDescAttr (r, "dll");
-    if (dll.isNotEmpty() && fmt == "VST2")
+    // (a bare file name only: no folders, no wildcards - it is matched as a pattern - and a .dll)
+    if (dll.isNotEmpty() && fmt == "VST2" && ! dll.containsAnyOf ("\\/:*?\"<>|") && dll.endsWithIgnoreCase (".dll"))
     {
         const auto file = findVst2File (dll, plugins.getList());
         if (file.existsAsFile())
@@ -7003,6 +7049,168 @@ bool MainComponent::resolveLocalPlugin (PluginRef& r)
     }
     r.remote = true;
     return false;
+}
+
+// 0.3.262: what a damaged or hostile song file, module, SoundFont or co-op peer can and cannot make the program do. Every line ends in ok or FAIL.
+juce::String MainComponent::runSecurityTests()
+{
+    juce::String log;
+    auto line = [&] (const juce::String& what, bool ok) { log << "security: " << what << (ok ? ": ok" : ":  FAIL") << "\n"; };
+
+    // ---- network paths: only on the server of the file being opened (\\?\ and \\.\ device paths never)
+    {
+        bool ok = pathMayBeOpened ("C:\\Samples\\kick.wav") && pathMayBeOpened ("builtin:kick") && pathMayBeOpened ("kick.wav")
+                  && ! pathMayBeOpened ("\\\\evil.invalid\\share\\kick.wav") && ! pathMayBeOpened ("//evil.invalid/share/kick.wav")
+                  && ! pathMayBeOpened ("\\\\?\\C:\\x.wav") && ! pathMayBeOpened ("\\\\.\\pipe\\x");
+        {
+            const TrustedShare share (juce::File ("\\\\nas.invalid\\music\\song.tkr"));
+            ok = ok && pathMayBeOpened ("\\\\NAS.invalid\\samples\\kick.wav") && pathMayBeOpened ("//nas.invalid/samples/kick.wav")
+                    && ! pathMayBeOpened ("\\\\evil.invalid\\share\\kick.wav") && ! pathMayBeOpened ("\\\\?\\C:\\x.wav");
+        }
+        ok = ok && ! pathMayBeOpened ("\\\\nas.invalid\\samples\\kick.wav");   // (the trust ends with the file)
+        line ("network paths only on the server of the opened file", ok);
+    }
+
+    // ---- a plug-in path in a song is never loaded unless it is a plug-in of this computer's own list
+    {
+        PluginRef r; r.name = "SecTest";
+        r.desc = "<PLUGIN name=\"SecTest\" descriptiveName=\"SecTest\" format=\"VST3\" manufacturer=\"Nobody\" version=\"1\" file=\"C:\\Windows\\System32\\version.dll\" uniqueId=\"1\" uid=\"5ec7e57\"/>";
+        PluginRef u = r; u.desc = u.desc.replace ("C:\\Windows\\System32\\version.dll", "\\\\evil.invalid\\share\\x.vst3");
+        PluginRef w; w.name = "SecTest"; w.desc = "<PLUGIN name=\"SecTest\" format=\"VST\" uid=\"5ec7e57\" dll=\"*\"/>";   // (an imported DLL name that is a wildcard)
+        PluginRef d2 = w; d2.desc = d2.desc.replace ("dll=\"*\"", "dll=\"..\\..\\evil.dll\"");
+        const bool refused = ! resolveLocalPlugin (r) && ! r.canLoad() && ! resolveLocalPlugin (u) && ! u.canLoad()
+                             && ! resolveLocalPlugin (w) && ! w.canLoad() && ! resolveLocalPlugin (d2) && ! d2.canLoad();
+        line ("a DLL path the song names (local, network, wildcard, folders) is not loaded", refused);
+        const auto& types = plugins.getList().getTypes();
+        if (types.isEmpty()) log << "security: a scanned plug-in still loads from its saved path: skipped (no plug-ins scanned here)\n";
+        else
+        {
+            PluginRef k; k.name = types[0].name; k.desc = descToXml (types[0]);
+            juce::String file; if (auto x = juce::parseXML (k.desc)) file = x->getStringAttribute ("file");
+            line ("a scanned plug-in still loads from its saved path", resolveLocalPlugin (k) && k.canLoad() && file == types[0].fileOrIdentifier);
+        }
+    }
+
+    // ---- damaged values in a song file are brought back inside their ranges, and such a song plays without reading outside its sample
+    {
+        Instrument src;
+        src.type = Instrument::Sampler; src.name = "damaged";
+        src.sample.setSize (1, 4000);
+        for (int i = 0; i < 4000; ++i) src.sample.setSample (0, i, 0.5f * std::sin ((float) i * 0.05f));
+        src.sampleRate = 44100.0; src.sampleEdited = true;
+        auto v = Song::instrumentToVar (src, true);
+        if (auto* o = v.getDynamicObject())
+        {
+            o->setProperty ("ls", -3000); o->setProperty ("le", 2000); o->setProperty ("lm", 0);
+            juce::Array<juce::var> sl; sl.add (-50000); sl.add (100); o->setProperty ("slices", sl);
+            o->setProperty ("rate", std::numeric_limits<double>::infinity());
+            o->setProperty ("root", 9999);
+        }
+        auto in = Song::instrumentFromVar (v);
+        const bool clamped = in.loopStart >= 0 && in.loopEnd >= 0 && ! in.slices.empty() && in.slices[0] >= 0 && in.sampleRate == 44100.0 && in.rootNote == 127;
+        line ("damaged loop / slices / rate / root of an instrument are clamped", clamped);
+
+        Pattern p (16);
+        juce::Array<juce::var> cells, cell;
+        cell.add (0); cell.add (0); cell.add (9999); cell.add (-7); cell.add (-50); cell.add ((int) 'C'); cell.add (99999);
+        cells.add (juce::var (cell));
+        auto pv = Song::patternToVar (p);
+        if (auto* o = pv.getDynamicObject()) o->setProperty ("cells", cells);
+        const auto q = Song::patternFromVar (pv);
+        const auto& c = q.at (0, 0);
+        line ("damaged note / instrument / volume / effect value of a cell are clamped", c.note == kNone && c.inst == kNone && c.vol == kNone && c.fxVal == 255);
+
+        auto sp = std::make_unique<Song>(); Song& s = *sp;
+        auto meta = s.metaToVar();
+        if (auto* o = meta.getDynamicObject())
+        {
+            juce::Array<juce::var> slots, pp;
+            auto* fx = new juce::DynamicObject();
+            fx->setProperty ("type", 9999);
+            pp.add (1.0e30); pp.add (std::numeric_limits<double>::quiet_NaN()); pp.add (-1.0e30);
+            fx->setProperty ("p", pp);
+            slots.add (juce::var (fx));
+            o->setProperty ("masterFx", slots);
+        }
+        s.applyMeta (meta);
+        const auto& def = effectDef (s.masterFx[0].type);
+        bool inRange = s.masterFx[0].type >= 0 && s.masterFx[0].type < kNumEffects;
+        for (int k = 0; k < def.numParams; ++k) inRange = inRange && std::isfinite (s.masterFx[0].p[k]) && s.masterFx[0].p[k] >= def.params[k].min && s.masterFx[0].p[k] <= def.params[k].max;
+        line ("a damaged effect type and settings are brought inside their ranges", inRange);
+
+        // play it: slices (key = slice) and a loop on the sampler, every note for a while
+        in.rootNote = 60;   // (slice k sits on key 60 + k)
+        s.instruments.clear(); s.instruments.push_back (in);
+        auto in2 = in; in2.slices.clear(); in2.loopStart = 0; in2.loopEnd = 3000; s.instruments.push_back (in2);
+        s.patterns.clear(); s.patterns.emplace_back (64); s.order = { 0 };
+        for (int r = 0; r < 64; r += 2)
+        {
+            auto& a = s.patterns[0].at (r, 0); a.note = 60 + (r / 2) % 2; a.inst = 0; a.vol = 100;
+            auto& b = s.patterns[0].at (r, 1); b.note = 40 + r; b.inst = 1; b.vol = 100;
+        }
+        s.numTracks = juce::jmax (2, s.numTracks);
+        const auto out = ftRender (s, 3.0);
+        bool finite = ! out.empty();
+        for (auto x : out) if (! std::isfinite (x) || std::abs (x) > 8.0f) { finite = false; break; }
+        line ("such a song plays (3 s) with sane output", finite);
+    }
+
+    // ---- a damaged SoundFont (bag numbers past the list or backwards) is refused instead of ending the program
+    {
+        auto chunk = [] (juce::MemoryOutputStream& m, const char* id, const juce::MemoryBlock& data)
+        {
+            m.write (id, 4); m.writeInt ((int) data.getSize()); m.write (data.getData(), data.getSize());
+            if (data.getSize() & 1) m.writeByte (0);
+        };
+        auto list = [&] (juce::MemoryOutputStream& m, const char* kind, const juce::MemoryBlock& inner)
+        {
+            juce::MemoryBlock b; b.append (kind, 4); b.append (inner.getData(), inner.getSize());
+            chunk (m, "LIST", b);
+        };
+        auto rec = [] (int bytes) { juce::MemoryBlock b; b.setSize ((size_t) bytes, true); return b; };
+        auto put16 = [] (juce::MemoryBlock& b, int at, int v) { b[at] = (char) (v & 255); b[at + 1] = (char) ((v >> 8) & 255); };
+        auto put32 = [] (juce::MemoryBlock& b, int at, juce::uint32 v) { for (int k = 0; k < 4; ++k) b[at + k] = (char) ((v >> (8 * k)) & 255); };
+        bool allRefused = true;
+        for (int variant = 0; variant < 2; ++variant)
+        {
+            juce::MemoryOutputStream pd;
+            juce::MemoryBlock phdr = rec (38 * 2); put16 (phdr, 24, 0); put16 (phdr, 38 + 24, 1);
+            juce::MemoryBlock pbag = rec (4 * 2); put16 (pbag, 0, variant == 0 ? 60000 : 0); put16 (pbag, 4, 1);
+            juce::MemoryBlock pgen = rec (4); put16 (pgen, 0, 41); put16 (pgen, 2, 0);                  // instrument 0
+            juce::MemoryBlock inst = rec (22 * 2); put16 (inst, 20, 0); put16 (inst, 22 + 20, 1);
+            juce::MemoryBlock ibag = rec (4 * 2); put16 (ibag, 0, variant == 1 ? 40000 : 0); put16 (ibag, 4, 0);
+            juce::MemoryBlock igen = rec (4); put16 (igen, 0, 53); put16 (igen, 2, 0);                  // sample 0
+            juce::MemoryBlock shdr = rec (46); put32 (shdr, 20, 0); put32 (shdr, 24, 100); put32 (shdr, 36, 44100); shdr[40] = 60;
+            chunk (pd, "phdr", phdr); chunk (pd, "pbag", pbag); chunk (pd, "pmod", rec (10)); chunk (pd, "pgen", pgen);
+            chunk (pd, "inst", inst); chunk (pd, "ibag", ibag); chunk (pd, "imod", rec (10)); chunk (pd, "igen", igen); chunk (pd, "shdr", shdr);
+            juce::MemoryOutputStream sd; chunk (sd, "smpl", rec (400));
+            juce::MemoryOutputStream body; body.write ("sfbk", 4);
+            list (body, "sdta", sd.getMemoryBlock()); list (body, "pdta", pd.getMemoryBlock());
+            juce::MemoryOutputStream file; file.write ("RIFF", 4); file.writeInt ((int) body.getDataSize()); file.write (body.getData(), body.getDataSize());
+            const auto f = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mtrack3r-security-" + juce::String (variant) + ".sf2");
+            f.replaceWithData (file.getData(), file.getDataSize());
+            const auto res = ms::loadSf2 (f, 0);
+            allRefused = allRefused && res.zones == nullptr;
+            f.deleteFile();
+        }
+        line ("a SoundFont with damaged bag numbers is refused (no crash)", allRefused);
+    }
+
+    // ---- co-op: a peer cannot make this computer open a SoundFont / SFZ or sample file by its path
+    {
+        auto sp = std::make_unique<Song>(); Song& s = *sp;
+        s.instruments.push_back (Instrument {});
+        CoopSession co (s);
+        auto* io = new juce::DynamicObject();
+        io->setProperty ("name", "peer"); io->setProperty ("type", (int) Instrument::Sampler);
+        io->setProperty ("zsrc", "C:\\Windows\\Fonts\\arial.sfz"); io->setProperty ("source", "C:\\Windows\\Media\\tada.wav");
+        auto* comps = new juce::DynamicObject(); comps->setProperty ("i0", juce::var (io));
+        auto* m = new juce::DynamicObject(); m->setProperty ("t", "patch"); m->setProperty ("comps", juce::var (comps)); m->setProperty ("np", 1); m->setProperty ("ni", 1); m->setProperty ("from", 1);
+        co.testApplyPatch (juce::var (m));
+        const auto& got = s.instruments[0];
+        line ("a peer's file paths (sample, SoundFont) are not opened", got.zonesSource.isEmpty() && got.zones == nullptr && got.source.isEmpty() && got.sample.getNumSamples() == 0);
+    }
+    return log;
 }
 
 // After a change from a peer: plug-in instruments that are installed here get loaded (with the owner's saved sound), the others stay

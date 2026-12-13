@@ -340,6 +340,7 @@ private:
     juce::String runChordRecordTests();   // (--test-features)
     juce::String runTempoModTests();      // (--test-features)
     juce::String runRollSelectTests();    // (--test-features)
+    juce::String runSecurityTests();      // (--test-features, --test-security; 0.3.262)
     AutomationView autoView { song, grid, engine };
     LaneView laneView { song, engine, grid };   // the song from left to right, one lane per track
     SessionView sessionView { song, engine, grid };   // clips and scenes, launched live
