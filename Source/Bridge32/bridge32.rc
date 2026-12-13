@@ -1,0 +1,31 @@
+// Version resource of M-Track3r-Bridge32.exe (0.3.134). build_bridge.bat passes the numbers of version.txt: /dV_MAJ= /dV_MIN= /dV_PAT=
+// (keep the company name the same as APP_COMPANY in CMakeLists.txt)
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     V_MAJ,V_MIN,V_PAT,0
+PRODUCTVERSION  V_MAJ,V_MIN,V_PAT,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904E4"
+    BEGIN
+      VALUE "CompanyName",      "M-Track3r\0"
+      VALUE "FileDescription",  "M-Track3r 32-bit plug-in host (VST2 bridge)\0"
+      VALUE "InternalName",     "M-Track3r-Bridge32\0"
+      VALUE "LegalCopyright",   "Copyright (c) M-Track3r\0"
+      VALUE "OriginalFilename", "M-Track3r-Bridge32.exe\0"
+      VALUE "ProductName",      "M-Track3r\0"
+    END
+  END
+
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1252
+  END
+END

@@ -1,0 +1,42 @@
+[Version]
+Class=IEXPRESS
+SEDVersion=3
+[Options]
+PackagePurpose=InstallApp
+ShowInstallProgramWindow=0
+HideExtractAnimation=1
+UseLongFileName=1
+InsideCompressed=0
+CAB_FixedSize=0
+CAB_ResvCodeSigning=0
+RebootMode=N
+InstallPrompt=%InstallPrompt%
+DisplayLicense=
+FinishMessage=
+TargetName=C:\Users\bertv\Desktop\claude\tracker-daw\M-Track3r-0.3.133-Setup.exe
+FriendlyName=M-Track3r setup
+AppLaunched=%AppLaunched%
+PostInstallCmd=<None>
+AdminQuietInstCmd=
+UserQuietInstCmd=
+SourceFiles=SourceFiles
+[Strings]
+InstallPrompt=Install M-Track3r 0.3.133 for the current user?
+AppLaunched=powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File install.ps1
+FILE0="M-Track3r.exe"
+FILE1="install.ps1"
+FILE2="uninstall.ps1"
+FILE3="README.txt"
+FILE4="steam_api64.dll"
+FILE5="M-Track3r-Bridge32.exe"
+FILE6="manual.html"
+[SourceFiles]
+SourceFiles0=C:\Users\bertv\Desktop\claude\tracker-daw\installer\stage\
+[SourceFiles0]
+%FILE0%=
+%FILE1%=
+%FILE2%=
+%FILE3%=
+%FILE4%=
+%FILE5%=
+%FILE6%=

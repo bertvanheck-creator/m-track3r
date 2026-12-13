@@ -1,0 +1,12 @@
+# The Linux libraries JUCE asks pkg-config for, taken from linux/toolchain/sysroot (made by fetch_sysroot.py): there is no pkg-config on Windows
+set(_inc "${MT_SYSROOT}/usr/include")
+set(_lib "${MT_SYSROOT}/usr/lib/x86_64-linux-gnu")
+function(mt_dep module)
+    add_library(juce::pkgconfig_${module}_LINUX_DEPS INTERFACE IMPORTED GLOBAL)
+    set_target_properties(juce::pkgconfig_${module}_LINUX_DEPS PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_inc};${_inc}/freetype2" INTERFACE_LINK_LIBRARIES "${ARGN}")
+endfunction()
+mt_dep(juce_audio_devices "${_lib}/libasound.so.2")
+mt_dep(juce_graphics "${_lib}/libfreetype.so.6" "${_lib}/libfontconfig.so.1")
+mt_dep(juce_opengl "${_lib}/libGL.so.1")
+mt_dep(JUCE_CURL)      # (not used: JUCE_USE_CURL=0)
+mt_dep(JUCE_BROWSER)   # (not used: JUCE_WEB_BROWSER=0)

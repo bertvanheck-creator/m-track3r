@@ -1,0 +1,35 @@
+# Only what is needed to build M-Track3r is kept in git: everything is ignored, then the source folders are let back in.
+/*
+!/.gitignore
+!/CMakeLists.txt
+!/version.txt
+!/build.bat
+!/build_bridge.bat
+!/release-notes-*.md
+!/Source/
+!/cmake/
+!/assets/
+!/installer/
+!/linux/
+!/mac/
+!/tools/
+!/manual/
+
+# The Zig toolchain and Linux sysroot (2 GB): linux/fetch_sysroot.py and build_linux.bat fetch them again
+/linux/toolchain/
+# What build_installer.ps1 copies together
+/installer/stage/
+# The pictures of the manual are made by M-Track3r.exe --manual-shots manual\img
+/manual/img/
+
+# Licensed third-party SDKs that may not be redistributed (see README: get them yourself)
+/third_party/
+
+# Never in git
+*.pfx
+*.p12
+*.pem
+*.key
+.env
+__pycache__/
+*.pyc
