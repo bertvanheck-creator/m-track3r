@@ -39,8 +39,8 @@ public:
         toArrBtn.setTooltip ("Write the recorded performance as new slots at the end of the song (notes and note commands; automation curves are not copied)");
         undoBtn.setTooltip ("Undo the last change to the clips or scenes (Ctrl+Z)");
         redoBtn.setTooltip ("Redo (Ctrl+Y)");
-        undoBtn.onClick = [this] { undo(); };
-        redoBtn.onClick = [this] { redo(); };
+        undoBtn.onClick = [this] { if (! undoorder::mine (this, false)) { info = "The tracks were changed since: Ctrl+Z takes that back first"; repaint(); return; } undo(); };
+        redoBtn.onClick = [this] { if (! undoorder::mine (this, true)) { info = "The tracks were changed since: Ctrl+Y brings that back first"; repaint(); return; } redo(); };
         stopBtn.onClick = [this] { engine.stop(); repaint(); };
         stopAllBtn.onClick = [this] { engine.stopAllClips(); };
         addSceneBtn.onClick = [this] { addScene (-1); };
@@ -70,17 +70,19 @@ public:
     struct UndoStep { std::vector<Scene> scenes; std::vector<int> order; int quant = 2; int numPatterns = 0; std::vector<std::pair<int, Pattern>> pats; };
     bool canUndo() const { return ! undoStack.empty(); }
     bool canRedo() const { return ! redoStack.empty(); }
-    void undo() { stepUndo (undoStack, redoStack); }
-    void redo() { stepUndo (redoStack, undoStack); }
+    void undo() { if (! undoorder::mine (this, false)) return; if (! undoStack.empty()) undoorder::undone (this); stepUndo (undoStack, redoStack); }
+    void redo() { if (! undoorder::mine (this, true)) return; if (! redoStack.empty()) undoorder::redone (this); stepUndo (redoStack, undoStack); }
     // call BEFORE an edit; pats = the patterns the edit changes (patterns it appends are dropped on undo by themselves)
     void pushUndo (const std::vector<int>& pats)
     {
-        undoStack.push_back (snapshot (pats, false));
+        undoStack.push_back (snapshot (pats, false)); undoorder::note (this);
         if (undoStack.size() > 40) undoStack.erase (undoStack.begin());
         redoStack.clear();
         refreshUndoButtons();
     }
-    void dropLastUndo() { if (! undoStack.empty()) undoStack.pop_back(); refreshUndoButtons(); }
+    void clearUndo() { undoStack.clear(); redoStack.clear(); refreshUndoButtons(); }
+    void tracksMoved (const TrackRemap& r) { const int t = r.place (selTrack); selTrack = t == TrackRemap::kLost ? -1 : t; if (isShowing()) refresh(); }
+    void dropLastUndo() { if (! undoStack.empty()) { undoStack.pop_back(); undoorder::forget (this); } refreshUndoButtons(); }
 
     // (built-in checks)
     void testPush (const std::vector<int>& p) { pushUndo (p); }

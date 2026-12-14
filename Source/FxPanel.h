@@ -138,15 +138,20 @@ public:
     std::function<float (int)> get;                  // the value of parameter n
     std::function<void (int, float)> set;
     std::function<void (int)> automate;
+    std::function<void (juce::PopupMenu&, int k, int id)> learnAdd; std::function<bool (int result, int id, int k)> learnPick;   // (0.3.266) MIDI learn
     std::function<bool()> getBypass;
     std::function<void (bool)> setBypass;
     std::function<const FxScope*()> scope;           // what the effect hears and does (may be missing: then the example)
     std::function<float()> bpm;
     std::function<const HalfScope*()> halfScope;     // the same for DividedTime (compact panel only)
     std::function<void()> chooseType;                // compact panel: a click on the name (or on an empty slot)
+    std::function<juce::String()> extraText;         // the button row of Compress, Gate (side chain) and Convolver (own file): what is chosen
+    std::function<void()> extraClick;
+    std::function<ImpulseRef()> impulse;             // Convolver: the impulse response of the slot (for the picture)
+    static bool hasExtra (int type) { return type == 6 || type == 11 || type == 13; }
     juce::String slotName, headerTip;                // compact panel: "FX 1" and the tooltip of the name
 
-    enum class Kind { Knob, Chips, Toggle };
+    enum class Kind { Knob, Chips, Toggle, Extra };   // (Extra, 0.3.264: a button with a text: the side chain, the impulse response)
     struct Control
     {
         int prm = 0; Kind kind = Kind::Knob;
@@ -205,7 +210,7 @@ public:
         if (type == kFxHalftime && k == 1) v = v > 0.58f ? 2.0f / 3.0f : v > 0.375f ? 0.5f : 0.25f;
         if (little && isSwitch (k)) v = v > 0.5f ? 1.0f : 0.0f;
         if (juce::String (def (k).name) == "Stages") v = (float) (juce::roundToInt (v / 2.0f) * 2);
-        if (juce::String (def (k).name) == "Space" || juce::String (def (k).name) == "Type") v = std::round (v);
+        if (juce::String (def (k).name) == "Space" || juce::String (def (k).name) == "Type" || juce::String (def (k).name) == "Model") v = std::round (v);
         if (type == kFxSpectral && (k == spectral::pGenParts || k == spectral::pPitch || k == spectral::pNote || k == spectral::pStereo || k == spectral::pMonitor)) v = std::round (v);
         set (k, v);
         exampleDirty = true;
@@ -323,6 +328,7 @@ public:
         if (c >= 0)
         {
             const auto& k = ctls[(size_t) c];
+            if (k.kind == Kind::Extra) { if (extraClick) extraClick(); return; }
             if (e.mods.isPopupMenu()) { menu ({ k.prm }, k.kind == Kind::Knob); return; }
             if (k.kind == Kind::Chips) { for (int i = 0; i < (int) k.options.size(); ++i) if (chipRect (k, i).contains (pos)) change (k.prm, k.options[(size_t) i].second); return; }
             if (k.kind == Kind::Toggle) { change (k.prm, p (k.prm) > 0.5f ? 0.0f : 1.0f); return; }
@@ -358,7 +364,7 @@ public:
         if (c >= 0)
         {
             const auto& k = ctls[(size_t) c];
-            if (k.kind != Kind::Knob) return;
+            if (k.kind != Kind::Knob || k.prm < 0) return;
             if (valueRect (k).contains (pos)) typeValue (k.prm);
             else change (k.prm, def (k.prm).def);
         }
@@ -372,6 +378,7 @@ public:
         if (c >= 0)
         {
             const auto& k = ctls[(size_t) c];
+            if (k.kind == Kind::Extra) return;
             if (k.kind == Kind::Toggle) change (k.prm, step > 0 ? 1.0f : 0.0f);
             else if (type == kFxHalftime && k.prm == 0) change (0, halfLoopBeats (loopIndex (p (0)) + step));
             else if (type == kFxHalftime && k.prm == 1) change (1, step > 0 ? (p (1) < 0.375f ? 0.5f : 2.0f / 3.0f) : (p (1) > 0.58f ? 0.5f : 0.25f));
@@ -392,7 +399,9 @@ public:
         else if (power().contains (pos)) { tip = "Active: click to bypass the effect and back."; cursor = juce::MouseCursor::PointingHandCursor; }
         else if (c >= 0)
         {
-            tip = controlTip (type, ctls[(size_t) c].prm); cursor = juce::MouseCursor::PointingHandCursor;
+            tip = ctls[(size_t) c].kind != Kind::Extra ? controlTip (type, ctls[(size_t) c].prm)
+                : type == 13 ? juce::String ("Click to load an impulse response (WAV, AIFF, FLAC, OGG or MP3): the recording of a room, a spring, a speaker. It is kept in the song.")
+                             : juce::String ("The side chain: the effect follows how loud another track is (before the effects and the fader of that track) and works on this one."); cursor = juce::MouseCursor::PointingHandCursor;
             if (little && tip.isNotEmpty()) tip = tip.upToLastOccurrenceOf (" Right-click", false, false) + " Right-click: default or type a value.";
         }
         else if (screen().contains (pos))
@@ -429,7 +438,7 @@ private:
         // Spectral: the main settings only (all of them stay automatable)
         std::vector<int> pick;
         if (type == kFxSpectral) pick = { spectral::pFund, spectral::pHarm, spectral::pOdd, spectral::pEven, spectral::pNoise, spectral::pGenOn, spectral::pGenAmt, spectral::pMix };
-        const int n = pick.empty() ? effectDef (type).numParams - first : (int) pick.size();
+        const int n = pick.empty() ? effectDef (type).numParams - first - (type == 13 ? 1 : 0) : (int) pick.size();   // (a synth has no impulse response of its own)
         const int rows = n > 6 ? 2 : 1, cols = juce::jmax (1, rows == 1 ? n : (n + 1) / 2);
         const int w = juce::jmin (78, knobArea.getWidth() / cols), h = knobArea.getHeight() / rows, x0 = knobArea.getCentreX() - w * cols / 2;
         for (int i = 0; i < n; ++i)
@@ -530,16 +539,17 @@ private:
         auto chips = [&rows] (int prm, std::vector<std::pair<juce::String, float>> opts) { Control c; c.prm = prm; c.kind = Kind::Chips; c.options = std::move (opts); rows.push_back ({ c }); };
         switch (type)
         {
-            case 1:  chips (0, { { "Lowpass", 0.0f }, { "Highpass", 1.0f }, { "Bandpass", 2.0f } }); knobs ({ 1, 2 }); break;
-            case 2:  chips (0, { { "1/16", 0.25f }, { "1/8 T", 1.0f / 3.0f }, { "1/8", 0.5f }, { "1/4 T", 2.0f / 3.0f }, { "1/8 D", 0.75f }, { "1/4", 1.0f }, { "1/4 D", 1.5f }, { "1/2", 2.0f }, { "1 bar", 4.0f } }); knobs ({ 0, 1, 2, 3, 4 }); break;
-            case 13: chips (0, { { "Room", 0.0f }, { "Hall", 1.0f }, { "Plate", 2.0f }, { "Spring", 3.0f }, { "Cathedral", 4.0f } }); knobs ({ 1, 2, 3, 4, 5 }); break;
+            case 1:  chips (0, { { "Lowpass", 0.0f }, { "Highpass", 1.0f }, { "Bandpass", 2.0f } }); chips (3, { { "Clean", 0.0f }, { "Ladder", 1.0f }, { "OTA", 2.0f } }); knobs ({ 1, 2, 4 }); break;
+            case 2:  chips (0, { { "1/16", 0.25f }, { "1/8 T", 1.0f / 3.0f }, { "1/8", 0.5f }, { "1/4 T", 2.0f / 3.0f }, { "1/8 D", 0.75f }, { "1/4", 1.0f }, { "1/4 D", 1.5f }, { "1/2", 2.0f }, { "1 bar", 4.0f } }); knobs ({ 0, 1, 2, 3, 4, 5, 6 }); break;
+            case 13: chips (0, { { "Room", 0.0f }, { "Hall", 1.0f }, { "Plate", 2.0f }, { "Spring", 3.0f }, { "Cathedral", 4.0f } }); knobs ({ 1, 2, 3, 4, 5, 6 }); rows.back().back().kind = Kind::Toggle; break;
             case kFxStretch: knobs ({ 0, 1, 2, 3, 4 }); knobs ({ 5, 6, 7, 8, 9, 10 }); rows.back()[0].kind = Kind::Toggle; break;
             default: { Row r; for (int k = 0; k < effectDef (type).numParams; ++k) { Control c; c.prm = k; r.push_back (c); } rows.push_back (r); break; }
         }
+        if (hasExtra (type)) { Control c; c.prm = -1; c.kind = Kind::Extra; c.label = type == 13 ? "FILE" : "LISTENS TO"; rows.push_back ({ c }); }
         int y = displayRect().getBottom() + 8;
         for (auto& r : rows)
         {
-            const bool isChips = r.size() == 1 && r[0].kind == Kind::Chips;
+            const bool isChips = r.size() == 1 && (r[0].kind == Kind::Chips || r[0].kind == Kind::Extra);
             const juce::Rectangle<int> card (14, y, kW - 28, isChips ? kChipH : kKnobH);
             rowCards.push_back (card);
             if (isChips) { r[0].cell = card; ctls.push_back (r[0]); }
@@ -634,6 +644,17 @@ private:
         using namespace fxui;
         const int index = (int) (&c - ctls.data());
         const bool hot = hover == index || dragCtl == index;
+        if (c.kind == Kind::Extra)
+        {
+            text (g, c.label, c.cell.withWidth (86).withTrimmedLeft (10).toFloat(), muted(), 11.0f, true, juce::Justification::centredLeft);
+            const auto r = c.cell.withTrimmedLeft (92).reduced (6, 7).toFloat();
+            g.setColour (edge().withAlpha (hot ? 0.85f : 0.45f)); g.fillRoundedRectangle (r, 7.0f);
+            g.setFont (uiFont (12.5f, true)); g.setColour (ink());
+            g.drawText (extraText ? extraText() : juce::String(), r.reduced (12.0f, 0.0f), juce::Justification::centredLeft, true);
+            juce::Path v; const float x = r.getRight() - 18.0f, y = r.getCentreY(); v.startNewSubPath (x - 4.0f, y - 2.0f); v.lineTo (x, y + 2.5f); v.lineTo (x + 4.0f, y - 2.0f);
+            g.setColour (muted()); g.strokePath (v, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            return;
+        }
         const auto& d = def (c.prm);
         const float v = p (c.prm);
         const bool dim = faint (c.prm);
@@ -708,18 +729,22 @@ private:
 
     static juce::String controlTip (int t, int k)
     {
-        static const char* filter[] = { "Type: keeps the lows, the highs or a band.", "Cutoff: where the filter starts to work.", "Reso: how much the cutoff rings out." };
-        static const char* delay[] = { "Time: the distance between the echoes, in beats.", "Feedback: how much of every echo comes back again.", "Mix: how loud the echoes are.", "PingPong: the echoes cross from side to side (a sound that sits in one side).", "Spread: the sound goes into the left echo only. With PingPong a centred sound then echoes left, right, left." };
-        static const char* reverb[] = { "Size: how long the room rings.", "Damping: how fast the highs die away.", "Mix: the room against the sound itself.", "Width: how wide the room is." };
+        static const char* filter[] = { "Type: keeps the lows, the highs or a band.", "Cutoff: where the filter starts to work.", "Reso: how much the cutoff rings out.",
+            "Model: Clean is exact, Ladder sounds like a transistor ladder (24 dB), OTA like a softer 12 dB synth filter.", "Drive: pushes the sound into the filter: warmer, then gritty." };
+        static const char* delay[] = { "Time: the distance between the echoes, in beats.", "Feedback: how much of every echo comes back again.", "Mix: how loud the echoes are.", "PingPong: the echoes cross from side to side (a sound that sits in one side).", "Spread: the sound goes into the left echo only. With PingPong a centred sound then echoes left, right, left.",
+            "Tone: every echo loses a little more of its highs.", "Low cut: every echo loses a little more of its lows." };
+        static const char* reverb[] = { "Size: how long the room rings.", "Damping: how fast the highs die away.", "Mix: the room against the sound itself.", "Width: how wide the room is.", "PreDelay: the gap before the room answers." };
         static const char* chorus[] = { "Rate: how fast the delay moves.", "Depth: how far it moves.", "Delay: the middle of the delay.", "Feedback: sends the delayed sound round again.", "Mix: the delayed sound against the sound itself." };
         static const char* dist[] = { "Drive: how hard the sound hits the shape.", "Tone: takes the highs off after it.", "Mix: distorted against clean.", "Level: how loud the distorted sound is." };
-        static const char* comp[] = { "Thresh: above this level the sound is turned down.", "Ratio: how strongly.", "Attack: how fast it grips.", "Release: how fast it lets go.", "Makeup: gain after the compressor." };
+        static const char* comp[] = { "Thresh: above this level the sound is turned down.", "Ratio: how strongly.", "Attack: how fast it grips.", "Release: how fast it lets go.", "Makeup: gain after the compressor.",
+            "Knee: how gradually it begins around the threshold (0: at once).", "Mix: the compressed sound against the sound itself (parallel compression)." };
         static const char* lim[] = { "Gain: pushes the sound into the ceiling.", "Ceiling: nothing comes out louder than this.", "Release: how fast it lets go." };
         static const char* phaser[] = { "Rate: how fast the notches sweep.", "Depth: how far they sweep.", "Centre: the middle of the sweep.", "Feedback: sharpens the peaks.", "Stages: two stages make one notch.", "Mix: the notches are deepest at half." };
         static const char* flanger[] = { "Rate: how fast the comb sweeps.", "Depth: how far it sweeps.", "Delay: the shortest delay; shorter puts the teeth further apart.", "Feedback: sharpens the teeth (below zero: the other set).", "Stereo: how far left and right move apart.", "Mix: the teeth are deepest at half." };
         static const char* gate[] = { "Thresh: the gate opens above this level.", "Attack: how fast it opens.", "Hold: how long it stays open after the sound fell.", "Release: how fast it closes.", "Range: how far down a closed gate turns the sound." };
         static const char* multi[] = { "Thresh: above this level a band is turned down.", "Ratio: how strongly.", "Low: the level of the lows.", "Mid: the level of the mids.", "High: the level of the highs.", "Release: how fast the bands let go." };
-        static const char* conv[] = { "Space: the kind of room.", "Length: how long its tail is.", "PreDelay: the gap before the room answers.", "Tone: takes the highs off the room.", "Width: from mono to wide.", "Mix: the room against the sound itself." };
+        static const char* conv[] = { "Space: the kind of room.", "Length: how long its tail is.", "PreDelay: the gap before the room answers.", "Tone: takes the highs off the room.", "Width: from mono to wide.", "Mix: the room against the sound itself.",
+            "Own file: plays the impulse response you loaded instead of the space." };
         static const char* stretchTips[] = { "Stretch: how many times longer.", "Window: short is grainy and rhythmic, long is smooth.", "Pitch: in semitones.", "Spread: from tonal to noisy.", "Octave: adds the sound an octave up.", "Freeze: holds the last seconds for ever.",
                                          "Catch up: after falling this far behind it jumps to what plays now.", "Low cut: nothing below this.", "High cut: nothing above this.", "Width: how different left and right are.", "Mix: the stretched sound against the sound itself." };
         static const char* divided[] = { "Loop: short loops keep the tempo, medium ones chop the groove, long ones slow the rhythm down.", "Speed: 1.5x, 2x or 4x slower.", "Ramp: the speed glides down at the start of every loop, like a tape.", "Tone: takes the highs off the slowed sound.", "Mix: the original against the slowed sound.",
@@ -747,11 +772,13 @@ private:
     {
         juce::PopupMenu m;
         if (! little || automate != nullptr) { for (int k : prms) m.addItem (100 + k, "Automate " + juce::String (def (k).name), automate != nullptr); m.addSeparator(); }
+ if (learnAdd) { for (int k : prms) learnAdd (m, k, 1000 + 2 * k); m.addSeparator(); }
         for (int k : prms) m.addItem (200 + k, "Default " + juce::String (def (k).name));
         if (canType && prms.size() == 1) m.addItem (300 + prms[0], "Type a value...");
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe = juce::Component::SafePointer<FxPanel> (this)] (int id)
         {
             if (safe == nullptr || id < 100) return;
+            if (id >= 1000) { if (safe->learnPick) safe->learnPick (id, 1000 + 2 * ((id - 1000) / 2), (id - 1000) / 2); return; }
             const int k = id % 100;
             if (id < 200) { if (safe->automate) safe->automate (k); }
             else if (id < 300) safe->change (k, safe->def (k).def);

@@ -64,6 +64,9 @@ the VST2 SDK is included.
 The licence of the VST3 SDK:
 """ + vst3_licence)
 
+section("CLAP (CLever Audio Plug-in API)", "CLAP plug-ins are hosted with the official CLAP headers.\n\n"
+        + (root / "third_party" / "clap" / "LICENSE").read_text(encoding="utf-8"))
+
 section("Steamworks", """
 Online co-op uses the Steamworks API (steam_api64.dll), (c) Valve Corporation.
 Steam and the Steam logo are trademarks and/or registered trademarks of Valve

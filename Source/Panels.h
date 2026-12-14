@@ -578,7 +578,7 @@ public:
             overview.setBounds (r.reduced (0, 2));
             return;
         }
-        numLabel.setBounds (top.removeFromLeft (14));
+        numLabel.setBounds (top.removeFromLeft (20));
         numEdit.setBounds (top.removeFromLeft (30));
         top.removeFromLeft (6);
         replaceBtn.setBounds (top.removeFromRight (74).reduced (2, 0));
@@ -619,6 +619,15 @@ public:
         titleEdit.setFont (uiFont (17.0f, true));
         titleEdit.onTextChange = [this] { const juce::ScopedLock sl (song.lock); song.title = titleEdit.getText(); if (onTitle) onTitle(); };
         addAndMakeVisible (titleEdit);
+        titleEdit.setTitle ("Song title");
+        hqBtn.setClickingTogglesState (true);
+        hqBtn.setTooltip ("HQ sound for this song: samples play in stereo and stay clean at every pitch, drives and Distort do not alias, the Reverb is denser, effects that look ahead are lined up and a limiter "
+                          "guards the output. Off in songs made before 0.3.264, so they sound as they did. New songs have it on.");
+        hqBtn.onClick = [this] { setHq (hqBtn.getToggleState()); };
+        meterBtn.setTooltip ("Time signature: how many beats a bar has. The grids, the metronome, the Session view and plug-ins follow it. A quarter note is LPB rows long.");
+        meterBtn.setTitle ("Time signature");
+        meterBtn.onClick = [this] { meterMenu(); };
+        for (auto* b : { &hqBtn, &meterBtn }) { b->setWantsKeyboardFocus (false); addAndMakeVisible (*b); }
 
         setup (bpm, bpmL, "BPM", 32, 480, 1);
         setup (lpb, lpbL, "LPB", 1, 32, 1);
@@ -651,16 +660,31 @@ public:
         };
         tracks.onValueChange = [this]
         {
-            { const juce::ScopedLock sl (song.lock); song.numTracks = (int) tracks.getValue(); }
+            if (onTrackCount) onTrackCount ((int) tracks.getValue());
+            else { const juce::ScopedLock sl (song.lock); song.numTracks = (int) tracks.getValue(); }
             grid.cursorTrack = juce::jmin (grid.cursorTrack, song.numTracks - 1);
             if (onStructure) onStructure();
         };
     }
 
-    std::function<void()> onStructure, onTitle;
+    std::function<void()> onStructure, onTitle; std::function<void (int)> onTrackCount;
+
+    void setHq (bool on)
+    {
+        { const juce::ScopedLock sl (song.lock); song.hqSound = on; }
+        hqBtn.setToggleState (on, juce::dontSendNotification);
+    }
+    void setMeter (int num, int den)
+    {
+        { const juce::ScopedLock sl (song.lock); song.sigNum = juce::jlimit (1, 32, num); song.sigDen = den; }
+        meterBtn.setButtonText (juce::String (song.sigNum) + "/" + juce::String (song.sigDen));
+        if (onStructure) onStructure();
+    }
 
     void refresh()
     {
+        hqBtn.setToggleState (song.hqSound, juce::dontSendNotification);
+        meterBtn.setButtonText (juce::String (song.sigNum) + "/" + juce::String (song.sigDen));
         titleEdit.setText (song.title, false);
         bpm.setValue (song.bpm, juce::dontSendNotification);
         lpb.setValue (song.lpb, juce::dontSendNotification);
@@ -688,11 +712,14 @@ public:
     void resized() override
     {
         auto r = getLocalBounds();
-        titleEdit.setBounds (r.removeFromTop (28).reduced (0, 1));
+        auto head = r.removeFromTop (28).reduced (0, 1);
+        meterBtn.setBounds (head.removeFromRight (46)); head.removeFromRight (4);
+        hqBtn.setBounds (head.removeFromRight (36)); head.removeFromRight (4);
+        titleEdit.setBounds (head);
         r.removeFromTop (4);
         auto row1 = r.removeFromTop (24);
         auto row2 = r.removeFromTop (24);
-        const int cw = juce::jmin (150, row1.getWidth() / 3);
+        const int cw = juce::jmin (160, row1.getWidth() / 3);
         place (row1, bpmL, bpm, cw); place (row1, lpbL, lpb, cw); place (row1, ticksL, ticks, cw);
         place (row2, pattL, patt, cw); place (row2, lngL, lng, cw); place (row2, tracksL, tracks, cw);
     }
@@ -705,19 +732,50 @@ private:
         s.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 46, 20);
         s.setIncDecButtonsMode (juce::Slider::incDecButtonsNotDraggable);
         l.setText (name, juce::dontSendNotification);
+        l.setMinimumHorizontalScale (0.8f); l.setBorderSize ({ 1, 1, 1, 2 });
+        s.setTitle (juce::String (name) == "Lng" ? "Pattern length" : juce::String (name) == "Patt" ? "Pattern number" : juce::String (name) == "LPB" ? "Lines per beat" : name);
         addAndMakeVisible (s);
         addAndMakeVisible (l);
+    }
+    void meterMenu()
+    {
+        static const int list[][2] = { { 4, 4 }, { 3, 4 }, { 2, 4 }, { 5, 4 }, { 6, 4 }, { 7, 4 }, { 6, 8 }, { 12, 8 }, { 5, 8 }, { 7, 8 }, { 9, 8 }, { 11, 8 }, { 13, 8 }, { 7, 16 }, { 15, 16 } };
+        juce::PopupMenu m;
+        int i = 1;
+        for (const auto& s : list)
+        {
+            const double rows = (double) song.lpb * 4.0 * s[0] / s[1];
+            m.addItem (i++, juce::String (s[0]) + "/" + juce::String (s[1]) + "   (" + juce::String (juce::roundToInt (rows)) + " rows a bar)", std::abs (rows - std::round (rows)) < 0.001, song.sigNum == s[0] && song.sigDen == s[1]);
+        }
+        m.addSeparator(); m.addItem (100, "Other...");
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (meterBtn), [safe = juce::Component::SafePointer<InfoPanel> (this)] (int id)
+        {
+            if (safe == nullptr || id == 0) return;
+            if (id < 100) { safe->setMeter (list[id - 1][0], list[id - 1][1]); return; }
+            auto* w = new juce::AlertWindow ("Time signature", "Beats in a bar / the note a beat is (1, 2, 4, 8 or 16), for example 10/8:", juce::MessageBoxIconType::QuestionIcon, safe.getComponent());
+            w->addTextEditor ("m", safe->meterBtn.getButtonText());
+            w->addButton ("OK", 1, juce::KeyPress (juce::KeyPress::returnKey)); w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
+            w->enterModalState (true, juce::ModalCallbackFunction::create ([safe, w] (int ok)
+            {
+                if (safe == nullptr || ok == 0) return;
+                const auto t = w->getTextEditorContents ("m");
+                const int num = t.upToFirstOccurrenceOf ("/", false, false).getIntValue(), den = t.fromFirstOccurrenceOf ("/", false, false).getIntValue();
+                if (num >= 1 && num <= 32 && (den == 1 || den == 2 || den == 4 || den == 8 || den == 16)) safe->setMeter (num, den);
+            }), true);
+        });
     }
     static void place (juce::Rectangle<int>& row, juce::Label& l, juce::Slider& s, int w)
     {
         auto c = row.removeFromLeft (w);
-        l.setBounds (c.removeFromLeft (44));
+        l.setBounds (c.removeFromLeft (juce::jlimit (34, 48, c.getWidth() - 84)));   // (narrow: the number and the buttons keep their room)
+        s.setTextBoxStyle (juce::Slider::TextBoxLeft, false, juce::jlimit (30, 46, c.getWidth() - 46), 20);
         s.setBounds (c.reduced (0, 1));
     }
 
     Song& song;
     TrackerGrid& grid;
     juce::TextEditor titleEdit;
+    juce::TextButton hqBtn { "HQ" }, meterBtn { "4/4" };
     juce::Slider bpm, lpb, ticks, patt, lng, tracks;
     juce::Label bpmL, lpbL, ticksL, pattL, lngL, tracksL;
 };

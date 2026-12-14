@@ -65,7 +65,7 @@ inline juce::String signedPercent (float v) { const int p = juce::roundToInt (v 
 inline juce::String trackLabel (const Song& s, int t)
 {
     if (t < 0 || t >= kMaxTracks) return "?";
-    return juce::String (t + 1).paddedLeft ('0', 2) + " " + s.tracks[t].name;
+    return trackTitle (s, t);
 }
 inline juce::String srcName (const Song& s, int src) { return visSrcName (src, [&s] (int t) { return visui::trackLabel (s, t); }); }
 inline juce::String choiceName (int id, int v) { return juce::StringArray::fromTokens (visParams()[(size_t) id].choices, "|", "")[v]; }

@@ -49,7 +49,7 @@ public:
                 g.drawText (juce::String (juce::roundToInt (bars) + 1), r.getX() + 2, rulerY, 40, 14, juce::Justification::left);
                 g.setColour (th.grid);
                 g.drawVerticalLine (r.getX(), (float) rulerY + 12.0f, (float) heatBottom);
-                bars += slots[i].rows / (double) juce::jmax (1, song.lpb * 4);
+                bars += slots[i].rows / (double) song.rowsPerBar();
             }
         }
         // blocks
@@ -267,7 +267,7 @@ private:
         juce::int64 h = 1469598103934665603LL;
         auto mix = [&] (juce::int64 v) { h = (h ^ v) * 1099511628211LL; };
         const juce::ScopedLock sl (song.lock);
-        mix (song.order.size()); mix (song.lpb); mix ((juce::int64) (song.bpm * 100.0f)); mix (song.numTracks);
+        mix (song.order.size()); mix (song.lpb); mix (song.rowsPerBar()); mix ((juce::int64) (song.bpm * 100.0f)); mix (song.numTracks);
         for (int pi : song.order)
         {
             mix (pi);

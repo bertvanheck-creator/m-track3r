@@ -1,4 +1,6 @@
 #pragma once
+#include "TrackEdit.h"
+#include "MidiLearn.h"
 #include "Look.h"
 #include "Effects.h"
 #include "TrackBar.h"
@@ -25,7 +27,7 @@ inline juce::String fxOwnerName (const Song& s, int track)
 using AutomateFn = std::function<void (int track, int param)>;
 
 // Hosted plug-in commands from an effect slot (track -1 = master).
-enum class PluginAction { Choose, Edit, Clear };
+enum class PluginAction { Choose, Edit, Clear, Keep };   // Keep: the plug-in is about to go, remember its sound for undo
 using PluginFxFn = std::function<void (int track, int slot, PluginAction)>;
 
 // How an effect window moves its effect to the chain of another track (0.3.132; set once by the main window, which also moves the instance of a hosted plug-in and
@@ -93,6 +95,8 @@ public:
             half->set = [this] (int k, float v) { if (! stillValid()) return; const juce::ScopedLock sl (song.lock); slotRef (song, track, slot).p[k] = v; };
             half->scope = [this] () -> const HalfScope* { return fxScopeHook() != nullptr ? fxScopeHook() (track, slot) : nullptr; };
             if (! isRackAddr (track)) half->automate = [this] (int k) { if (onAutomate) onAutomate (track, fxParamId (slot, k)); };
+            half->learnAdd = [this] (juce::PopupMenu& m, int k, int id) { midilearn::add (m, id, track, fxParamId (slot, k), effectDef (type).params[k].name); };
+            half->learnPick = [this] (int result, int id, int k) { return midilearn::chosen (result, id, track, fxParamId (slot, k)); };
             addAndMakeVisible (*half);
         }
         if (half == nullptr && fx.type > 0 && fx.type < kNumEffects)
@@ -109,7 +113,17 @@ public:
             };
             panel->scope = [this] () -> const FxScope* { return fxLiveHook() != nullptr ? fxLiveHook() (track, slot) : nullptr; };
             panel->bpm = [this] { return song.bpm; };
+            panel->extraText = [this]() -> juce::String
+            {
+                const auto& sl = slotRef (song, track, slot);
+                if (type == 13) return sl.impulse != nullptr ? sl.impulse->name + juce::String::formatted ("   (%.1f s)", sl.impulse->audio.getNumSamples() / sl.impulse->rate) : juce::String ("Load an impulse response...");
+                return sl.side < 0 || sl.side >= song.numTracks ? juce::String ("This track itself") : "Side chain: " + trackName (sl.side) + (song.tracks[sl.side].name != trackName (sl.side) && song.tracks[sl.side].name.isNotEmpty() ? "  -  " + song.tracks[sl.side].name : juce::String());
+            };
+            panel->impulse = [this] { return slotRef (song, track, slot).impulse; };
+            panel->extraClick = [this] { type == 13 ? impulseMenu() : sideMenu(); };
             if (! isRackAddr (track)) panel->automate = [this] (int k) { if (onAutomate) onAutomate (track, fxParamId (slot, k)); };
+            panel->learnAdd = [this] (juce::PopupMenu& m, int k, int id) { midilearn::add (m, id, track, fxParamId (slot, k), effectDef (type).params[k].name); };
+            panel->learnPick = [this] (int result, int id, int k) { return midilearn::chosen (result, id, track, fxParamId (slot, k)); };
             addAndMakeVisible (*panel);
             panel->refresh();
         }
@@ -141,6 +155,22 @@ public:
         setSize (half != nullptr || panel != nullptr ? HalftimePanel::kW + 28 : 400, (bar != nullptr ? PluginTrackBar::kHeight : 0) + body + 12);
     }
 
+    // Convolver: the user's own impulse response. Reads the file into the song; false (with a message in `why`) when it is not a sound.
+    bool loadImpulse (const juce::File& file, juce::String& why)
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> rd (fm.createReaderFor (file));
+        if (rd == nullptr || rd->lengthInSamples < 2 || rd->sampleRate < 2000.0) { why = "\"" + file.getFileName() + "\" is not a sound file M-Track3r can read."; return false; }
+        juce::AudioBuffer<float> b ((int) juce::jmin (rd->numChannels, 2u), (int) juce::jmin (rd->lengthInSamples, (juce::int64) (rd->sampleRate * 6.0)));
+        rd->read (&b, 0, b.getNumSamples(), 0, true, true);
+        auto ir = ImpulseFile::make (file.getFileNameWithoutExtension(), std::move (b), rd->sampleRate);
+        if (ir == nullptr || ! stillValid()) { why = "There is no sound in \"" + file.getFileName() + "\"."; return false; }
+        { const juce::ScopedLock sl (song.lock); auto& s = slotRef (song, track, slot); std::swap (s.impulse, ir); s.p[6] = 1.0f; s.p[1] = 4.0f; }   // (the whole file: the Length makes it shorter)
+        if (panel != nullptr) panel->refresh();
+        if (onSlotChanged) onSlotChanged();
+        return true;
+    }
+
     PluginTrackBar* getTrackBar() const { return bar.get(); }   // (the self-test)
     HalftimePanel* getHalftimePanel() const { return half.get(); }
     FxPanel* getPanel() const { return panel.get(); }
@@ -165,6 +195,7 @@ public:
         if (delta < 0 && track == at) gone = true;
         else track += delta;
     }
+    void tracksMoved (const TrackRemap& r) { if (track < 0) return; const int t = r.place (track); if (t == TrackRemap::kLost) gone = true; else track = t; }
     // ... and show what the slot holds now (undo, the slot menu, co-op, a renamed track, a new instrument). False when the effect is gone.
     bool sync()
     {
@@ -249,6 +280,47 @@ private:
     AutomateFn onAutomate;
     juce::Label title;
     juce::ToggleButton bypass;
+    void impulseMenu()
+    {
+        juce::PopupMenu m;
+        const bool has = slotRef (song, track, slot).impulse != nullptr;
+        m.addItem (1, "Load an impulse response..."); m.addItem (2, "Take it out of the song", has);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (panel.get()).withMousePosition(), [safe = juce::Component::SafePointer<EffectEditor> (this)] (int id)
+        {
+            if (safe == nullptr || ! safe->stillValid()) return;
+            if (id == 2)
+            {
+                ImpulseRef old;
+                { const juce::ScopedLock sl (safe->song.lock); auto& s = slotRef (safe->song, safe->track, safe->slot); std::swap (s.impulse, old); s.p[6] = 0.0f; }
+                safe->panel->refresh();
+                if (safe->onSlotChanged) safe->onSlotChanged();
+            }
+            if (id != 1) return;
+            safe->chooser = std::make_unique<juce::FileChooser> ("Load an impulse response", juce::File(), "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+            safe->chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles, [safe] (const juce::FileChooser& fc)
+            {
+                if (safe == nullptr || fc.getResult() == juce::File()) return;
+                juce::String why;
+                if (! safe->loadImpulse (fc.getResult(), why)) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Impulse response", why);
+            });
+        });
+    }
+    void sideMenu()
+    {
+        juce::PopupMenu m;
+        const int cur = slotRef (song, track, slot).side;
+        m.addItem (1, "This track itself (no side chain)", true, cur < 0);
+        m.addSeparator();
+        for (const auto& t : trackBarTracks (song)) if (t.first != track) m.addItem (10 + t.first, "Side chain: " + t.second, true, cur == t.first);
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (panel.get()).withMousePosition(), [safe = juce::Component::SafePointer<EffectEditor> (this)] (int id)
+        {
+            if (safe == nullptr || id == 0 || ! safe->stillValid()) return;
+            { const juce::ScopedLock sl (safe->song.lock); slotRef (safe->song, safe->track, safe->slot).side = id == 1 ? -1 : id - 10; }
+            safe->panel->repaint();
+        });
+    }
+
+    std::unique_ptr<juce::FileChooser> chooser;
     std::unique_ptr<PluginTrackBar> bar;
     std::unique_ptr<HalftimePanel> half;
     std::unique_ptr<FxPanel> panel;
@@ -458,6 +530,7 @@ public:
         else if (id >= 100)
         {
             const bool wasPlugin = slotRef (song, track, slot).type == kPluginFx;
+            if (wasPlugin && onPlugin) onPlugin (track, slot, PluginAction::Keep);   // (undo brings it back with its sound)
             { const juce::ScopedLock sl (song.lock); resetSlot (slotRef (song, track, slot), id - 100); }
             if (wasPlugin && onPlugin) onPlugin (track, slot, PluginAction::Clear);
             refresh();

@@ -7,6 +7,7 @@
 #include <juce_core/juce_core.h>
 #include <deque>
 #include <map>
+#include <set>
 #include <atomic>
 
 namespace tk
@@ -37,6 +38,8 @@ public:
     std::function<void (bool wholeSong)> onRemoteChange;   // the song was changed by a peer (wholeSong: it was replaced when joining)
     std::function<void()> onBeforeJoinLoad;                // about to replace the local song with the host's (stop playback)
     std::function<void()> onBeforeCollect;                 // about to read the song for a sync (copy the live plug-in states into it)
+    std::function<bool (const std::vector<int>&)> onTrackOp;   // (0.3.266) a peer moved, added or took out tracks (see TrackEdit.h): do the same before the song data of the patch is taken over
+    void trackOp (const std::vector<int>& from) { if (role != Role::None) pendingTrackOps.push_back (from); }   // the same was done here
     std::function<void()> onStatus;                        // role, peers or the status text changed
     std::function<void (const juce::String&)> onHostLeft;  // the host went away (or refused); the local copy stays
     std::function<Cursor()> getCursor;                     // where the local user is working
@@ -53,6 +56,10 @@ public:
     bool isReadOnly() const { return readOnly; }
     // developer self-test hooks (FeatureTest.h): build / apply a sync patch without any connection
     void testSetName (const juce::String& n) { myName = n; }
+    void testKnown() { snapshotKnown(); }
+    void testTrackOp (const std::vector<int>& from) { pendingTrackOps.push_back (from); }
+    juce::var testPatch() { return buildPatch (false, true, "patch"); }
+    void testApply (const juce::var& m) { applyPatch (m, false); }
     juce::var testBuildPatch() { return buildPatch (true, false, "welcome"); }
     void testApplyPatch (const juce::var& m) { applyPatch (m, true); }
     int numLinks() const { int n = 0; for (auto& l : links) if (l->ready) ++n; return n; }
@@ -224,7 +231,13 @@ public:
         if (was) setStatus ("Not in a session.");
     }
 
-    // Test helper
+    // Test helpers
+    juce::String componentHashes()
+    {
+        juce::String s;
+        for (auto& c : collect (false, false)) s << c.key << "=" << juce::String::toHexString ((juce::int64) c.hash).substring (0, 8) << " ";
+        return s;
+    }
     juce::uint64 songFingerprint()
     {
         juce::uint64 h = 1469598103934665603ull;
@@ -473,6 +486,7 @@ private:
     struct Comp { juce::String key; juce::var v; juce::uint64 hash = 0; juce::uint64 sampleFp = 0; };
     struct PatCache { juce::uint64 raw = 0, hash = 0; juce::var v; bool valid = false; };
     std::vector<PatCache> patCache;
+    std::vector<std::vector<int>> pendingTrackOps;   // done here since the last patch
 
     // Binary hash of everything Song::patternToVar writes (rows, name, cells, automation lanes, chord marks)
     static juce::uint64 rawPatternHash (const Pattern& p)
@@ -497,6 +511,8 @@ private:
             mix ((juce::uint64) (juce::uint32) l.track | ((juce::uint64) (juce::uint32) l.param << 32)); mix ((juce::uint64) l.points.size());
             for (auto& pt : l.points) { mix (bits (pt.row) | (bits (pt.value) << 32)); mix (bits (pt.curve)); }
         }
+        mix (0xE5ull + p.clips.size());
+        for (auto& k : p.clips) mix (clipHash (k));
         mix (0xC3ull + p.chords.size());
         for (auto& m : p.chords) { mix ((juce::uint64) (juce::uint32) m.row | ((juce::uint64) (juce::uint32) m.root << 32)); mix ((juce::uint64) (juce::uint32) m.type | ((juce::uint64) (juce::uint32) m.bass << 32)); }
         return h;
@@ -513,6 +529,21 @@ private:
                 if (auto* arr = tracksVar.getArray())
                     for (auto& t : *arr)
                         if (auto* o = t.getDynamicObject()) { o->removeProperty ("mute"); o->removeProperty ("solo"); }
+            stripImpulses (c.v);   // (their sound goes once, as "r<number>")
+        }
+        else if (key.startsWithChar ('a') || key.startsWithChar ('r'))   // (0.3.264) the sound of an audio clip / an impulse response: it never changes, so its number is its hash
+        {
+            const auto id = key.substring (1).getLargeIntValue();
+            c.hash = (juce::uint64) id;
+            if (! withPcm && (! changedOnly || known.count (key) > 0)) return c;
+            std::shared_ptr<const ClipAudio> clip; ImpulseRef imp;
+            {
+                const juce::ScopedLock sl (song.lock);
+                if (key.startsWithChar ('a')) { for (auto& p : song.patterns) for (auto& k : p.clips) k.eachSound ([&] (const std::shared_ptr<const ClipAudio>& s) { if (s->id == id) clip = s; }); }
+                else song.eachSlot ([&] (EffectSlot& s) { if (s.impulse != nullptr && s.impulse->id == id) imp = s.impulse; });
+            }
+            if (clip != nullptr) c.v = Song::clipSoundToVar (*clip); else if (imp != nullptr) c.v = imp->toVar(); else exists = false;
+            return c;
         }
         else if (key.startsWithChar ('p'))
         {
@@ -551,6 +582,21 @@ private:
         return c;
     }
 
+    static void stripImpulses (juce::var& meta)
+    {
+        auto strip = [] (const juce::var& chain)
+        {
+            if (auto* a = chain.getArray())
+                for (auto& s : *a) if (auto* o = s.getDynamicObject(); o != nullptr && o->hasProperty ("ir"))
+                {
+                    auto* n = new juce::DynamicObject(); n->setProperty ("id", o->getProperty ("ir")["id"]);
+                    o->setProperty ("ir", juce::var (n));
+                }
+        };
+        strip (meta["masterFx"]);
+        for (const char* k : { "tracks", "racks" }) if (auto* a = meta[k].getArray()) for (auto& t : *a) strip (t["fx"]);
+    }
+
     // A multisample loaded from a file of this machine (.sf2 / .sfz) goes out as its audio, like an embedded one, never as the file's path:
     // peers do not open paths another player names (0.3.262; before, the path was sent and the peer loaded whatever file it named).
     static void zonesAsAudio (juce::var& v, const Instrument& in, bool withPcm)
@@ -584,6 +630,14 @@ private:
         int np = 0, ni = 0;
         { const juce::ScopedLock sl (song.lock); np = (int) song.patterns.size(); ni = (int) song.instruments.size(); }
         bool ex = true;
+        std::set<juce::int64> clipIds, impulseIds;   // (0.3.264)
+        {
+            const juce::ScopedLock sl (song.lock);
+            for (auto& p : song.patterns) for (auto& k : p.clips) k.eachSound ([&] (const std::shared_ptr<const ClipAudio>& s) { clipIds.insert (s->id); });
+            song.eachSlot ([&] (EffectSlot& s) { if (s.type == 13 && s.impulse != nullptr) impulseIds.insert (s.impulse->id); });
+        }
+        for (auto id : clipIds) { auto c = makeComp ("a" + juce::String (id), withPcm, changedOnly, ex); if (ex) out.push_back (std::move (c)); ex = true; }
+        for (auto id : impulseIds) { auto c = makeComp ("r" + juce::String (id), withPcm, changedOnly, ex); if (ex) out.push_back (std::move (c)); ex = true; }
         out.push_back (makeComp ("meta", withPcm, changedOnly, ex));
         for (int i = 0; i < np; ++i) { auto c = makeComp ("p" + juce::String (i), withPcm, changedOnly, ex); if (! ex) break; out.push_back (std::move (c)); }
         for (int i = 0; i < ni; ++i) { auto c = makeComp ("i" + juce::String (i), withPcm, changedOnly, ex); if (! ex) break; out.push_back (std::move (c)); }
@@ -663,6 +717,15 @@ private:
         o->setProperty ("comps", juce::var (co));
         o->setProperty ("np", np); o->setProperty ("ni", ni);
         o->setProperty ("from", myId);
+        if (updateKnown)
+        {
+            if (! full && ! pendingTrackOps.empty())
+            {
+                juce::Array<juce::var> ops; for (auto& op : pendingTrackOps) { juce::Array<juce::var> a; for (int x : op) a.add (x); ops.add (a); }
+                o->setProperty ("tops", ops);
+            }
+            pendingTrackOps.clear();
+        }
         return juce::var (o);
     }
 
@@ -708,12 +771,25 @@ private:
         const auto comps = m["comps"];
         auto* obj = comps.getDynamicObject();
         if (obj == nullptr) return;
+        if (! whole && onTrackOp)
+            if (auto* ops = m["tops"].getArray())
+                for (int i = 0; i < juce::jmin (64, ops->size()); ++i)
+                    if (auto* a = (*ops)[i].getArray(); a != nullptr && a->size() >= 1 && a->size() <= kMaxTracks)
+                    { std::vector<int> from; for (auto& x : *a) from.push_back ((int) x); onTrackOp (from); }
         const int np = juce::jlimit (1, 4096, (int) m["np"]), ni = juce::jlimit (1, 1024, (int) m["ni"]);
         std::map<int, Pattern> pats;
         std::map<int, Instrument> insts;
         std::map<int, bool> instHasPcm;
         std::map<int, bool> instKeepsZones;   // zones without their audio: ours are the ones meant
         juce::var meta;
+        // the sounds first: the patterns and the effects only name them
+        std::vector<std::shared_ptr<const ClipAudio>> sounds; std::vector<ImpulseRef> impulses;
+        for (auto& nv : obj->getProperties())
+        {
+            const auto key = nv.name.toString();
+            if (key.startsWithChar ('a')) for (auto& s : Song::clipAudioFromVar (juce::Array<juce::var> { nv.value }, 1800.0)) sounds.push_back (s);
+            if (key.startsWithChar ('r')) if (auto i = ImpulseFile::fromVar (nv.value)) impulses.push_back (i);
+        }
         for (auto& nv : obj->getProperties())
         {
             const auto key = nv.name.toString();
@@ -729,7 +805,7 @@ private:
                     io->removeProperty ("zsrc"); io->removeProperty ("zpre");   // (0.3.262: nor a SoundFont / SFZ file)
                 }
                 const int idx = key.substring (1).getIntValue();
-                instHasPcm[idx] = nv.value.hasProperty ("pcm");
+                instHasPcm[idx] = nv.value.hasProperty ("pcm") || nv.value.hasProperty ("pcmf");
                 instKeepsZones[idx] = nv.value.hasProperty ("zid") && ! nv.value.hasProperty ("zones");
                 insts.emplace (idx, Song::instrumentFromVar (nv.value));
             }

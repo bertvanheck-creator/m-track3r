@@ -122,6 +122,7 @@ public:
         listArea = r;
     }
 
+    void closeAfterDrag() { finish ({}); }
     void mouseDown (const juce::MouseEvent& e) override { if (e.eventComponent == this && ! box.contains (e.getPosition())) finish ({}); }
     void parentSizeChanged() override { if (auto* p = getParentComponent()) setBounds (p->getLocalBounds()); }
 
@@ -295,6 +296,12 @@ private:
             preview->selectedFileChanged (row >= 0 && row < (int) shown.size() && ! items[(size_t) shown[(size_t) row]].dir ? items[(size_t) shown[(size_t) row]].file : juce::File());
     }
     void listBoxItemDoubleClicked (int row, const juce::MouseEvent&) override { activate (row); }
+    juce::var getDragSourceDescription (const juce::SparseSet<int>& r) override   // a sound can be dragged onto a track
+    {
+        if (r.size() != 1 || r[0] < 0 || r[0] >= (int) shown.size() || juce::DragAndDropContainer::findParentDragContainerFor (&list) == nullptr) return {};
+        const auto& it = items[(size_t) shown[(size_t) r[0]]];
+        return it.dir ? juce::var() : sampledrag::describe (it.file.getFullPathName());
+    }
     void returnKeyPressed (int row) override { activate (row); }
 
     // ---- the column headings

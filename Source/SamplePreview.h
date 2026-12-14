@@ -4,6 +4,16 @@
 
 namespace tk
 {
+// 0.3.266: a sample that is dragged out of one of the browsers onto a track of the lane view. The browser covers the window, so it steps aside while the drag runs
+// (MainComponent::dragOperationStarted / Ended).
+namespace sampledrag
+{
+    inline juce::var describe (const juce::String& path) { return "sample:" + path; }
+    inline juce::String pathOf (const juce::var& v) { const auto s = v.toString(); return s.startsWith ("sample:") ? s.substring (7) : juce::String(); }
+    inline bool& dropped() { static bool d = false; return d; }   // the last drag ended on a track
+    inline void stepAside (juce::Component& browser, bool on) { browser.setAlpha (on ? 0.0f : 1.0f); browser.setInterceptsMouseClicks (! on, ! on); }
+}
+
 // Side panel of the sample browser: plays the selected audio file straight away (through a second callback on the device manager,
 // so it never touches the song engine).
 class SamplePreview : public juce::FilePreviewComponent

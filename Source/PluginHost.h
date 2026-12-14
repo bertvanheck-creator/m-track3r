@@ -2,6 +2,7 @@
 #include "Look.h"
 #include "Engine.h"
 #include "Vst2Format.h"
+#include "ClapFormat.h"
 #include "Diag.h"
 #include "FloatWin.h"
 #include "TrackBar.h"
@@ -116,6 +117,7 @@ public:
     {
         formats.addFormat (new juce::VST3PluginFormat());
         formats.addFormat (new vst2::Format());
+        formats.addFormat (new clapfmt::Format());
         load();
     }
 
@@ -132,8 +134,10 @@ public:
     bool isScanning() const { return isThreadRunning(); }
     juce::String getStatus() const { const juce::ScopedLock sl (statusLock); return status; }
 
+    static juce::File& otherListFile() { static juce::File f; return f; }   // (the tests: never the user's own list)
     static juce::File listFile()
     {
+        if (otherListFile() != juce::File()) return otherListFile();
         return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
             .getChildFile ("TrackerDAW").getChildFile ("plugins.xml");
     }
@@ -231,10 +235,9 @@ private:
 
     void run() override
     {
-        if (forceAll) list.clear();
         list.clearBlacklistedFiles();   // files that failed before get another chance
 
-        // Only the folders the user set in the options are scanned (VST2 folders for .dll plug-ins, VST3 folders for .vst3).
+        // Only the folders the user set in the options are scanned (VST2 folders for .dll plug-ins, VST3 folders for .vst3, CLAP folders for .clap).
         auto foldersOf = [] (const juce::String& txt)
         {
             juce::Array<juce::File> r;
@@ -242,12 +245,16 @@ private:
                 if (dir.trim().isNotEmpty()) r.addIfNotAlreadyThere (juce::File (dir.trim().unquoted()));
             return r;
         };
-        const auto dirs2 = foldersOf (Config::get().vst2Paths), dirs3 = foldersOf (Config::get().vst3Paths);
+        const auto dirs2 = foldersOf (Config::get().vst2Paths), dirs3 = foldersOf (Config::get().vst3Paths), dirsC = foldersOf (Config::get().clapPaths);
+        auto dirsOf = [&] (const juce::String& format) -> const juce::Array<juce::File>& { return format == "VST3" ? dirs3 : format == "CLAP" ? dirsC : dirs2; };
 
-        // plug-ins found earlier in folders that are no longer in the options leave the list
+        // plug-ins found earlier in folders that are no longer in the options leave the list. (0.3.265: a kind without any folder set is left as it is.
+        // Before, a scan with empty folder fields threw the whole list away.)
         for (auto& d : list.getTypes())
         {
-            const auto& dirs = d.pluginFormatName == "VST3" ? dirs3 : dirs2;
+            const auto& dirs = dirsOf (d.pluginFormatName);
+            if (dirs.isEmpty()) continue;
+            if (forceAll) { list.removeType (d); continue; }
             const juce::File f (d.fileOrIdentifier);
             bool inside = false;
             for (auto& dir : dirs) if (f == dir || f.isAChildOf (dir)) inside = true;
@@ -260,18 +267,18 @@ private:
         {
             auto* fmt = formats.getFormat (fi);
             juce::FileSearchPath where;
-            for (auto& dir : (fmt->getName() == "VST3" ? dirs3 : dirs2))
+            for (auto& dir : dirsOf (fmt->getName()))
             {
-                if (dir.isDirectory()) where.add (dir); else ++missingDirs;
+                if (dir.isDirectory()) where.add (dir); else if (fmt->getName() != "CLAP") ++missingDirs;   // (the usual CLAP folders are filled in for everyone, so they may be absent)
             }
             for (auto& f : fmt->searchPathsForPlugins (where, true, true))
                 if (forceAll || (! list.isListingUpToDate (f, *fmt) && ! list.getBlacklistedFiles().contains (f)))
                     todo.add (f);
         }
-        if (dirs2.isEmpty() && dirs3.isEmpty())
+        if (dirs2.isEmpty() && dirs3.isEmpty() && dirsC.isEmpty())
         {
             save();
-            setStatus ("No plug-in folders set - add your VST2 / VST3 folders in Options (Config)");
+            setStatus ("No plug-in folders set - add your VST2, VST3 or CLAP folders in Options (Config)");
             return;
         }
 
@@ -330,9 +337,10 @@ private:
         for (auto& j : jobs) j.proc->kill();
         save();
         tmp.deleteRecursively();
-        int nv2 = 0, nv3 = 0;
-        for (auto& t : list.getTypes()) (t.pluginFormatName == "VST3" ? nv3 : nv2)++;
-        setStatus ("Found " + juce::String (list.getNumTypes()) + " plug-ins  (" + juce::String (nv3) + " VST3, " + juce::String (nv2) + " VST2)"
+        int nv2 = 0, nv3 = 0, nvc = 0;
+        for (auto& t : list.getTypes()) (t.pluginFormatName == "VST3" ? nv3 : t.pluginFormatName == "CLAP" ? nvc : nv2)++;
+        setStatus ("Found " + juce::String (list.getNumTypes()) + " plug-ins  (" + juce::String (nv3) + " VST3, " + juce::String (nv2) + " VST2, " + juce::String (nvc) + " CLAP)"
+                   + (dirs2.isEmpty() && dirs3.isEmpty() ? juce::String ("  -  no VST folders set in Config > General, so only CLAP was scanned") : juce::String())
                    + (missingDirs > 0 ? "  -  " + juce::String (missingDirs) + " folder(s) not found" : juce::String())
                    + (failedCount > 0 ? "  -  " + juce::String (failedCount) + " file(s) could not be read" : juce::String()));
     }
@@ -386,6 +394,11 @@ inline void runPluginScan (const juce::String& file, const juce::File& out)
     if (juce::File (file).hasFileExtension ("dll"))
     {
         vst2::Format fmt;
+        fmt.findAllTypesForFile (found, file);
+    }
+    else if (juce::File (file).hasFileExtension ("clap"))
+    {
+        clapfmt::Format fmt;
         fmt.findAllTypesForFile (found, file);
     }
     else
@@ -477,7 +490,7 @@ public:
         listBox.setRowHeight (28);
         addAndMakeVisible (listBox);
         rescan.setButtonText ("Rescan");
-        rescan.setTooltip ("Scan the VST2 and VST3 folders set in the options for new plug-ins");
+        rescan.setTooltip ("Scan the VST2, VST3 and CLAP folders set in the options for new plug-ins");
         rescan.onClick = [this] { host.startScan (false); };
         addAndMakeVisible (rescan);
         select.setButtonText ("Select");

@@ -3,6 +3,8 @@
 #include "Stretch.h"
 #include "Spectral.h"
 #include "FxMath.h"
+#include "HqDsp.h"
+#include "AnalogSynth.h"
 
 namespace tk
 {
@@ -61,8 +63,10 @@ struct FxScope
 
 // The impulse response of a space of the convolution reverb (left, right), as it is used: for the effect and for the picture of it
 void convImpulse (int space, double seconds, double sampleRate, std::vector<float> (&h)[2]);
+void convImpulse (const ImpulseFile& file, double seconds, double sampleRate, std::vector<float> (&h)[2]);
 
 const EffectDef& effectDef (int type);
+inline int oldParamCount (int type) { return type == 1 ? 3 : type == 2 ? 5 : type == 3 ? 4 : type == 6 ? 5 : type == 13 ? 6 : effectDef (type).numParams; }   // the settings an effect had before 0.3.264 (songs of then say nothing about the new ones)
 void resetSlot (EffectSlot&, int type);
 
 float normToValue (const ParamDef&, float norm);
@@ -86,13 +90,26 @@ class EffectProcessor
 {
 public:
     void prepare (double sampleRate);
-    void setType (int t);
+    // hqSound: the sound of 0.3.264 (Song::hqSound): Distort oversampled, smooth Filter and Delay, the dense Reverb
+    void setType (int t, bool hqSound = false);
     int getType() const { return type; }
+    bool isHq() const { return hqOn; }
+    void sync (int t, bool hqSound) { if (type != t || hqOn != hqSound) setType (t, hqSound); }
+    void setImpulse (const ImpulseRef* i) { impulse = i; }   // the Convolver's own impulse response (the song keeps it alive while its lock is held)
+    void setSide (const float* sl, const float* sr2) { sideL = sl; sideR = sr2; }   // Compress, Gate: what they listen to (null: their own sound)
+    void setLive (bool b) { live = b; }   // plays in the app (heavy preparations go to another thread); false: an export, everything in step
     // p = effective parameter values for this chunk (real units)
     void process (const float* p, float* l, float* r, int n, double bpm);
     const HalfScope* halfScope() const { return hscope.get(); }
     const FxScope* fxScope() const { return shared.load (std::memory_order_acquire); }
-    int latency() const { return type == kFxSpectral && spc != nullptr ? spc->latency() : 0; }   // samples the sound comes out later
+    int latency() const { return type == kFxSpectral && spc != nullptr ? spc->latency() : latencyOf (type, sr, hqOn); }   // samples the sound comes out later
+    // what the delay compensation counts for an effect (the Limiter and Distort: only in songs with the new sound, so old songs keep their timing)
+    static int latencyOf (int type, double sampleRate, bool hqSound)
+    {
+        if (type == kFxSpectral) return spectral::latencyFor (sampleRate);
+        if (! hqSound) return 0;
+        return type == 8 ? juce::jmax (8, (int) (sampleRate * 0.002)) : type == 5 ? hq::DistCore::kDelay : 0;
+    }
     void setNoteHint (float hz) { noteHint = hz; }   // the note that plays on the lane (Spectral, pitch from MIDI), 0 = none
     const spectral::Live* spectralState() const { return spc.get(); }   // (tests)
 
@@ -113,6 +130,9 @@ private:
     struct Allpass { std::vector<float> buf; int idx = 0; };
 
     void processFilter (const float*, float*, float*, int);
+    void processFilterHq (const float*, float*, float*, int);
+    void processReverbHq (const float*, float*, float*, int);
+    void processDistHq (const float*, float*, float*, int);
     void processDelay (const float*, float*, float*, int, double bpm);
     void processReverb (const float*, float*, float*, int);
     void processChorus (const float*, float*, float*, int);
@@ -139,6 +159,23 @@ private:
 
     int type = 0;
     double sr = 44100.0;
+    bool hqOn = false, live = false;
+    const ImpulseRef* impulse = nullptr;
+    const float *sideL = nullptr, *sideR = nullptr;
+
+    // Filter with the new sound (or an analog model): the cutoff and resonance glide, so automation makes no steps
+    va::SvfK fk; va::SvfS fs[2]; va::LadderK flk; va::LadderS fls[2];
+    float fCut = -1.0f, fRes = 0.0f, fDrv = 0.0f; int fType = -1, fModel = -1, fCtl = 0;
+    double sv1[2] {}, sv2[2] {};
+    hq::Shaper fsh[2];
+    // Delay with the new sound: a new time fades over from the old one; the tone filters in the feedback
+    double dNow = -1.0, dOld = -1.0; float dFade = 1.0f;
+    float dLp[2] {}, dHp[2] {};
+    float preZ = 0.0f;
+    std::unique_ptr<hq::DenseReverb> dense;
+    std::unique_ptr<hq::DistCore> dist;
+    std::vector<float> rvPre[2]; int rvW = 0;   // pre-delay of the old Reverb
+    std::vector<float> dryBuf[2]; int dryW = 0;
 
     Biquad bq;
     float lastType = -1, lastCut = -1, lastQ = -1;

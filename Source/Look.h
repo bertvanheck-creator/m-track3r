@@ -224,8 +224,11 @@ static inline float topFontScale (const juce::Component& c)
     return 1.0f;
 }
 
+// 0.3.264: letters under 11 points were hard to read; what asks for less gets most of the way back to 11 (9 becomes 10.2)
+static inline float readableSize (float h) { return h < 11.0f ? 11.0f - (11.0f - h) * 0.4f : h; }
 static inline juce::Font uiFont (float h, bool bold = false)
 {
+    h = readableSize (h);
     return juce::Font (juce::FontOptions (uiFamily(), h, bold ? juce::Font::bold : juce::Font::plain));
 }
 
@@ -608,6 +611,14 @@ public:
         if ((bool) b.getProperties()["slot"]) { c = b.getToggleState() ? (th.studio ? th.accentText : th.text) : th.textDim; g.setFont (uiFont (12.0f, b.getToggleState())); g.setColour (c); g.drawText (b.getButtonText(), b.getLocalBounds().reduced (6, 0), juce::Justification::centred, true); return; }
         if (! b.isEnabled()) c = c.withAlpha (0.4f);
         g.setColour (c);
+        if (b.getButtonText() == "+" || b.getButtonText() == "-")   // (0.3.264: drawn, so a narrow button never shows "...")
+        {
+            const auto m = b.getLocalBounds().toFloat().getCentre();
+            const float a = juce::jlimit (3.0f, 5.5f, (float) juce::jmin (b.getWidth(), b.getHeight()) * 0.24f);
+            g.fillRect (m.x - a, m.y - 0.8f, 2.0f * a, 1.6f);
+            if (b.getButtonText() == "+") g.fillRect (m.x - 0.8f, m.y - a, 1.6f, 2.0f * a);
+            return;
+        }
         g.setFont (tab ? uiFont (13.5f, true) : getTextButtonFont (b, b.getHeight()));
         g.drawText (b.getButtonText(), b.getLocalBounds().reduced (4, 0), juce::Justification::centred, true);
     }

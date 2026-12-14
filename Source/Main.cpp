@@ -96,7 +96,7 @@ public:
         drawIcon (g, juce::Rectangle<float> (30, 30, 320, 320));
         drawWordmark (g, 400.0f, 62.0f, 176.0f, juce::Colours::white, juce::Colour (0xff22d3ee));
         g.setFont (juce::Font (juce::FontOptions (tk::uiFamily(), 40.0f, juce::Font::plain)).withExtraKerningFactor (0.16f));
-        g.setColour (juce::Colour (0xffa78bfa)); g.drawText (juce::String::fromUTF8 ("TRACKER  \xc2\xb7  SYNTHS  \xc2\xb7  DAW"), juce::Rectangle<float> (408, 268, 950, 60), juce::Justification::centredLeft, false);
+        g.setColour (juce::Colour (0xffa78bfa)); g.drawText ("WRITE IT.  HEAR IT.  SEE IT.", juce::Rectangle<float> (408, 268, 950, 60), juce::Justification::centredLeft, false);
         save (logo, "logo.png");
     }
 
@@ -149,7 +149,7 @@ public:
             drawWordmark (g, x0, 62.0f, 68.0f, th.text, th.accent2);
             g.setFont (juce::Font (juce::FontOptions (tk::uiFamily(), 15.0f, juce::Font::plain)).withExtraKerningFactor (0.16f));
             g.setColour (th.accent.interpolatedWith (th.text, th.dark ? 0.35f : 0.15f));
-            g.drawText (juce::String::fromUTF8 ("TRACKER  \xc2\xb7  SYNTHS  \xc2\xb7  DAW"), juce::Rectangle<float> (x0 + 4, 146, 400, 22), juce::Justification::centredLeft, false);
+            g.drawText ("WRITE IT.  HEAR IT.  SEE IT.", juce::Rectangle<float> (x0 + 4, 146, 400, 22), juce::Justification::centredLeft, false);
             g.setFont (juce::Font (juce::FontOptions (tk::uiFamily(), 13.0f, juce::Font::plain)));
             g.setColour (th.textDim);
             g.drawText ("Version " + juce::String (JUCE_APPLICATION_VERSION_STRING), juce::Rectangle<float> (x0 + 4, 176, 300, 20), juce::Justification::centredLeft, false);
@@ -171,7 +171,7 @@ public:
             g.drawText (loaded && frame > 6 ? juce::String ("Starting") + juce::String::repeatedString (".", dots) : juce::String ("Loading") + juce::String::repeatedString (".", dots),
                         juce::Rectangle<float> (sx + 2.0f, sy + 20.0f, 300.0f, 22.0f), juce::Justification::centredLeft, false);
             g.setColour (th.textDim);
-            g.drawText ("Tracker, synths and effects in one window", juce::Rectangle<float> (W - 44.0f - 400.0f, sy + 20.0f, 400.0f, 22.0f), juce::Justification::centredRight, false);
+            g.drawText (juce::String::fromUTF8 ("Tracker  \xc2\xb7  Synths  \xc2\xb7  DAW"), juce::Rectangle<float> (W - 44.0f - 400.0f, sy + 20.0f, 400.0f, 22.0f), juce::Justification::centredRight, false);
         }
     private:
         static constexpr int kTotal = 50; // frames of 30 ms the splash is shown (1.5 s)

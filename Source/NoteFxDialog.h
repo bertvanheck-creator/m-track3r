@@ -130,7 +130,7 @@ public:
             l.setFont (uiFont (size, bold));
             addAndMakeVisible (l);
         };
-        lbl (titleL, "Note effects: track " + juce::String (lead).paddedLeft ('0', 2) + (song.tracks[lead].name.isNotEmpty() ? "  " + song.tracks[lead].name : juce::String()), 16.0f, true);
+        lbl (titleL, "Note effects: " + trackTitle (song, lead), 16.0f, true);
         onBtn.setButtonText ("Note effects on  (chord stack, strum, arpeggiator, repeat, ratchet)");
         onBtn.setTooltip ("The effects are applied while the song plays; the pattern is not changed until you press Bake.");
         onBtn.onClick = [this] { push(); };

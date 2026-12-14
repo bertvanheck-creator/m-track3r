@@ -1,4 +1,5 @@
 #pragma once
+#include "MidiLearn.h"
 #include "FxUi.h"
 #include "FloatWin.h"
 
@@ -27,6 +28,7 @@ public:
         modeBox.addItem ("Group  (assigned tracks only play through this rack)", 2);
         modeBox.onChange = [this] { const juce::ScopedLock sl (song.lock); song.racks[(size_t) current].group = modeBox.getSelectedId() == 2; };
         addAndMakeVisible (modeBox);
+        levelSl.onMenu = [this] { midilearn::menu (levelSl, "Level of " + song.racks[(size_t) current].name, rackAddr (current), 0, false); };
         levelSl.setSliderStyle (juce::Slider::LinearHorizontal);
         levelSl.setRange (0.0, 2.0, 0.01);
         levelSl.setSkewFactorFromMidPoint (0.7);
@@ -101,7 +103,7 @@ private:
     struct TrackRow : public juce::Component
     {
         juce::ToggleButton on;
-        juce::Slider send;
+        LearnSlider send;
         int lane = 0;
         void resized() override
         {
@@ -149,8 +151,9 @@ private:
             if (song.tracks[t].joined) continue;
             auto row = std::make_unique<TrackRow>();
             row->lane = t;
-            row->on.setButtonText (juce::String (t).paddedLeft ('0', 2) + "  " + song.tracks[t].name);
+            row->on.setButtonText (trackTitle (song, t));
             row->on.setToggleState (song.tracks[t].send[current] > 0.0f, juce::dontSendNotification);
+            row->send.onMenu = [this, sp = &row->send, t] { midilearn::menu (*sp, "Send of " + trackTitle (song, t), t, kLearnSend - current, false); };
             row->send.setSliderStyle (juce::Slider::LinearHorizontal);
             row->send.setRange (0.0, 1.0, 0.01);
             row->send.setTextBoxStyle (juce::Slider::TextBoxRight, false, 48, 20);
@@ -204,7 +207,7 @@ private:
     juce::TextButton tabs[kMaxRacks];
     juce::TextEditor nameEdit;
     juce::ComboBox modeBox;
-    juce::Slider levelSl;
+    LearnSlider levelSl;
     juce::ToggleButton muteBtn;
     juce::Label nameL, modeL, levelL, fxL, trkL;
     juce::TextButton allBtn, noneBtn;

@@ -123,7 +123,7 @@ inline void reductionMeter (juce::Graphics& g, const FxPanel& p, R r, float db, 
     if (h > 0.5f) { g.setColour (p.warm (0.75f)); g.fillRoundedRectangle (r.withHeight (h), 4.0f); }
     if (p.compact()) return;
     label (g, "GR", r.getCentreX(), r.getBottom() - 29.0f, muted(), 9.5f, true, r.getWidth() + 8.0f, juce::Justification::centred);
-    label (g, db < 0.05f ? juce::String ("0") : "-" + juce::String (db, db < 9.95f ? 1 : 0), r.getCentreX(), r.getBottom() - 16.0f, ink(), 10.5f, true, r.getWidth() + 14.0f, juce::Justification::centred);
+    label (g, db < 0.05f ? juce::String ("0") : "-" + (db < 9.95f ? juce::String (db, 1) : juce::String (juce::roundToInt (db))), r.getCentreX(), r.getBottom() - 16.0f, ink(), 10.5f, true, r.getWidth() + 14.0f, juce::Justification::centred);
 }
 
 // the spectrum of the newest samples, per column of a logarithmic frequency axis; falls back slowly
@@ -191,7 +191,9 @@ struct FilterView : FxDisplay
     static constexpr float kBot = -36.0f, kTop = 24.0f;
     Spectrum in, out;
     float startQ = 0.7f, startY = 0.0f;
-    float gainDb (float f) const { const float sr = panel.sampleRate(); return (float) fxmath::toDb (fxmath::filterGain (fxmath::filterCoefs (std::round (panel.p (0)), panel.p (1), panel.p (2), sr), f, sr)); }
+    float gainDb (float f) const { const float sr = panel.sampleRate();
+        if (panel.p (0) < 0.5f && std::lround (panel.p (3)) == 1) return (float) fxmath::toDb (fxmath::ladderGain (panel.p (1), panel.p (2), f, sr));   // (the transistor ladder)
+        return (float) fxmath::toDb (fxmath::filterGain (fxmath::filterCoefs (std::round (panel.p (0)), panel.p (1), panel.p (2), sr), f, sr)); }
     juce::Point<float> knob() const { const auto r = plot(); return { logX (panel.p (1), r), yDb (gainDb (panel.p (1)), r, kBot, kTop) }; }
     void paint (juce::Graphics& g, const FxData& d) override
     {
@@ -571,7 +573,8 @@ struct CompressView : FxDisplay
     R redArea() const   { const auto r = histArea(); return brief() ? r.withHeight (r.getHeight() * 0.28f).withTrimmedRight (44.0f) : r.withHeight (46.0f); }   // (compact: short of the tag)
     R levelArea() const { return histArea().withTrimmedTop (brief() ? redArea().getHeight() + 3.0f : 52.0f); }
     R meterArea() const { auto r = plot(); if (brief()) return r.removeFromRight (7.0f); return r.removeFromRight (26.0f).withTrimmedTop (18.0f); }
-    float outDb (float in) const { return in + fxmath::compReductionDb (in, panel.p (0), panel.p (1)) + panel.p (4); }
+    float outDb (float in) const { const float cut = fxmath::compReductionDb (in, panel.p (0), panel.p (1), panel.p (5)) + panel.p (4), mix = panel.p (6);
+        return in + (mix < 1.0f ? (float) fxmath::toDb (1.0f - mix + mix * std::pow (10.0f, cut / 20.0f)) : cut); }
     juce::Point<float> at (float in, float out) const { const auto r = curveArea(); return { r.getX() + r.getWidth() * (juce::jlimit (kBot, 0.0f, in) - kBot) / -kBot, yDb (out, r, kBot, kOutTop) }; }
     juce::Point<float> threshKnob() const { return at (panel.p (0), outDb (panel.p (0))); }
     juce::Point<float> ratioKnob() const { return at (0.0f, outDb (0.0f)); }
@@ -785,6 +788,7 @@ struct ConvView : FxDisplay
     using FxDisplay::FxDisplay;
     std::vector<float> ir[2];
     int space = -1, step = -1;
+    juce::int64 shownFile = 0;
     float tone = -1.0f, width = -1.0f, dragAxis = 0.0f;
     int which = 1;
     R area() const { return plot(); }
@@ -803,9 +807,12 @@ struct ConvView : FxDisplay
     {
         const int sp = juce::jlimit (0, 4, juce::roundToInt (panel.p (0))), st = juce::roundToInt (length() * 10.0f);
         const float tn = panel.p (3), wd = panel.p (4);
-        if (sp == space && st == step && tn == tone && wd == width) return;
-        space = sp; step = st; tone = tn; width = wd;
-        convImpulse (sp, 0.1 * st, 44100.0, ir);
+        const ImpulseRef own = panel.p (6) > 0.5f && panel.impulse ? panel.impulse() : nullptr;
+        const juce::int64 id = own != nullptr ? own->id : 0;
+        if (sp == space && st == step && tn == tone && wd == width && id == shownFile) return;
+        space = sp; step = st; tone = tn; width = wd; shownFile = id;
+        if (own != nullptr) { convImpulse (*own, 0.1 * st, 44100.0, ir); for (auto& h : ir) h.resize ((size_t) (4410 * st), 0.0f); }   // (a short file: silence up to the length)
+        else convImpulse (sp, 0.1 * st, 44100.0, ir);
         const float a = 1.0f - std::exp (-6.2831853f * juce::jmin (tn, 19845.0f) / 44100.0f);
         for (auto& h : ir) { float z = 0.0f; for (float& v : h) { z += a * (v - z); v = z; } }
         for (size_t i = 0; i < ir[0].size(); ++i)

@@ -95,9 +95,11 @@ enum : int32_t { flagHasEditor = 1, flagCanReplacing = 16, flagProgramChunks = 3
 // plug-in look like a normal local one to the rest of this file.
 // Reads the export table of a DLL straight from the file (nothing is loaded or run). Returns 64 or 32 (the DLL's bitness) when it exports
 // VSTPluginMain or main, else 0.
-inline int vstDllBits (const juce::File& f)
+inline int dllBits (const juce::File& f, const juce::StringArray& entries);
+inline int vstDllBits (const juce::File& f) { return f.hasFileExtension ("dll") ? dllBits (f, { "VSTPluginMain", "main" }) : 0; }
+inline int dllBits (const juce::File& f, const juce::StringArray& entries)   // (entries: one of these functions has to be in it)
 {
-    if (! f.hasFileExtension ("dll") || f.isDirectory()) return 0;
+    if (f.isDirectory()) return 0;
     juce::FileInputStream in (f);
     if (! in.openedOk() || in.getTotalLength() < 512) return 0;
     auto u16 = [&] (juce::int64 at) { in.setPosition (at); return (juce::uint32) (juce::uint16) in.readShort(); };
@@ -139,7 +141,7 @@ inline int vstDllBits (const juce::File& f)
         char buf[24] = {};
         in.read (buf, 23);
         const juce::String s (buf);
-        if (s == "VSTPluginMain" || s == "main") return is64 ? 64 : 32;
+        if (entries.contains (s)) return is64 ? 64 : 32;
     }
     return 0;
 }

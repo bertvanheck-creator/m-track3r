@@ -5,6 +5,7 @@
 #include "SynthTables.h"
 #include "AnalogPresets.h"
 #include "NeuroData.h"
+#include "Slicer.h"
 #include <algorithm>
 #include <cmath>
 
@@ -64,10 +65,159 @@ static juce::var fxToVar (const EffectSlot* fx)
         juce::Array<juce::var> p;
         for (int k = 0; k < juce::jmax (kFxMidParams, effectDef (fx[i].type == kPluginFx ? 0 : fx[i].type).numParams); ++k) p.add (fx[i].p[k]);   // (twelve at least, as before 0.3.260)
         o->setProperty ("p", p);
+        if (fx[i].type > 0 && fx[i].type < kNumEffects && effectDef (fx[i].type).numParams != oldParamCount (fx[i].type)) o->setProperty ("np", effectDef (fx[i].type).numParams);   // (0.3.264: how many of them mean something)
+        if (fx[i].side >= 0) o->setProperty ("side", fx[i].side);
+        if (fx[i].type == 13 && fx[i].impulse != nullptr) o->setProperty ("ir", fx[i].impulse->toVar());
         if (fx[i].plugin.isSet()) o->setProperty ("plugin", pluginToVar (fx[i].plugin));
         a.add (juce::var (o));
     }
     return juce::var (a);
+}
+
+// 0.3.264: sound inside a song file as FLAC
+juce::String Song::toFlac (const juce::AudioBuffer<float>& b, double rate, int bits, float& scale)
+{
+    const int nc = juce::jlimit (0, 2, b.getNumChannels()), n = b.getNumSamples();
+    scale = 1.0f;
+    if (nc < 1 || n < 1) return {};
+    float pk = 0.0f;
+    for (int c = 0; c < nc; ++c) pk = juce::jmax (pk, b.getMagnitude (c, 0, n));
+    juce::AudioBuffer<float> t;
+    const juce::AudioBuffer<float>* src = &b;
+    if (pk > 0.9999f) { scale = pk * 1.0002f; t.makeCopyOf (b); t.applyGain (1.0f / scale); src = &t; }
+    juce::MemoryBlock mb;
+    juce::FlacAudioFormat flac;
+    auto os = std::make_unique<juce::MemoryOutputStream> (mb, false);
+    std::unique_ptr<juce::AudioFormatWriter> w (flac.createWriterFor (os.get(), juce::jlimit (8000.0, 192000.0, std::round (rate)), (unsigned) nc, bits, {}, 3));
+    if (w == nullptr) return {};
+    os.release();
+    w->writeFromAudioSampleBuffer (*src, 0, n);
+    w.reset();
+    return mb.toBase64Encoding();
+}
+bool Song::fromFlac (const juce::String& s, juce::AudioBuffer<float>& out, double maxSeconds)
+{
+    juce::MemoryBlock mb;
+    if (s.isEmpty() || ! mb.fromBase64Encoding (s) || mb.getSize() == 0) return false;
+    juce::FlacAudioFormat flac;
+    std::unique_ptr<juce::AudioFormatReader> rd (flac.createReaderFor (new juce::MemoryInputStream (mb, false), true));
+    if (rd == nullptr || rd->lengthInSamples <= 0 || rd->numChannels < 1 || (double) rd->lengthInSamples > 192000.0 * maxSeconds) return false;
+    out.setSize ((int) juce::jmin (rd->numChannels, 2u), (int) rd->lengthInSamples);
+    return rd->read (&out, 0, out.getNumSamples(), 0, true, true);
+}
+// a number that says which sound this is (never 0)
+static juce::int64 soundId (const juce::AudioBuffer<float>& b, double rate)
+{
+    juce::uint64 h = 1469598103934665603ull;
+    auto mix = [&h] (juce::uint64 v) { h = (h ^ v) * 1099511628211ull; h ^= h >> 29; };
+    const int n = b.getNumSamples(), nc = b.getNumChannels();
+    mix ((juce::uint64) n); mix ((juce::uint64) nc); mix ((juce::uint64) juce::roundToInt (rate));
+    if (n > 0 && nc > 0)
+        for (int k = 0; k < 4096; ++k) mix ((juce::uint64) (juce::roundToInt (b.getSample (k % nc, (int) ((juce::int64) (n - 1) * k / 4095)) * 30000.0f) + 400000));
+    h &= 0x7fffffffffffull;   // (a JSON number keeps 53 bits)
+    return h == 0 ? 1 : (juce::int64) h;
+}
+// the impulse responses that are in use, by number: a co-op player's settings only name them
+static std::vector<std::pair<juce::int64, std::weak_ptr<const ImpulseFile>>>& impulsePool() { static std::vector<std::pair<juce::int64, std::weak_ptr<const ImpulseFile>>> p; return p; }
+static juce::CriticalSection& impulsePoolLock() { static juce::CriticalSection l; return l; }
+static void poolImpulse (juce::int64 id, const std::shared_ptr<const ImpulseFile>& f)
+{
+    const juce::ScopedLock sl (impulsePoolLock());
+    auto& p = impulsePool();
+    p.erase (std::remove_if (p.begin(), p.end(), [id] (const auto& e) { return e.second.expired() || e.first == id; }), p.end());
+    p.push_back ({ id, f });
+}
+std::shared_ptr<const ImpulseFile> ImpulseFile::make (const juce::String& name, juce::AudioBuffer<float> audio, double rate)
+{
+    if (audio.getNumSamples() < 2 || audio.getNumChannels() < 1 || ! (rate >= 2000.0 && rate <= 768000.0)) return nullptr;
+    auto f = std::make_shared<ImpulseFile>();
+    const int n = juce::jmin (audio.getNumSamples(), (int) (rate * 6.0));   // (the effect plays at most four seconds of it)
+    f->name = name.substring (0, 120); f->rate = rate;
+    f->audio.setSize (juce::jmin (2, audio.getNumChannels()), n);
+    for (int c = 0; c < f->audio.getNumChannels(); ++c)
+        for (int i = 0; i < n; ++i) { const float x = audio.getSample (c, i); f->audio.setSample (c, i, std::isfinite (x) ? x : 0.0f); }
+    f->id = soundId (f->audio, rate);
+    float scale = 1.0f;
+    f->flac = Song::toFlac (f->audio, rate, 24, scale);   // (the level does not matter: the effect sets its own)
+    poolImpulse (f->id, f);
+    return f;
+}
+juce::var ImpulseFile::toVar() const
+{
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("id", id); o->setProperty ("n", name); o->setProperty ("sr", rate); o->setProperty ("flac", flac);
+    return juce::var (o);
+}
+std::shared_ptr<const ImpulseFile> ImpulseFile::fromVar (const juce::var& v)
+{
+    if (! v.isObject()) return nullptr;
+    const auto want = (juce::int64) v["id"];
+    if (want != 0)
+    {
+        const juce::ScopedLock sl (impulsePoolLock());
+        for (auto& e : impulsePool()) if (e.first == want) if (auto f = e.second.lock()) return f;
+    }
+    auto made = readVar (v);
+    if (made != nullptr && want != 0)
+    {
+        if (made->id != want) const_cast<ImpulseFile&> (*made).id = want;   // (rounding to 24 bits may give another number: the one of the file counts)
+        poolImpulse (want, made);
+    }
+    return made;
+}
+std::shared_ptr<const ImpulseFile> ImpulseFile::readVar (const juce::var& v)
+{
+    juce::AudioBuffer<float> b;
+    const double sr = (double) v["sr"];
+    if (! v.isObject() || ! Song::fromFlac (v["flac"].toString(), b, 10.0)) return nullptr;
+    return make (v["n"].toString(), std::move (b), sr);
+}
+// Clips that were read know only the number of their sound until this has run (patternFromVar looks it up among the sounds that are known)
+static juce::CriticalSection& clipPoolLock() { static juce::CriticalSection l; return l; }
+static std::vector<std::pair<juce::int64, std::weak_ptr<const ClipAudio>>>& clipPool() { static std::vector<std::pair<juce::int64, std::weak_ptr<const ClipAudio>>> p; return p; }
+static void rememberClip (juce::int64 id, const std::shared_ptr<const ClipAudio>& a)
+{
+    const juce::ScopedLock sl (clipPoolLock());
+    auto& p = clipPool();
+    p.erase (std::remove_if (p.begin(), p.end(), [id] (const auto& e) { return e.second.expired() || e.first == id; }), p.end());
+    p.push_back ({ id, a });
+}
+static std::shared_ptr<const ClipAudio> findClip (juce::int64 id)
+{
+    const juce::ScopedLock sl (clipPoolLock());
+    for (auto& e : clipPool()) if (e.first == id) return e.second.lock();
+    return nullptr;
+}
+
+std::shared_ptr<const ClipAudio> ClipAudio::make (const juce::String& name, juce::AudioBuffer<float> audio, double rate)
+{
+    if (audio.getNumSamples() < 2 || audio.getNumChannels() < 1 || ! (rate >= 2000.0 && rate <= 768000.0)) return nullptr;
+    auto f = std::make_shared<ClipAudio>();
+    f->name = name.substring (0, 120); f->rate = rate; f->audio = std::move (audio);
+    const int n = f->audio.getNumSamples(), nc = f->audio.getNumChannels();
+    for (int c = 0; c < nc; ++c) { float* d = f->audio.getWritePointer (c); for (int i = 0; i < n; ++i) if (! std::isfinite (d[i])) d[i] = 0.0f; }
+    f->id = soundId (f->audio, rate);
+    f->peaks.resize ((size_t) (n / 256 + 1), 0.0f);
+    for (size_t k = 0; k < f->peaks.size(); ++k)
+        for (int c = 0; c < nc; ++c) if (const int at = (int) k * 256, m = juce::jmin (256, n - at); m > 0) f->peaks[k] = juce::jmax (f->peaks[k], f->audio.getMagnitude (c, at, m));
+    rememberClip (f->id, f);
+    return f;
+}
+
+const std::vector<int>& ClipAudio::hits (int mode) const
+{
+    const int i = mode == 2 ? 1 : mode == 3 ? 2 : 0;
+    std::call_once (hitOnce[i], [&] { hitList[i] = detectSlices (audio, rate, i == 1 ? 0.3f : i == 2 ? 0.55f : 0.45f, 1 << 20);
+        // (a slice begins a little before its attack; here the attack itself has to be in the right place: it starts where the sound reaches a seventh of what it rises to, less the short fade between two pieces)
+        const int len = audio.getNumSamples(), nc = audio.getNumChannels(), look = (int) (0.025 * rate), back = (int) (0.0017 * rate);
+        for (auto& h : hitList[i])
+        {
+            if (h <= 0) continue;
+            const int n = juce::jmin (look, len - h); float pk = 0.0f;
+            for (int c = 0; c < nc; ++c) pk = juce::jmax (pk, audio.getMagnitude (c, h, n));
+            for (int p = h; p < h + n; ++p) { float a = 0.0f; for (int c = 0; c < nc; ++c) a = juce::jmax (a, std::abs (audio.getSample (c, p))); if (a >= pk * 0.14f) { h = juce::jmax (h, p - back); break; } }
+        } });
+    return hitList[i];
 }
 
 static void fxFromVar (const juce::var& v, EffectSlot* fx)
@@ -82,12 +232,16 @@ static void fxFromVar (const juce::var& v, EffectSlot* fx)
             if (ty == 7 && o.hasProperty ("plugin")) ty = kPluginFx;
             resetSlot (fx[i], ty);
             fx[i].bypass = (bool) o["bypass"];
+            fx[i].side = o.hasProperty ("side") ? juce::jlimit (-1, kMaxTracks - 1, (int) o["side"]) : -1;
+            if (fx[i].type == 13 && o.hasProperty ("ir")) fx[i].impulse = ImpulseFile::fromVar (o["ir"]);
             if (auto* p = o["p"].getArray())
             {
                 // (0.3.262: inside the range of each setting - a damaged file could hand an effect a delay time or size it was never made for)
                 const auto& d = effectDef (fx[i].type);
+                const int known = fx[i].type == kPluginFx ? kMaxFxParams : o.hasProperty ("np") ? juce::jlimit (0, kMaxFxParams, (int) o["np"]) : oldParamCount (fx[i].type);
                 for (int k = 0; k < juce::jmin (kMaxFxParams, p->size()); ++k)
                 {
+                    if (k >= known && k < d.numParams) continue;   // (a setting this song did not have yet: its default)
                     const double x = (double) (*p)[k];
                     if (k < d.numParams && fx[i].type != kPluginFx)
                         fx[i].p[k] = std::isfinite (x) ? (float) juce::jlimit ((double) d.params[k].min, (double) d.params[k].max, x) : d.params[k].def;
@@ -509,12 +663,14 @@ void Song::initEmpty()
     notes.clear(); scaleType = -1; scaleRoot = 0;
     tuning = Tuning {};
     grooves.clear(); grooveSel = -1; grooveAmount = 0.7f; grooveTiming = 1.0f; grooveAccent = 0.5f; grooveLive = true;
-    scenes.clear(); sessionQuant = 2;
+    scenes.clear(); sessionQuant = 2; midiMap.clear();
     mods.clear();
     for (auto& l : lfos) l = ModLfo {};
     bpm = 125.0f;
     lpb = 4;
     ticks = 6;
+    sigNum = sigDen = 4;
+    hqSound = false;
     numTracks = 16;
     masterVol = 0.8f;
     visual.reset();
@@ -647,6 +803,8 @@ juce::var Song::metaToVar() const
     root->setProperty ("bpm", bpm);
     root->setProperty ("lpb", lpb);
     root->setProperty ("ticks", ticks);
+    if (sigNum != 4 || sigDen != 4) { juce::Array<juce::var> m; m.add (sigNum); m.add (sigDen); root->setProperty ("meter", m); }
+    if (hqSound) root->setProperty ("hq", 1);
     root->setProperty ("numTracks", numTracks);
     root->setProperty ("master", masterVol);
     if (! visual.isDefault()) root->setProperty ("visual", visual.toVar());
@@ -774,6 +932,39 @@ bool Song::embedsPcm (const Instrument& i, bool embedFileSamples)
 void Song::addPcm (juce::DynamicObject& o, const Instrument& i)
 {
     const int nc = i.sample.getNumChannels(), n = i.sample.getNumSamples();
+    // (0.3.264) a sound with more in it than 16 bits can hold (a 24-bit recording, an edited sample, anything above full scale) is kept as 24-bit FLAC
+    bool fine = false;
+    for (int c = 0; c < nc && ! fine; ++c)
+    {
+        const float* d = i.sample.getReadPointer (c);
+        for (int k = 0; k < n && ! fine; ++k) { const float a = d[k] * 32767.0f, b = d[k] * 32768.0f; fine = (std::abs (a - std::round (a)) > 0.02f && std::abs (b - std::round (b)) > 0.02f) || std::abs (d[k]) > 1.00001f; }
+    }
+    if (fine)
+    {
+        static juce::CriticalSection cacheLock;
+        struct Kept { juce::int64 id; juce::String flac; float scale; };
+        static std::vector<Kept> cache;                                // (encoding takes a moment and songs are saved again and again)
+        juce::int64 id = soundId (i.sample, i.sampleRate);
+        {   // every sample counts here: one changed sample is another sound
+            juce::uint64 h = (juce::uint64) id;
+            for (int c = 0; c < nc; ++c) { const auto* d = reinterpret_cast<const juce::uint32*> (i.sample.getReadPointer (c)); for (int k = 0; k < n; ++k) h = (h ^ d[k]) * 1099511628211ull; }
+            id = (juce::int64) h;
+        }
+        Kept kept { 0, {}, 1.0f };
+        { const juce::ScopedLock sl (cacheLock); for (auto& k : cache) if (k.id == id) kept = k; }
+        if (kept.flac.isEmpty())
+        {
+            kept.id = id; kept.flac = toFlac (i.sample, i.sampleRate, 24, kept.scale);
+            const juce::ScopedLock sl (cacheLock);
+            if (cache.size() >= 64) cache.erase (cache.begin());
+            cache.push_back (kept);
+        }
+        if (kept.flac.isNotEmpty())
+        {
+            o.setProperty ("pcmf", kept.flac); o.setProperty ("pcmg", (double) kept.scale); o.setProperty ("pcmCh", nc); o.setProperty ("rate", i.sampleRate);
+            return;
+        }
+    }
     juce::MemoryBlock mb ((size_t) nc * (size_t) n * 2);
     auto* d = static_cast<juce::int16*> (mb.getData());
     for (int c = 0; c < nc; ++c)
@@ -896,6 +1087,7 @@ juce::var Song::toVarForFile()
                 if (audio[(size_t) k] != nullptr) addPcm (*o, *audio[(size_t) k]);
                 if (zoned[(size_t) k] != nullptr) addZones (*o, *zoned[(size_t) k]);
             }
+    if (const auto ca = clipAudioToVar(); ca.size() > 0) v.getDynamicObject()->setProperty ("clipAudio", ca);   // (the clips share their sounds: nothing here changes while it is encoded)
     return v;
 }
 
@@ -1052,7 +1244,8 @@ juce::var Song::instrumentToVar (const Instrument& i, bool withPcm, bool embedFi
             {
                 const juce::String ks (k);
                 ai (("fxt" + ks).toRawUTF8(), i.fxType[k], def.fxType[k]); ai (("fxb" + ks).toRawUTF8(), i.fxBypass[k], def.fxBypass[k]);
-                if (i.fxType[k] != 0) { juce::Array<juce::var> pv; for (int n = 0; n < juce::jmax (kFxMidParams, effectDef (i.fxType[k]).numParams); ++n) pv.add (i.fxP[k][n]); o->setProperty (("fxp" + ks).toRawUTF8(), pv); }
+                if (i.fxType[k] != 0) { juce::Array<juce::var> pv; for (int n = 0; n < juce::jmax (kFxMidParams, effectDef (i.fxType[k]).numParams); ++n) pv.add (i.fxP[k][n]); o->setProperty (("fxp" + ks).toRawUTF8(), pv);
+                    if (effectDef (i.fxType[k]).numParams != oldParamCount (i.fxType[k])) o->setProperty (("fxn" + ks).toRawUTF8(), effectDef (i.fxType[k]).numParams); }
             }
             ai ("ovs", i.overs, def.overs); ai ("pmd", i.playMode, def.playMode); ai ("pvc", i.playVoices, def.playVoices); ai ("pgm", i.glideMode, def.glideMode); af ("pbr", i.bendRange, def.bendRange); ai ("mpo", i.mpeOff, def.mpeOff);
             af ("fmba", i.fmB2A, def.fmB2A); af ("fmab", i.fmA2B, def.fmA2B);
@@ -1131,6 +1324,7 @@ juce::var Song::instrumentToVar (const Instrument& i, bool withPcm, bool embedFi
         }
         if (i.plugin.isSet()) o->setProperty ("plugin", pluginToVar (i.plugin));
         if (i.outTrack != kOutAuto) o->setProperty ("outTrack", i.outTrack);
+        if (i.multiOut) o->setProperty ("mout", 1);
         return juce::var (o);
 }
 
@@ -1179,9 +1373,81 @@ juce::var Song::patternToVar (const Pattern& p)
             for (auto& m : p.chords) { juce::Array<juce::var> a; a.add (m.row); a.add (m.root); a.add (m.type); a.add (m.bass); ch.add (juce::var (a)); }
             o->setProperty ("chords", ch);
         }
+        if (! p.clips.empty())
+        {
+            juce::Array<juce::var> ca;
+            for (auto& k : p.clips)
+            {
+                if (k.src == nullptr) continue;
+                auto* co = new juce::DynamicObject();
+                co->setProperty ("t", k.track); co->setProperty ("r", k.row); co->setProperty ("id", k.src->id);
+                co->setProperty ("from", k.from); co->setProperty ("len", k.length); co->setProperty ("g", k.gain); co->setProperty ("fi", k.fadeIn); co->setProperty ("fo", k.fadeOut);
+                if (k.mute) co->setProperty ("m", 1);
+                if (k.bpm > 0.0f) { co->setProperty ("bpm", k.bpm); if (k.mode != 0) co->setProperty ("how", k.mode); }
+                if (k.cross) co->setProperty ("x", 1);
+                if (k.takes != nullptr && k.takes->size() > 1)
+                {
+                    juce::Array<juce::var> ta;
+                    for (const auto& t : *k.takes) if (t.src != nullptr) ta.add (juce::Array<juce::var> { t.src->id, t.lead });
+                    co->setProperty ("takes", ta); co->setProperty ("take", k.take);
+                }
+                ca.add (juce::var (co));
+            }
+            o->setProperty ("clips", ca);
+        }
         return juce::var (o);
 }
 
+// The sounds of the clips, each once. Encoding takes a moment: what a sound became is kept with it (only here, on the thread that saves).
+juce::var Song::clipAudioToVar() const
+{
+    juce::Array<juce::var> list;
+    std::vector<juce::int64> done;
+    static juce::CriticalSection once;
+    const juce::ScopedLock sl (once);
+    for (const auto& p : patterns)
+        for (const auto& k : p.clips)
+        {
+            k.eachSound ([&] (const std::shared_ptr<const ClipAudio>& s)
+            {
+                if (std::find (done.begin(), done.end(), s->id) != done.end()) return;
+                done.push_back (s->id);
+                list.add (clipSoundToVar (*s));
+            });
+        }
+    return juce::var (list);
+}
+juce::var Song::clipSoundToVar (const ClipAudio& src)
+{
+    static juce::CriticalSection once;
+    const juce::ScopedLock sl (once);
+    auto& a = const_cast<ClipAudio&> (src);
+    float scale = 1.0f;
+    if (a.flac.isEmpty()) { a.flac = toFlac (a.audio, a.rate, 24, scale); if (scale > 1.0f) a.flac = juce::String (scale, 8) + "|" + a.flac; }
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("id", a.id); o->setProperty ("n", a.name); o->setProperty ("sr", a.rate); o->setProperty ("flac", a.flac);
+    return juce::var (o);
+}
+std::vector<std::shared_ptr<const ClipAudio>> Song::clipAudioFromVar (const juce::var& list, double maxSeconds)
+{
+    std::vector<std::shared_ptr<const ClipAudio>> sounds;
+    if (auto* ca = list.getArray())
+        for (auto& o : *ca)
+        {
+            if (sounds.size() >= 1024) break;
+            const auto id = (juce::int64) o["id"];
+            if (id == 0) continue;
+            if (auto known = findClip (id)) { sounds.push_back (known); continue; }
+            auto f = o["flac"].toString();
+            double g = 1.0;
+            if (const int bar = f.substring (0, 24).indexOfChar ('|'); bar > 0) { g = f.substring (0, bar).getDoubleValue(); f = f.substring (bar + 1); }
+            juce::AudioBuffer<float> b;
+            if (! fromFlac (f, b, maxSeconds)) continue;
+            if (std::isfinite (g) && g > 1.0 && g < 10000.0) b.applyGain ((float) g);
+            if (auto a = ClipAudio::make (o["n"].toString(), std::move (b), (double) o["sr"])) { if (a->id != id) { const_cast<ClipAudio&> (*a).id = id; rememberClip (id, a); } sounds.push_back (a); }   // (rounding to 24 bits may give another number: the one of the file counts)
+        }
+    return sounds;
+}
 juce::var Song::toVar (bool withPcm) const
 {
     juce::var meta = metaToVar();
@@ -1191,6 +1457,13 @@ juce::var Song::toVar (bool withPcm) const
     for (auto& p : patterns) pats.add (patternToVar (p));
     root->setProperty ("instruments", ins);
     root->setProperty ("patterns", pats);
+    if (withPcm) if (const auto ca = clipAudioToVar(); ca.size() > 0) root->setProperty ("clipAudio", ca);
+    if (! midiMap.empty())
+    {
+        juce::Array<juce::var> mm;
+        for (const auto& b : midiMap) mm.add (juce::Array<juce::var> { b.chan, b.num, b.note ? 1 : 0, b.track, b.param });
+        root->setProperty ("midiMap", mm);
+    }
     return meta;
 }
 
@@ -1371,8 +1644,9 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                     {
                         const auto& d = effectDef (in.fxType[k]);
                         for (int j = 0; j < kMaxFxParams; ++j) in.fxP[k][j] = j < d.numParams ? d.params[j].def : 0.0f;
+                        const int known = o.hasProperty (("fxn" + ks).toRawUTF8()) ? juce::jlimit (0, kMaxFxParams, (int) o[("fxn" + ks).toRawUTF8()]) : oldParamCount (in.fxType[k]);
                         if (auto* pv = o[("fxp" + ks).toRawUTF8()].getArray())
-                            for (int j = 0; j < juce::jmin (d.numParams, pv->size()); ++j) in.fxP[k][j] = juce::jlimit (d.params[j].min, d.params[j].max, (float) (double) (*pv)[j]);
+                            for (int j = 0; j < juce::jmin (d.numParams, known, pv->size()); ++j) in.fxP[k][j] = juce::jlimit (d.params[j].min, d.params[j].max, (float) (double) (*pv)[j]);
                     }
                 }
                 n ("ovs", in.overs, 0, 2); n ("pmd", in.playMode, 0, 2); n ("pvc", in.playVoices, 0, 16); n ("pgm", in.glideMode, 0, 1); f ("pbr", in.bendRange); in.bendRange = juce::jlimit (0.0f, 48.0f, in.bendRange); n ("mpo", in.mpeOff, 0, 1);
@@ -1409,6 +1683,7 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                     if (k.ser != nullptr && o.hasProperty (k.ser)) k.set (in, juce::jlimit (k.lo, k.hi, (float) (double) o[k.ser]));
             }
             if (o.hasProperty ("plugin")) in.plugin = pluginFromVar (o["plugin"]);
+            in.multiOut = (int) o["mout"] != 0;
             if (o.hasProperty ("outTrack")) in.outTrack = juce::jlimit (kOutMaster, kMaxTracks - 1, (int) o["outTrack"]);
             if (in.type == Instrument::Hardware)
             {
@@ -1456,7 +1731,18 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
             in.sliceRunOn = (int) o["sro"] != 0 ? 1 : 0;
             in.sliceFade = juce::jlimit (0.0f, 50.0f, (float) (double) o["sfd"]);
             if (auto* sa = o["slices"].getArray()) for (auto& x : *sa) if (in.slices.size() < 4096) in.slices.push_back (juce::jmax (0, (int) x));
-            if (o.hasProperty ("pcm"))
+            if (o.hasProperty ("pcmf"))
+            {
+                juce::AudioBuffer<float> b;
+                if (fromFlac (o["pcmf"].toString(), b))
+                {
+                    const double g = (double) o["pcmg"];
+                    if (std::isfinite (g) && g > 1.0 && g < 10000.0) b.applyGain ((float) g);
+                    in.sample = std::move (b);
+                    in.sampleRate = sampleRateFromVar (o["rate"]);
+                }
+            }
+            else if (o.hasProperty ("pcm"))
             {
                 juce::MemoryBlock mb;
                 mb.fromBase64Encoding (o["pcm"].toString());
@@ -1540,6 +1826,34 @@ Pattern Song::patternFromVar (const juce::var& o)
                 m.type = juce::jmax (0, (int) c[2]); m.bass = juce::jlimit (-1, 127, (int) c[3]);
                 p.chords.push_back (m);
             }
+        if (auto* ka = o["clips"].getArray())
+            for (auto& c : *ka)
+            {
+                if (p.clips.size() >= 512) break;
+                AudioClip k;
+                auto num = [&c] (const char* key, double lo, double hi, double def) { const double x = c.hasProperty (key) ? (double) c[key] : def; return std::isfinite (x) ? juce::jlimit (lo, hi, x) : def; };
+                k.track = (int) num ("t", 0, kMaxTracks - 1, 0); k.row = (int) num ("r", 0, 4095, 0);   // (past the end of a pattern that was made shorter: kept, silent)
+                k.from = num ("from", 0.0, 1.0e5, 0.0); k.length = num ("len", 0.0, 1.0e5, 0.0);
+                k.gain = (float) num ("g", 0.0, 16.0, 1.0); k.fadeIn = (float) num ("fi", 0.0, 60.0, 0.0); k.fadeOut = (float) num ("fo", 0.0, 60.0, 0.0);
+                k.mute = (int) c["m"] != 0; k.cross = (int) c["x"] != 0;
+                if (c.hasProperty ("bpm")) { k.bpm = (float) num ("bpm", 10.0, 2000.0, 0.0); k.mode = (int) num ("how", 0, 3, 0); }
+                k.src = findClip ((juce::int64) c["id"]);
+                if (auto* ta = c["takes"].getArray(); ta != nullptr && k.src != nullptr)
+                {
+                    auto v = std::make_shared<std::vector<ClipTake>>(); const int want = (int) num ("take", 0, 255, 0); int at = -1;
+                    for (int i = 0; i < juce::jmin (256, ta->size()); ++i)
+                    {
+                        auto* t = ta->getReference (i).getArray(); if (t == nullptr || t->size() < 2) continue;   // (a damaged file)
+                        ClipTake x; x.src = findClip ((juce::int64) (*t)[0]); const double ld = (double) (*t)[1]; x.lead = std::isfinite (ld) ? juce::jlimit (-1.0e5, 1.0e5, ld) : 0.0;
+                        if (x.src == nullptr) continue;   // (a sound that could not be read: the take is gone, the others stay)
+                        if (i == want && x.src == k.src) at = (int) v->size();
+                        v->push_back (x);
+                    }
+                    if (at >= 0 && v->size() > 1) { k.takes = v; k.take = at; }
+                }
+                if (k.src != nullptr && k.bpm > 0.0f && k.mode != 1) k.src->hits (k.mode);
+                if (k.src != nullptr) p.clips.push_back (std::move (k));
+            }
         return p;
 }
 
@@ -1580,6 +1894,13 @@ void Song::applyMeta (const juce::var& v)
         bpm = std::isfinite (b) && b > 0.0 ? (float) juce::jlimit (1.0, 999.0, b) : 125.0f;
     }
     lpb = juce::jlimit (1, 32, (int) v["lpb"]);
+    sigNum = sigDen = 4;
+    if (auto* m = v["meter"].getArray(); m != nullptr && m->size() > 1)
+    {
+        sigNum = juce::jlimit (1, 32, (int) (*m)[0]);
+        const int d = (int) (*m)[1]; sigDen = d == 1 || d == 2 || d == 8 || d == 16 ? d : 4;
+    }
+    hqSound = (int) v["hq"] != 0;
     ticks = v.hasProperty ("ticks") ? juce::jlimit (1, 32, (int) v["ticks"]) : 6;
     masterVol = levelFromVar (v["master"], volumeDef().min, volumeDef().max, 0.8f);
     visual.fromVar (v["visual"]);
@@ -1744,10 +2065,20 @@ bool Song::fromVar (const juce::var& v)
         for (auto& o : *ia) instruments.push_back (instrumentFromVar (o));
     if (instruments.empty()) instruments.push_back (Instrument {});
 
+    // the sounds of the clips first: the patterns only name them
+    const auto sounds = clipAudioFromVar (v["clipAudio"]);
     patterns.clear();
     for (auto& o : *v["patterns"].getArray()) patterns.push_back (patternFromVar (o));
     if (patterns.empty()) patterns.emplace_back (64);
 
+    midiMap.clear();
+    if (auto* mm = v["midiMap"].getArray())
+        for (auto& o : *mm)
+            if (auto* a = o.getArray(); a != nullptr && a->size() >= 5 && midiMap.size() < (size_t) kMaxMidiBinds)
+            {
+                MidiBind b; b.chan = (int) (*a)[0]; b.num = (int) (*a)[1]; b.note = (int) (*a)[2] != 0; b.track = (int) (*a)[3]; b.param = (int) (*a)[4];
+                if (b.chan >= 1 && b.chan <= 16 && b.num >= 0 && b.num <= 127 && b.track < kMaxTracks) midiMap.push_back (b);
+            }
     applyMeta (v);
     convertOldHalftimeLanes (*this, v["masterFx"], -1);
     if (auto* ta = v["tracks"].getArray())

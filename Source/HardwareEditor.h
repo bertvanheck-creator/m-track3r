@@ -443,7 +443,7 @@ private:
                 juce::PopupMenu tm;
                 for (int t = 0; t < owner.song.numTracks; ++t)
                     if (! owner.song.tracks[t].joined)
-                        item (tm, src, t, juce::String::formatted ("%02d ", t) + (owner.song.tracks[t].name.isNotEmpty() ? owner.song.tracks[t].name : juce::String ("Track")));
+                        item (tm, src, t, trackTitle (owner.song, t));
                 m.addSubMenu (what, tm, true, nullptr, r.src == src);
             };
             tracks (HwSrcTrackLevel, "Level of a track (what you hear: follows the sound)");
@@ -493,8 +493,7 @@ private:
         }
         juce::String trackName (int t) const
         {
-            const auto& tr = owner.song.tracks[juce::jlimit (0, kMaxTracks - 1, t)];
-            return juce::String::formatted ("%02d ", t) + (tr.name.isNotEmpty() ? tr.name : juce::String ("Track"));
+            return trackTitle (owner.song, juce::jlimit (0, kMaxTracks - 1, t));
         }
 
         template <typename F> void edit (F&& f)

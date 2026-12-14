@@ -1,6 +1,8 @@
 #pragma once
 #include "TrackerGrid.h"
 #include "ClipUi.h"
+#include "SamplePreview.h"
+#include "Tempo.h"
 
 namespace tk
 {
@@ -8,10 +10,11 @@ namespace tk
 // a clip that shows the notes of its pattern as small bars (higher note = higher up). On the left of each lane: the track name,
 // mute / solo, a volume bar and a level meter. It reads the same song as the pattern editor: nothing is stored twice.
 //
-//  - click a clip:        the pattern editor's cursor goes to that slot, row and track
+//  - click a clip:        the pattern editor's cursor goes to that slot, row and track (while the song plays: only selects it, the music goes on)
+//  - Shift / Ctrl + click, or a drag from an empty place: several blocks at once (move, copy, delete, nudge, ... them together)
 //  - double-click a clip: the same, and the piano roll of that track opens on that slot, so the notes can be edited
 //  - mouse wheel:         scroll up / down; Shift + wheel scrolls sideways; Ctrl + wheel zooms the time axis; Alt + wheel the lane height
-class LaneView : public juce::Component, public juce::FileDragAndDropTarget, private juce::Timer, private juce::ScrollBar::Listener
+class LaneView : public juce::Component, public juce::FileDragAndDropTarget, public juce::DragAndDropTarget, private juce::Timer, private juce::ScrollBar::Listener
 {
 public:
     LaneView (Song& s, Engine& e, TrackerGrid& g) : song (s), engine (e), grid (g)
@@ -32,28 +35,61 @@ public:
     }
 
     std::function<void (int order, int row, int track, int open)> onJump;   // a block was clicked; open: 0 = only go there, 1 = open the pattern editor, 2 = open the piano roll
+    std::function<void (int order)> onPlayFrom;                          // the ruler was clicked while the song plays: go on from that slot
+    std::function<void (int inst)> onEditInstrument;                     // open the sample editor / the synth / the plug-in window of an instrument
+    std::function<void (std::function<void (const juce::File&)>)> onPickSound;   // choose a sound file (the sample browser or the library)
+    std::function<void()> onEditClip;                                    // open the sound of the selected audio clip in the sample editor
     std::function<void (const juce::File&, int, int, int)> onMidiDrop;   // a MIDI file was dropped on a lane: (file, track, order slot, row)
 
-    bool isInterestedInFileDrag (const juce::StringArray& files) override { for (auto& f : files) if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi")) return true; return false; }
+    std::function<void (int track, int order, int row)> onRecordClip;     // "Record onto this track": the recording window, the take becomes a clip
+    static bool isSoundFile (const juce::String& f) { for (auto* x : { ".wav", ".aif", ".aiff", ".flac", ".ogg", ".mp3" }) if (f.endsWithIgnoreCase (x)) return true; return false; }
+
+    bool isInterestedInFileDrag (const juce::StringArray& files) override { for (auto& f : files) if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi") || isSoundFile (f)) return true; return false; }
+    struct DropAt { int slot = -1, lane = 0, row = 0; };
+    DropAt dropPlace (int x, int y) const   // where a file dropped at x, y begins: on the beat of a track (slot -1: nowhere)
+    {
+        const auto area = lanesArea();
+        DropAt d;
+        const int li = (y - area.getY() + scrollY) / juce::jmax (1, laneH);
+        if (y < area.getY() || li < 0 || li >= (int) leaders.size()) return d;
+        d.lane = li;
+        if (x < headW) { d.slot = slotX.empty() ? -1 : 0; return d; }   // dropped on the lane's header: the start of the song
+        const double r = ((double) (x - headW) + scrollX) / pxPerRow;
+        for (size_t si = 0; si < slotX.size(); ++si)
+            if (r >= slotX[si] && r < slotX[si] + slotRows[si]) { d.slot = (int) si; d.row = juce::jlimit (0, slotRows[si] - 1, (int) (r - slotX[si])); break; }
+        const int lpb = juce::jmax (1, song.lpb);
+        d.row -= (d.row % song.rowsPerBar()) % lpb;   // on the beat
+        return d;
+    }
+    void fileDragEnter (const juce::StringArray&, int x, int y) override { rebuild(); fileAt = dropPlace (x, y); repaint(); }
+    void fileDragMove (const juce::StringArray&, int x, int y) override { const auto d = dropPlace (x, y); if (d.slot != fileAt.slot || d.lane != fileAt.lane || d.row != fileAt.row) { fileAt = d; repaint(); } }
+    void fileDragExit (const juce::StringArray&) override { fileAt = {}; repaint(); }
+    // a sound dragged out of the sample library or the sample browser
+    bool isInterestedInDragSource (const SourceDetails& d) override { return isSoundFile (sampledrag::pathOf (d.description)); }
+    bool shouldDrawDragImageWhenOver() override { return false; }
+    void itemDragEnter (const SourceDetails& d) override { fileDragEnter ({}, d.localPosition.x, d.localPosition.y); }
+    void itemDragMove (const SourceDetails& d) override { fileDragMove ({}, d.localPosition.x, d.localPosition.y); }
+    void itemDragExit (const SourceDetails&) override { fileDragExit ({}); }
+    void itemDropped (const SourceDetails& d) override
+    {
+        if (dropPlace (d.localPosition.x, d.localPosition.y).slot >= 0) sampledrag::dropped() = true;
+        filesDropped ({ sampledrag::pathOf (d.description) }, d.localPosition.x, d.localPosition.y);
+    }
     void filesDropped (const juce::StringArray& files, int x, int y) override
     {
+        fileAt = {}; repaint();
         rebuild (true);
-        const auto area = lanesArea();
-        const int li = (y - area.getY() + scrollY) / juce::jmax (1, laneH);
-        if (y < area.getY() || li < 0 || li >= (int) leaders.size()) return;
-        int slot = 0, row = 0;   // dropped on the lane's header: the start of the song
-        if (x >= headW)
-        {
-            const double r = ((double) (x - headW) + scrollX) / pxPerRow;
-            slot = -1;
-            for (size_t si = 0; si < slotX.size(); ++si)
-                if (r >= slotX[si] && r < slotX[si] + slotRows[si]) { slot = (int) si; row = juce::jlimit (0, slotRows[si] - 1, (int) (r - slotX[si])); break; }
-            if (slot < 0) return;
-            const int lpb = juce::jmax (1, song.lpb);
-            row -= row % lpb;   // on the beat
-        }
+        const auto at = dropPlace (x, y);
+        if (at.slot < 0) return;
+        const int li = at.lane, slot = at.slot, row = at.row;
+        for (auto& f : files) if (isSoundFile (f)) { addSoundFile (juce::File (f), li, slot, row); return; }
         for (auto& f : files) if (f.endsWithIgnoreCase (".mid") || f.endsWithIgnoreCase (".midi")) { if (onMidiDrop) onMidiDrop (juce::File (f), leaders[(size_t) li], slot, row); break; }
     }
+    std::function<void (int track)> onTrackMenu;                                    // right-click on the head of a track
+    std::function<void (int track, int before)> onMoveTrack;                        // the head of a track was dragged: it goes in front of the track that starts at lane `before` (numTracks: the end)
+    void noteStep (int pattern) { pushUndo ({ pattern }); }   // (the automation of a pattern is about to be recorded: one step)
+    void clearUndo() { undoStack.clear(); redoStack.clear(); sel.clear(); selSlot = selLane = -1; audPat = audIdx = -1; }
+    void tracksMoved() { sel.clear(); selSlot = selLane = -1; audPat = audIdx = -1; rebuild (true); repaint(); }
     std::function<void (int)> onMixRoute;                                           // click the coloured number: choose the mixer channel of a track
     std::function<void()> onMixChanged;                                             // mute / solo / volume changed here
     std::function<void()> onAutoChanged;                                            // an automation point was added, moved or removed here
@@ -103,9 +139,10 @@ public:
                         const int lpb = juce::jmax (1, song.lpb);
                         const bool beats = pxPerRow * (float) lpb >= 14.0f;
                         g.setColour (th.text.withAlpha (0.10f));
-                        for (int r = beats ? lpb : lpb * 4; r < p.numRows; r += beats ? lpb : lpb * 4)
+                        for (int r = 1; r < p.numRows; ++r)
                         {
-                            const bool bar = r % (lpb * 4) == 0;
+                            const bool bar = song.isBarRow (r);
+                            if (! bar && ! (beats && song.isBeatRow (r))) continue;
                             if (! bar) g.setColour (th.text.withAlpha (0.05f)); else g.setColour (th.text.withAlpha (0.13f));
                             g.fillRect (clip.getX() + (float) r * pxPerRow, clip.getY() + 3.0f, 1.0f, clip.getHeight() - 3.0f);
                         }
@@ -140,6 +177,9 @@ public:
                 g.setColour (th.grid.withAlpha (0.6f));
                 g.fillRect (area.getX(), y + laneH - 1, area.getWidth(), 1);
             }
+            for (int li = 0; li < nl; ++li)   // the audio clips, over the slots (a sound may run on into the next ones)
+                if (const int y = area.getY() + li * laneH - scrollY; y + laneH >= area.getY() && y <= area.getBottom()) drawAudio (g, th, li, area);
+            drawAudioDrag (g, th);
             // slot borders and beat lines
             for (size_t si = 0; si < slotX.size(); ++si)
             {
@@ -214,20 +254,44 @@ public:
                 return li < 0 ? juce::Rectangle<float> ((float) x0, 1.0f, (float) w, (float) area.getBottom() - 2.0f)
                               : juce::Rectangle<float> ((float) x0 + 1.0f, (float) (area.getY() + li * laneH - scrollY) + 2.0f, (float) w - 2.0f, (float) laneH - 4.0f);
             };
-            if (hasSelection() && selLane < (int) leaders.size())
+            if (many())
+                for (auto& b : sel)
+                {
+                    if (b.first >= (int) slotX.size() || b.second >= (int) leaders.size()) continue;
+                    const auto r = slotRect (b.first, b.second);
+                    g.setColour (th.accent.withAlpha (0.16f)); g.fillRoundedRectangle (r, 3.0f);
+                    g.setColour (th.accent); g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 2.0f);
+                }
+            else if (hasSelection() && selLane < (int) leaders.size())
             {
                 g.setColour (th.accent);
                 g.drawRoundedRectangle (slotRect (selSlot, selLane).reduced (0.5f), 3.0f, 2.0f);
             }
             if (dragging && dragKind == 1 && dropSlot < (int) slotX.size() && dropLane < (int) leaders.size())
+                for (auto& b : blocks())
+                {
+                    const int s = b.first + dropSlot - dragFromSlot, l = b.second + dropLane - dragFromLane;
+                    if (s < 0 || s >= (int) slotX.size() || l < 0 || l >= (int) leaders.size()) continue;
+                    const auto r = slotRect (s, l);
+                    g.setColour (th.accent2.withAlpha (0.25f)); g.fillRoundedRectangle (r, 3.0f);
+                    g.setColour (th.accent2); g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 2.0f);
+                    g.setFont (uiFont (11.0f, true));
+                    if (s == dropSlot && l == dropLane) g.drawText (dragCopy ? "copy here" : "move here", r.reduced (6.0f, 2.0f), juce::Justification::centredLeft, true);
+                }
+            if (fileAt.slot >= 0 && fileAt.slot < (int) slotX.size() && fileAt.lane < (int) leaders.size())   // a sound on its way in: the row it will start on
             {
-                const auto r = slotRect (dropSlot, dropLane);
-                g.setColour (th.accent2.withAlpha (0.25f)); g.fillRoundedRectangle (r, 3.0f);
-                g.setColour (th.accent2); g.drawRoundedRectangle (r.reduced (0.5f), 3.0f, 2.0f);
-                g.setFont (uiFont (11.0f, true));
-                g.drawText (dragCopy ? "copy here" : "move here", r.reduced (6.0f, 2.0f), juce::Justification::centredLeft, true);
+                const auto r = slotRect (fileAt.slot, fileAt.lane);
+                const float fx = absX ((double) slotX[(size_t) fileAt.slot] + fileAt.row);
+                g.setColour (th.accent2.withAlpha (0.18f)); g.fillRect (fx, r.getY(), juce::jmax (24.0f, r.getRight() - fx), r.getHeight());
+                g.setColour (th.accent2); g.fillRect (fx - 1.0f, r.getY(), 3.0f, r.getHeight());
             }
-            if (hasSelection() && selLane >= 0 && selLane < (int) leaders.size() && ! autoMode)   // the handle on the right edge: pull it to repeat the block
+            if (dragging && dragKind == 10)   // the box that picks blocks
+            {
+                const auto r = juce::Rectangle<int> (dragStart, bandTo).toFloat();
+                g.setColour (th.accent.withAlpha (0.12f)); g.fillRect (r);
+                g.setColour (th.accent); g.drawRect (r, 1.0f);
+            }
+            if (! many() && hasSelection() && selLane >= 0 && selLane < (int) leaders.size() && ! autoMode)   // the handle on the right edge: pull it to repeat the block
             {
                 const auto r = slotRect (selSlot, selLane);
                 g.setColour (th.accent); g.fillRoundedRectangle (r.getRight() - 6.0f, r.getCentreY() - 9.0f, 5.0f, 18.0f, 2.0f);
@@ -318,6 +382,11 @@ public:
             }
             g.setColour (th.border);
             g.fillRect (headW - 1, rulerH, 1, area.getHeight());
+            if (dragging && dragKind == 11 && dragFromLane < (int) leaders.size())   // a track is being moved: the track itself, and the line where it goes
+            {
+                g.setColour (th.accent.withAlpha (0.18f)); g.fillRect (0, rulerH + dragFromLane * laneH - scrollY, headW, laneH - 1);
+                g.setColour (th.accent); g.fillRect (0, rulerH + dropLane * laneH - scrollY - 2, headW, 3);
+            }
         }
         g.setColour (th.card); g.fillRect (0, 0, headW, rulerH);
         g.setColour (th.textDim); g.setFont (uiFont (11.0f, true));
@@ -346,7 +415,7 @@ public:
         {
             const int si = slotAt (e.x);
             if (si < 0) return;
-            selSlot = si; selLane = -1;
+            selSlot = si; selLane = -1; sel.clear();
             jumpTo (e.x, song.leaderOf (grid.cursorTrack), false);
             const auto runs = sectionRuns();
             for (auto& r : runs) if (si >= r.first && si <= r.last) { showSectionMenu (r); return; }
@@ -359,14 +428,14 @@ public:
             const int edge = e.mods.isPopupMenu() ? -1 : slotEdgeAt (e.x);
             if (edge >= 0)   // the right edge of a slot: drag it to change the length of the slot
             {
-                selSlot = edge; selLane = -1;
+                selSlot = edge; selLane = -1; sel.clear();
                 dragKind = 4; dragFromSlot = edge; dragRows = slotRows[(size_t) edge];
                 repaint();
                 return;
             }
             const int si = slotAt (e.x);
             if (si < 0) return;
-            selSlot = si; selLane = -1;
+            selSlot = si; selLane = -1; sel.clear();
             jumpTo (e.x, song.leaderOf (grid.cursorTrack), false);
             if (e.mods.isPopupMenu())
             {
@@ -382,6 +451,7 @@ public:
         const int lead = leaders[(size_t) li], y = area.getY() + li * laneH - scrollY;
         if (e.x < headW)
         {
+            if (e.mods.isPopupMenu() && ! autoMode && onTrackMenu) { grid.cursorTrack = lead; if (onJump) onJump (grid.orderIndex, grid.cursorRow, lead, 0); repaint(); onTrackMenu (lead); return; }
             if (badgeRect (y, lead).contains (e.getPosition()) && onMixRoute) { grid.cursorTrack = lead; onMixRoute (lead); repaint(); return; }
             if (muteRect (y).contains (e.getPosition()))      { const juce::ScopedLock sl (song.lock); song.tracks[lead].mute = ! song.tracks[lead].mute; }
             else if (soloRect (y).contains (e.getPosition())) { const juce::ScopedLock sl (song.lock); song.tracks[lead].solo = ! song.tracks[lead].solo; }
@@ -397,8 +467,10 @@ public:
                 });
                 return;
             }
+            else if (e.getNumberOfClicks() >= 2 && ! autoMode && laneH >= 44 && e.y >= y + 19 && e.y < y + 35 && onEditInstrument && song.tracks[lead].inst >= 0)   // double-click the instrument: its editor
+            { grid.cursorTrack = lead; onEditInstrument (song.tracks[lead].inst); repaint(); return; }
             else if (autoMode && (e.mods.isPopupMenu() || (e.y >= y + 19 && e.y < y + 35))) { grid.cursorTrack = lead; if (onPickAutomation) onPickAutomation (lead); repaint(); return; }
-            else { grid.cursorTrack = lead; if (onJump) onJump (grid.orderIndex, grid.cursorRow, lead, 0); repaint(); return; }
+            else { grid.cursorTrack = lead; if (onJump) onJump (grid.orderIndex, grid.cursorRow, lead, 0); dragKind = 11; dragFromLane = li; dropLane = li; repaint(); return; }
             if (onMixChanged) onMixChanged();
             repaint();
             return;
@@ -406,10 +478,47 @@ public:
         // a block: select it, move the pattern editor there, and get ready to drag it
         const int si = slotAt (e.x);
         if (si < 0) return;
+        if (autoMode) { sel.clear(); selSlot = si; selLane = li; jumpTo (e.x, lead, false); autoMouseDown (e, si, li); return; }   // automation mode: the mouse works on the curve
+        const auto onClip = audioAt (e.getPosition());
+        const Blk here (onClip.idx >= 0 ? onClip.slot : si, li);   // (a sound that runs on into the next slots belongs to the block it starts in)
+        wasIn = inSel (here);
+        bandTo = e.getPosition(); bandBase.clear();
+        if (e.mods.isPopupMenu())
+        {
+            if (many() && wasIn) { showManyMenu (here); return; }
+            sel.clear();
+        }
+        else if (e.mods.isShiftDown())   // Shift: a click picks everything between the selected block and this one, a drag draws a box
+        {
+            audPat = audIdx = -1;
+            dragKind = 10; dragFromSlot = here.first; dragFromLane = here.second;
+            return;
+        }
+        else if (many() && wasIn)        // a block of the selection: they all move together (a click without a drag picks this one alone, see mouseUp)
+        {
+            audPat = audIdx = -1;
+            dragKind = 1; dragFromSlot = dropSlot = here.first; dragFromLane = dropLane = li;
+            return;
+        }
+        else if (e.mods.isCtrlDown())    // Ctrl: one more block (a drag copies it)
+        {
+            bandBase = blocks();
+            if (onClip.idx < 0)
+            {
+                pick (si, li); jumpTo (e.x, lead, false);
+                dragKind = 1; dragFromSlot = dropSlot = si; dragFromLane = dropLane = li;
+                repaint();
+                return;
+            }
+            sel.clear();                 // (on an audio clip: mouseUp adds its block when it was not dragged)
+        }
+        else sel.clear();
         selSlot = si; selLane = li;
-        if (autoMode) { selSlot = si; selLane = li; jumpTo (e.x, lead, false); autoMouseDown (e, si, li); return; }   // automation mode: the mouse works on the curve
+        if (audioDown (e, li, lead)) return;
+        const bool empty = blockEmpty (si, li);
         jumpTo (e.x, lead, e.getNumberOfClicks() >= 2 && ! e.mods.isPopupMenu());
         if (e.mods.isPopupMenu()) { showClipMenu (si, li); return; }
+        if (empty) { dragKind = 10; dragFromSlot = si; dragFromLane = li; repaint(); return; }   // nothing in it to move: a drag draws a box that picks blocks
         if (onBlockEdge (e.x, si)) { dragKind = 3; dragFromSlot = si; dragFromLane = li; dropSlot = si; dropLane = li; repaint(); return; }   // the right edge: pull to repeat
         dragKind = 1; dragFromSlot = si; dragFromLane = li; dropSlot = si; dropLane = li;
         repaint();
@@ -420,8 +529,10 @@ public:
         const int si = slotAt (e.x);
         const auto area = lanesArea();
         const int li = (e.y - area.getY() + scrollY) / juce::jmax (1, laneH);
-        const bool edge = ! autoMode && e.x >= headW && e.y >= rulerH && si >= 0 && li >= 0 && li < (int) leaders.size() && onBlockEdge (e.x, si);
+        const bool edge = ! autoMode && e.x >= headW && e.y >= rulerH && si >= 0 && li >= 0 && li < (int) leaders.size() && ! many() && onBlockEdge (e.x, si) && ! blockEmpty (si, li);
         const bool rulerEdge = e.x >= headW && e.y >= bandH && e.y < rulerH && slotEdgeAt (e.x) >= 0;   // the right edge of a slot on the ruler: drag to resize
+        const auto ah = ! autoMode && e.y >= rulerH ? audioAt (e.getPosition()) : AudioHit {};
+        if (ah.idx >= 0) { setMouseCursor (ah.zone == 0 ? juce::MouseCursor::NormalCursor : ah.zone >= 3 ? juce::MouseCursor::CrosshairCursor : juce::MouseCursor::LeftRightResizeCursor); return; }
         setMouseCursor (edge || rulerEdge ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::NormalCursor);
     }
 
@@ -430,10 +541,30 @@ public:
         if (volDrag >= 0) { setVol (e.x); return; }
         if (autoDrag) { autoMouseDrag (e); return; }
         if (dragKind == 0) return;
-        if (! dragging && e.getPosition().getDistanceFrom (dragStart) < 6) return;
+        if (! dragging && e.getPosition().getDistanceFrom (dragStart) < (dragKind >= 5 ? 3 : 6)) return;
         dragging = true;
         dragCopy = e.mods.isCtrlDown();
         const auto area = lanesArea();
+        if (dragKind == 10)
+        {
+            bandTo = { juce::jlimit (area.getX(), area.getRight(), e.x), juce::jlimit (area.getY(), area.getBottom(), e.y) };
+            const int sx = scrollX, sy = scrollY;
+            if (e.x > area.getRight() - 24) scrollX += 16; else if (e.x < area.getX() + 24) scrollX -= 16;
+            if (e.y > area.getBottom() - 16) scrollY += 12; else if (e.y < area.getY() + 16) scrollY -= 12;
+            updateBars();
+            dragStart += juce::Point<int> (sx - scrollX, sy - scrollY);   // (the corner where the box began moves along with the song)
+            pickBand();
+            repaint();
+            return;
+        }
+        if (dragKind == 11)   // the head of a track: between which tracks it goes
+        {
+            if (e.y > area.getBottom() - 16) scrollY += 12; else if (e.y < area.getY() + 16) scrollY -= 12;
+            updateBars();
+            dropLane = juce::jlimit (0, (int) leaders.size(), (int) std::lround ((double) (e.y - area.getY() + scrollY) / juce::jmax (1, laneH)));
+            repaint(); return;
+        }
+        if (dragKind >= 5) { audioDrag (e); repaint(); return; }
         if (dragKind == 2) dropSlot = slotGapAt (e.x);   // between which slots the dragged slot lands
         else if (dragKind == 4 && dragFromSlot < (int) slotX.size())   // the new length of the slot: whole beats (Alt: single rows)
         {
@@ -451,6 +582,13 @@ public:
             const int si = slotAt (e.x);
             if (si >= 0) dropSlot = si;
             dropLane = juce::jlimit (0, juce::jmax (0, (int) leaders.size() - 1), (e.y - area.getY() + scrollY) / juce::jmax (1, laneH));
+            if (many())   // the whole selection stays inside the song
+            {
+                int s0 = 1 << 20, s1 = 0, l0 = 1 << 20, l1 = 0;
+                for (auto& b : sel) { s0 = juce::jmin (s0, b.first); s1 = juce::jmax (s1, b.first); l0 = juce::jmin (l0, b.second); l1 = juce::jmax (l1, b.second); }
+                dropSlot = dragFromSlot + juce::jlimit (-s0, juce::jmax (-s0, (int) slotX.size() - 1 - s1), dropSlot - dragFromSlot);
+                dropLane = dragFromLane + juce::jlimit (-l0, juce::jmax (-l0, (int) leaders.size() - 1 - l1), dropLane - dragFromLane);
+            }
         }
         // dragging near an edge scrolls the view
         if (e.x > area.getRight() - 24) scrollX += 16; else if (e.x < area.getX() + 24) scrollX -= 16;
@@ -466,11 +604,29 @@ public:
         const bool did = dragging;
         const int kind = dragKind;
         dragging = false; dragKind = 0;
-        if (! did) { repaint(); return; }
-        if (kind == 3) repeatClip (dragFromSlot, dragFromLane, dropSlot);
+        if (! did)
+        {
+            const int onLane = juce::jlimit (0, juce::jmax (0, (int) leaders.size() - 1), dragFromLane);
+            if (kind == 2 && engine.isPlaying()) { if (onPlayFrom && ! e.mods.isPopupMenu()) onPlayFrom (dragFromSlot); }   // the ruler: the song goes on from there
+            else if (kind == 10 && e.mods.isShiftDown()) pickTo (dragFromSlot, dragFromLane);
+            else if (kind == 1 && e.mods.isCtrlDown()) toggleIn (wasIn ? (bandBase.empty() ? blocks() : bandBase) : bandBase, { dragFromSlot, dragFromLane });
+            else if (kind >= 5 && kind <= 9 && e.mods.isCtrlDown()) { toggleIn (bandBase, { audSlot, dragFromLane }); audPat = audIdx = -1; }
+            else if (kind == 1 && many() && ! leaders.empty()) { pick (dragFromSlot, dragFromLane); jumpTo (e.x, leaders[(size_t) onLane], false); }
+            repaint();
+            return;
+        }
+        if (kind == 10) { repaint(); return; }
+        if (kind == 11)
+        {
+            if (onMoveTrack && dragFromLane < (int) leaders.size() && dropLane != dragFromLane && dropLane != dragFromLane + 1)
+                onMoveTrack (leaders[(size_t) dragFromLane], dropLane < (int) leaders.size() ? leaders[(size_t) dropLane] : song.numTracks);
+            repaint(); return;
+        }
+        if (kind >= 5) audioDrop (kind, e.mods.isCtrlDown());
+        else if (kind == 3) repeatClip (dragFromSlot, dragFromLane, dropSlot);
         else if (kind == 2) moveSlot (dragFromSlot, dropSlot, e.mods.isCtrlDown());
         else if (kind == 4) resizeSlot (dragFromSlot, dragRows);
-        else if (kind == 1 && (dropSlot != dragFromSlot || dropLane != dragFromLane)) moveClip (dragFromSlot, dragFromLane, dropSlot, dropLane, e.mods.isCtrlDown());
+        else if (kind == 1 && (dropSlot != dragFromSlot || dropLane != dragFromLane)) moveBlocks (blocks(), dropSlot - dragFromSlot, dropLane - dragFromLane, e.mods.isCtrlDown());
         repaint();
     }
 
@@ -480,14 +636,17 @@ public:
         if (k == juce::KeyPress ('d', juce::ModifierKeys::ctrlModifier, 0) && hasSelection())   // Ctrl + D: the block goes into the next slot too (a ruler selection: the slot is copied)
         {
             if (selLane < 0) addSlot (selSlot, 1);
+            else if (many()) repeatMany();
             else if (selSlot + 1 < (int) song.order.size()) repeatClip (selSlot, selLane, selSlot + 1);
             return true;
         }
-        if (k.getTextCharacter() == '0' && hasSelection() && selLane >= 0) { toggleClipOff (selSlot, selLane); return true; }
+        if (k == juce::KeyPress ('a', juce::ModifierKeys::ctrlModifier, 0) && ! autoMode) { pickAll(); return true; }
+        if (k == juce::KeyPress::escapeKey && many()) { sel.clear(); repaint(); return true; }
+        if (k.getTextCharacter() == '0' && hasSelection() && selLane >= 0) { toggleBlocksOff(); return true; }
         if (k.getModifiers().isAltDown() && (k.getKeyCode() == juce::KeyPress::leftKey || k.getKeyCode() == juce::KeyPress::rightKey) && hasSelection() && selLane >= 0)
         {
             const int step = k.getModifiers().isShiftDown() ? juce::jmax (1, song.lpb) : 1;   // Alt + arrows: nudge the selected block (Shift: a beat)
-            nudgeClip (selSlot, selLane, k.getKeyCode() == juce::KeyPress::leftKey ? -step : step);
+            nudgeBlocks (k.getKeyCode() == juce::KeyPress::leftKey ? -step : step);
             return true;
         }
         return false;
@@ -498,23 +657,173 @@ public:
     // change ("Make this slot unique" gives a slot its own copy of the pattern first).
     std::function<void()> onEdited;   // patterns or the order changed: the owner refreshes its lists
 
+    struct Clip { int rows = 0, cols = 0; std::vector<Cell> cells; std::vector<AudioClip> audio; };   // the notes and the audio clips of one track in one pattern
     bool hasSelection() const { return selSlot >= 0 && selSlot < (int) slotX.size(); }
+    int numSelected() const { return (int) blocks().size(); }
 
-    void copy()  { if (hasSelection() && selLane >= 0) clip = readClip (selSlot, selLane); }
-    void cut()   { if (hasSelection() && selLane >= 0) { clip = readClip (selSlot, selLane); clear(); } }
-    void paste()
+    void copy()
     {
-        if (! hasSelection() || selLane < 0 || clip.rows == 0) return;
-        pushUndo ({ song.order[(size_t) selSlot] });
-        writeClip (selSlot, selLane, clip);
-        edited();
+        if (audHeld()) { audClip = heldClip(); return; }
+        const auto v = blocks();
+        if (v.empty()) return;
+        int s0 = v[0].first, l0 = v[0].second;
+        for (auto& b : v) { s0 = juce::jmin (s0, b.first); l0 = juce::jmin (l0, b.second); }
+        held.clear(); audClip = {};
+        for (auto& b : v) held.push_back ({ b.first - s0, b.second - l0, readClip (b.first, b.second) });
+    }
+    void cut()
+    {
+        if (audHeld()) { audClip = heldClip(); deleteAudio(); return; }
+        if (! blocks().empty()) { copy(); clear(); }
+    }
+    int pasteRow() const { return engine.isPlaying() ? juce::jmax (0, selRow) : selSlot == grid.orderIndex ? grid.cursorRow : 0; }   // (while the song plays the cursor of the pattern editor runs along: the row that was clicked)
+    void paste()   // the copied blocks, the first one into the selected block (one copied block and several selected: into each of them)
+    {
+        if (! hasSelection() || selLane < 0) return;
+        if (audClip.src != nullptr) { placeAudio (audClip, selLane, selSlot, pasteRow()); return; }   // (an audio clip: at the cursor)
+        if (held.empty()) return;
+        const auto into = blocks();
+        int s0 = into[0].first, l0 = into[0].second;
+        for (auto& b : into) { s0 = juce::jmin (s0, b.first); l0 = juce::jmin (l0, b.second); }
+        std::vector<std::pair<Blk, const Clip*>> put;
+        if (held.size() == 1) for (auto& b : into) put.push_back ({ b, &held[0].c });
+        else for (auto& h : held) put.push_back ({ Blk (s0 + h.ds, l0 + h.dl), &h.c });
+        writeBlocks ({}, put);
     }
     void clear()   // Delete: the notes of the selected block, or (ruler selection) the whole slot
     {
         if (! hasSelection()) return;
+        if (audHeld()) { deleteAudio(); return; }
         if (selLane < 0) { removeSlot (selSlot); return; }
-        pushUndo ({ song.order[(size_t) selSlot] });
-        writeClip (selSlot, selLane, Clip {});
+        writeBlocks (blocks(), {});
+    }
+
+    //==========================================================================
+    // Several blocks at once (0.3.266). `sel` holds them when there are two or more; selSlot / selLane is then the one that was clicked last.
+    using Blk = std::pair<int, int>;   // slot, lane
+    bool many() const { return sel.size() > 1; }
+    std::vector<Blk> blocks() const { if (many()) return sel; if (hasSelection() && selLane >= 0) return { { selSlot, selLane } }; return {}; }
+    bool inSel (Blk b) const { const auto v = blocks(); return std::find (v.begin(), v.end(), b) != v.end(); }
+    void pick (int slot, int lane) { sel.clear(); selSlot = slot; selLane = lane; audPat = audIdx = -1; }
+    void setSel (std::vector<Blk> v)
+    {
+        std::sort (v.begin(), v.end()); v.erase (std::unique (v.begin(), v.end()), v.end());
+        audPat = audIdx = -1;
+        if (v.empty()) { sel.clear(); selSlot = selLane = -1; return; }
+        if (std::find (v.begin(), v.end(), Blk (selSlot, selLane)) == v.end()) { selSlot = v[0].first; selLane = v[0].second; }
+        sel = std::move (v);
+        if (sel.size() < 2) sel.clear();
+        selOrder = song.order;
+    }
+    void pickAll() { std::vector<Blk> v; for (int s = 0; s < (int) slotX.size(); ++s) for (int l = 0; l < (int) leaders.size(); ++l) v.push_back ({ s, l }); setSel (std::move (v)); repaint(); }
+    void pickTo (int slot, int lane)   // everything between the block that was clicked last and this one
+    {
+        const Blk from = hasSelection() && selLane >= 0 ? Blk (selSlot, selLane) : Blk (slot, lane);
+        std::vector<Blk> v;
+        for (int s = juce::jmin (from.first, slot); s <= juce::jmax (from.first, slot); ++s)
+            for (int l = juce::jmin (from.second, lane); l <= juce::jmax (from.second, lane); ++l) v.push_back ({ s, l });
+        selSlot = from.first; selLane = from.second;
+        setSel (std::move (v));
+        repaint();
+    }
+    void toggleIn (std::vector<Blk> v, Blk b)   // Ctrl + click: one more, or one less
+    {
+        const auto it = std::find (v.begin(), v.end(), b);
+        if (it != v.end()) { if (v.size() > 1) v.erase (it); }
+        else { v.push_back (b); selSlot = b.first; selLane = b.second; }
+        setSel (std::move (v));
+        repaint();
+    }
+    void pickBand()   // what the box touches
+    {
+        const auto area = lanesArea();
+        const auto box = juce::Rectangle<int> (dragStart, bandTo);
+        std::vector<Blk> v;
+        for (int s = 0; s < (int) slotX.size(); ++s)
+        {
+            const int x0 = area.getX() + (int) std::lround (slotX[(size_t) s] * pxPerRow) - scrollX, x1 = x0 + (int) std::lround (slotRows[(size_t) s] * pxPerRow);
+            if (x1 <= box.getX() || x0 >= juce::jmax (box.getRight(), box.getX() + 1)) continue;
+            for (int l = 0; l < (int) leaders.size(); ++l)
+                if (const int y0 = area.getY() + l * laneH - scrollY; y0 + laneH > box.getY() && y0 < juce::jmax (box.getBottom(), box.getY() + 1)) v.push_back ({ s, l });
+        }
+        if (! v.empty()) setSel (std::move (v));
+    }
+    bool blockEmpty (int slot, int lane) const
+    {
+        const int pi = slot >= 0 && slot < (int) song.order.size() ? song.order[(size_t) slot] : -1;
+        if (pi < 0 || pi >= (int) song.patterns.size() || lane < 0 || lane >= (int) leaders.size()) return true;
+        const auto& p = song.patterns[(size_t) pi];
+        const int lead = leaders[(size_t) lane], cols = song.columnsOf (lead);
+        for (int r = 0; r < p.numRows; ++r)
+            for (int k = 0; k < cols; ++k) if (const auto& c = p.at (r, lead + k); c.note != kNone || c.inst >= 0 || c.vol >= 0 || c.fx != 0) return false;
+        for (const auto& k : p.clips) if (song.leaderOf (k.track) == lead) return false;
+        return true;
+    }
+
+    // Empties the blocks of `wipe`, then writes `put` (what falls outside the song is left out); one undo step. The written blocks are selected.
+    void writeBlocks (const std::vector<Blk>& wipe, const std::vector<std::pair<Blk, const Clip*>>& put)
+    {
+        std::vector<int> pats;
+        const auto inside = [this] (Blk b) { return b.first >= 0 && b.first < (int) song.order.size() && b.second >= 0 && b.second < (int) leaders.size(); };
+        const auto add = [&] (Blk b) { const int pi = song.order[(size_t) b.first]; if (std::find (pats.begin(), pats.end(), pi) == pats.end()) pats.push_back (pi); };
+        for (auto& b : wipe) if (inside (b)) add (b);
+        std::vector<Blk> now;
+        for (auto& p : put) if (inside (p.first)) { add (p.first); now.push_back (p.first); }
+        if (pats.empty()) return;
+        pushUndo (pats);
+        for (auto& b : wipe) if (inside (b)) writeClip (b.first, b.second, Clip {});
+        for (auto& p : put) if (inside (p.first)) writeClip (p.first.first, p.first.second, *p.second);
+        if (! now.empty()) setSel (std::move (now));
+        edited();
+    }
+    void moveBlocks (const std::vector<Blk>& from, int dSlot, int dLane, bool copyIt)
+    {
+        if (from.empty() || (dSlot == 0 && dLane == 0)) return;
+        std::vector<Clip> what; std::vector<std::pair<Blk, const Clip*>> put;
+        bool differs = dLane != 0;
+        for (auto& b : from)
+        {
+            what.push_back (readClip (b.first, b.second));
+            if (const int s = b.first + dSlot; s >= 0 && s < (int) song.order.size() && song.order[(size_t) s] != song.order[(size_t) b.first]) differs = true;
+        }
+        if (! differs) return;   // linked slots: it is already there
+        for (size_t i = 0; i < from.size(); ++i) put.push_back ({ Blk (from[i].first + dSlot, from[i].second + dLane), &what[i] });
+        writeBlocks (copyIt ? std::vector<Blk> {} : from, put);
+    }
+    void repeatMany()   // Ctrl + D: the selection once more, right after itself
+    {
+        if (! many()) return;
+        int s0 = 1 << 20, s1 = 0;
+        for (auto& b : sel) { s0 = juce::jmin (s0, b.first); s1 = juce::jmax (s1, b.first); }
+        if (s1 + 1 < (int) song.order.size()) moveBlocks (blocks(), s1 - s0 + 1, 0, true);
+    }
+    // every pattern + track once (linked slots share them)
+    std::vector<Blk> uniqueBlocks() const
+    {
+        std::vector<Blk> v; std::vector<std::pair<int, int>> seen;
+        for (auto& b : blocks())
+        {
+            const std::pair<int, int> key (song.order[(size_t) b.first], b.second);
+            if (std::find (seen.begin(), seen.end(), key) == seen.end()) { seen.push_back (key); v.push_back (b); }
+        }
+        return v;
+    }
+    std::vector<int> patternsOfBlocks() const { std::vector<int> v; for (auto& b : blocks()) if (const int pi = song.order[(size_t) b.first]; std::find (v.begin(), v.end(), pi) == v.end()) v.push_back (pi); return v; }
+    void nudgeBlocks (int rows)
+    {
+        if (! many()) { if (hasSelection() && selLane >= 0) nudgeClip (selSlot, selLane, rows); return; }
+        pushUndo (patternsOfBlocks());
+        for (auto& b : uniqueBlocks()) writeClip (b.first, b.second, nudged (readClip (b.first, b.second), rows));
+        edited();
+    }
+    void toggleBlocksOff()   // all of them silent, or (when they all are) all on again
+    {
+        if (! many()) { if (hasSelection() && selLane >= 0) toggleClipOff (selSlot, selLane); return; }
+        const auto v = uniqueBlocks();
+        bool allOff = true;
+        for (auto& b : v) allOff = allOff && song.patterns[(size_t) song.order[(size_t) b.first]].off[(size_t) leaders[(size_t) b.second]];
+        pushUndo (patternsOfBlocks());
+        { const juce::ScopedLock sl (song.lock); for (auto& b : v) song.patterns[(size_t) song.order[(size_t) b.first]].off.set ((size_t) leaders[(size_t) b.second], ! allOff); }
         edited();
     }
 
@@ -546,11 +855,18 @@ public:
     }
 
     // (used by the built-in check of the lane view)
-    void testSelect (int slot, int lane) { rebuild (true); selSlot = slot; selLane = lane; }
+    void testSelect (int slot, int lane) { rebuild (true); pick (slot, lane); }
+    void testSelectMany (std::vector<Blk> v) { rebuild (true); setSel (std::move (v)); }
+    juce::Point<int> testPlace (int slot, int lane, double row) { rebuild (true); return { (int) absX (slotX[(size_t) slot] + row), rulerH + lane * laneH - scrollY + laneH / 2 }; }   // where a row of a block is on the screen
+    int testRulerY() const { return bandH + 4; }
     void testToggleOff (int slot, int lane) { rebuild (true); toggleClipOff (slot, lane); }
     void testSetColour (int slot, int colour) { rebuild (true); setClipColour (slot, colour); }
     void testSetLoop (int a, int b) { rebuild (true); setLoop (a, b); }
     void testFit() { fitAll(); }
+    void testZoom (float px, int slot) { rebuild (true); pxPerRow = px; scrollX = juce::jmax (0, (int) ((float) slotX[(size_t) slot] * px) - 12); repaint(); }
+    void filmLaneHeight (int h) { laneH = h; repaint(); }   // dev: what Alt + the mouse wheel does
+    juce::Rectangle<int> filmBlock (int slot, int lane)   // dev (LessonFilm.inc): where the block of a track in a slot stands
+    { rebuild (true); if (slot >= (int) slotX.size()) return {}; return { headW + (int) std::lround (slotX[(size_t) slot] * pxPerRow) - scrollX, rulerH + lane * laneH - scrollY, (int) std::lround (slotRows[(size_t) slot] * pxPerRow), laneH }; }
     float testPxPerRow() const { return pxPerRow; }
     void testClearUndo() { undoStack.clear(); redoStack.clear(); }
     int testUndoDepth() const { return (int) undoStack.size(); }
@@ -575,15 +891,19 @@ public:
 
     bool canUndo() const { return ! undoStack.empty(); }
     bool canRedo() const { return ! redoStack.empty(); }
-    void undo() { stepUndo (undoStack, redoStack); }
-    void redo() { stepUndo (redoStack, undoStack); }
+    void undo() { if (! undoorder::mine (this, false)) return; if (! undoStack.empty()) undoorder::undone (this); stepUndo (undoStack, redoStack); }
+    void redo() { if (! undoorder::mine (this, true)) return; if (! redoStack.empty()) undoorder::redone (this); stepUndo (redoStack, undoStack); }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         const auto area = lanesArea();
         const int li = (e.y - area.getY() + scrollY) / juce::jmax (1, laneH);
         if (autoMode && e.x >= headW) return;   // (a double-click on a point removed it in mouseDown)
-        if (e.x >= headW && e.y >= rulerH && li >= 0 && li < (int) leaders.size()) jumpTo (e.x, leaders[(size_t) li], true);
+        if (e.x >= headW && e.y >= rulerH && li >= 0 && li < (int) leaders.size())
+        {
+            if (e.mods.isPopupMenu() || e.mods.isShiftDown() || e.mods.isCtrlDown()) return;
+            if (const auto h = audioAt (e.getPosition()); h.idx >= 0 && onEditClip && audHeld() && h.zone < 3) { dragKind = 0; onEditClip(); }   // a sound: the sample editor
+        }
         else if (e.x < headW && li >= 0 && li < (int) leaders.size() && volRect (area.getY() + li * laneH - scrollY).expanded (0, 4).contains (e.getPosition()))
         {
             { const juce::ScopedLock sl (song.lock); song.tracks[leaders[(size_t) li]].vol = 0.8f; }   // back to 0 dB
@@ -619,8 +939,8 @@ private:
 
     //==========================================================================
     // editing helpers
-    struct Clip { int rows = 0, cols = 0; std::vector<Cell> cells; };            // the notes of one track in one pattern
-    struct UndoStep { std::vector<int> order; std::vector<std::pair<int, Pattern>> pats; int numPatterns = 0, orderIndex = 0; };
+    struct HeldBlock { int ds = 0, dl = 0; Clip c; };   // a copied block: where it stands in the copied selection, and what is in it
+    struct UndoStep { std::vector<int> order; std::vector<std::pair<int, Pattern>> pats; int numPatterns = 0, orderIndex = 0, serial = 0; };
 
     int slotAt (int x) const
     {
@@ -644,6 +964,7 @@ private:
         c.rows = p.numRows; c.cols = song.columnsOf (lead);
         for (int r = 0; r < c.rows; ++r)
             for (int k = 0; k < c.cols; ++k) c.cells.push_back (p.at (r, lead + k));
+        for (const auto& k : p.clips) if (song.leaderOf (k.track) == lead) c.audio.push_back (k);
         return c;
     }
 
@@ -659,14 +980,17 @@ private:
         for (int r = 0; r < p.numRows; ++r)
             for (int k = 0; k < cols; ++k)
                 p.at (r, lead + k) = (r < c.rows && k < c.cols) ? c.cells[(size_t) (r * c.cols + k)] : Cell {};
+        p.clips.erase (std::remove_if (p.clips.begin(), p.clips.end(), [&] (const AudioClip& k) { return song.leaderOf (k.track) == lead; }), p.clips.end());
+        for (auto k : c.audio) if (k.row < p.numRows) { k.track = lead; p.clips.push_back (std::move (k)); }
     }
 
     void pushUndo (std::vector<int> patternIndices)
     {
         UndoStep u;
+        u.serial = ++undoSerial;
         u.order = song.order; u.numPatterns = (int) song.patterns.size(); u.orderIndex = grid.orderIndex;
         for (int pi : patternIndices) if (pi >= 0 && pi < (int) song.patterns.size()) u.pats.push_back ({ pi, song.patterns[(size_t) pi] });
-        undoStack.push_back (std::move (u));
+        undoStack.push_back (std::move (u)); undoorder::note (this);
         if (undoStack.size() > 30) undoStack.erase (undoStack.begin());
         redoStack.clear();
     }
@@ -700,11 +1024,18 @@ private:
             grid.orderIndex = juce::jlimit (0, juce::jmax (0, (int) song.order.size() - 1), u.orderIndex);
         }
         to.push_back (std::move (now));
-        selSlot = selLane = -1;
+        selSlot = selLane = -1; audPat = audIdx = -1; sel.clear();
         edited();
     }
 
-    void edited() { rebuild (true); if (onEdited) onEdited(); repaint(); }
+    void edited()
+    {
+        rebuild (true);
+        if (many() && song.order != selOrder) sel.clear();   // (slots came, went or moved: the selection would be of other blocks)
+        engine.clipsEdited();   // (while the song plays: a sound that was moved or wiped stops, a new one under the play line starts)
+        if (onEdited) onEdited();
+        repaint();
+    }
 
     // ---- Live-style clip handling (0.3.82)
     void toggleClipOff (int slot, int lane)   // deactivate / activate the clip: the notes stay, the track is silent in this pattern
@@ -742,14 +1073,8 @@ private:
 
     void moveClip (int fromSlot, int fromLane, int toSlot, int toLane, bool copyIt)
     {
-        const int pa = song.order[(size_t) fromSlot], pb = song.order[(size_t) toSlot];
-        if (pa == pb && fromLane == toLane) return;   // linked slots: it is already there
-        pushUndo ({ pa, pb });
-        const auto c = readClip (fromSlot, fromLane);
-        if (! copyIt) writeClip (fromSlot, fromLane, Clip {});
-        writeClip (toSlot, toLane, c);
-        selSlot = toSlot; selLane = toLane;
-        edited();
+        pick (fromSlot, fromLane);
+        moveBlocks ({ { fromSlot, fromLane } }, toSlot - fromSlot, toLane - fromLane, copyIt);
     }
 
     void moveSlot (int from, int gap, bool copyIt)
@@ -839,6 +1164,7 @@ private:
         p.resize (rows);
         if (rows >= old) return;
         p.chords.erase (std::remove_if (p.chords.begin(), p.chords.end(), [rows] (const ChordMark& c) { return c.row >= rows; }), p.chords.end());
+        p.clips.erase (std::remove_if (p.clips.begin(), p.clips.end(), [rows] (const AudioClip& k) { return k.row >= rows; }), p.clips.end());
         for (auto& l : p.lanes)
             l.points.erase (std::remove_if (l.points.begin(), l.points.end(), [rows] (const AutoPoint& a) { return a.row >= (float) rows; }), l.points.end());
     }
@@ -870,6 +1196,7 @@ private:
             tail.name = src.name; tail.section = src.section; tail.sectionColour = src.sectionColour;
             for (int r = row; r < R; ++r)
                 for (int t = 0; t < kMaxTracks; ++t) tail.at (r - row, t) = src.at (r, t);
+            for (auto k : src.clips) if (k.row >= row) { k.row -= row; tail.clips.push_back (std::move (k)); }   // (a sound that is playing at the split plays on)
             // chord marks: the chord that is sounding at the split carries on at the start of the tail
             const ChordMark* last = nullptr;
             for (auto& c : src.chords) if (c.row < row) last = &c;
@@ -901,6 +1228,7 @@ private:
             head.cells.resize ((size_t) row * kMaxTracks); head.numRows = row;
             head.chords.erase (std::remove_if (head.chords.begin(), head.chords.end(), [row] (const ChordMark& c) { return c.row >= row; }), head.chords.end());
             head.lanes = std::move (headLanes);
+            head.clips.erase (std::remove_if (head.clips.begin(), head.clips.end(), [row] (const AudioClip& k) { return k.row >= row; }), head.clips.end());
             int idx = grid.orderIndex, shift = 0;
             for (int i = 0; i < (int) song.order.size(); ++i)
                 if (song.order[(size_t) i] == pi)
@@ -941,6 +1269,8 @@ private:
             for (int r = 0; r < b.numRows; ++r)
                 for (int t = 0; t < kMaxTracks; ++t) joined.at (Ra + r, t) = b.at (r, t);
             for (auto m : b.chords) { m.row += Ra; joined.chords.push_back (m); }
+            joined.clips.erase (std::remove_if (joined.clips.begin(), joined.clips.end(), [Ra] (const AudioClip& k) { return k.row >= Ra; }), joined.clips.end());
+            for (auto k : b.clips) { k.row += Ra; joined.clips.push_back (std::move (k)); }
             for (auto& bl : b.lanes)
             {
                 AutoLane* dst = nullptr;
@@ -967,17 +1297,21 @@ private:
         if (si < 0 || si >= (int) song.order.size() || li < 0 || li >= (int) leaders.size()) return;
         const int pi = song.order[(size_t) si];
         if (pi < 0 || pi >= (int) song.patterns.size()) return;
-        const int R = song.patterns[(size_t) pi].numRows;
-        rows = ((rows % R) + R) % R;
-        if (rows == 0) return;
+        if (rows % juce::jmax (1, song.patterns[(size_t) pi].numRows) == 0) return;
         pushUndo ({ pi });
-        const auto c = readClip (si, li);
-        Clip n = c;
-        for (int r = 0; r < c.rows; ++r)
-            for (int k = 0; k < c.cols; ++k) n.cells[(size_t) (((r + rows) % c.rows) * c.cols + k)] = c.cells[(size_t) (r * c.cols + k)];
-        writeClip (si, li, n);
+        writeClip (si, li, nudged (readClip (si, li), rows));
         selSlot = si; selLane = li;
         edited();
+    }
+    static Clip nudged (const Clip& c, int rows)
+    {
+        const int R = juce::jmax (1, c.rows);
+        rows = ((rows % R) + R) % R;
+        Clip n = c;
+        for (int r = 0; r < c.rows; ++r)
+            for (int k = 0; k < c.cols; ++k) n.cells[(size_t) (((r + rows) % R) * c.cols + k)] = c.cells[(size_t) (r * c.cols + k)];
+        for (auto& k : n.audio) k.row = (k.row + rows) % R;
+        return n;
     }
 
     //==========================================================================
@@ -1173,11 +1507,21 @@ private:
         juce::PopupMenu m;
         m.addItem (1, "Cut");
         m.addItem (2, "Copy");
-        m.addItem (3, "Paste", clip.rows > 0);
-        m.addItem (4, "Delete the notes");
+        m.addItem (3, "Paste", ! held.empty() || audClip.src != nullptr);
+        m.addItem (4, "Delete what is in the block");
+        m.addItem (9, "Select all the blocks   (Ctrl + A)");
+        m.addSeparator();
+        m.addItem (20, "Record onto this track from here...");
+        m.addItem (21, "Put a sound file here...   (or drop it on the track)");
         m.addSeparator();
         m.addItem (7, "Edit the notes in the piano roll   (double-click)");
         m.addItem (5, "Open in the pattern editor");
+        if (const auto used = blockInstruments (si, li); ! used.empty())   // the sound of the notes: the sample editor, the synth or the window of the plug-in
+        {
+            auto text = [this] (int i) { const auto& in = song.instruments[(size_t) i]; return juce::String (in.type == Instrument::Sampler ? "Edit the sample: " : in.type == Instrument::Synth ? "Edit the synth: " : "Open: ") + (in.name.isNotEmpty() ? in.name : "instrument " + juce::String (i + 1)) + "..."; };
+            if (used.size() == 1) m.addItem (300 + used[0], text (used[0]));
+            else { juce::PopupMenu sub; for (int i : used) sub.addItem (300 + i, text (i)); m.addSubMenu ("Edit a sound of this block", sub); }
+        }
         m.addItem (8, "Repeat this block into all the following slots", si + 1 < (int) song.order.size());
         m.addItem (6, "Make this slot unique (its own copy of the pattern)", slotIsLinked (si));
         juce::PopupMenu nudge;
@@ -1199,7 +1543,12 @@ private:
             if (si >= (int) v.slotX.size() || li >= (int) v.leaders.size()) return;
             v.selSlot = si; v.selLane = li;
             const int beat = juce::jmax (1, v.song.lpb);
-            if (r == 1) v.cut(); else if (r == 2) v.copy(); else if (r == 3) v.paste(); else if (r == 4) v.clear();
+            const int at = v.pasteRow();
+            if (r >= 300) { if (v.onEditInstrument && r - 300 < (int) v.song.instruments.size()) v.onEditInstrument (r - 300); }
+            else if (r == 9) v.pickAll();
+            else if (r == 20) { if (v.onRecordClip) v.onRecordClip (v.leaders[(size_t) li], si, at); }
+            else if (r == 21) v.pickSoundFile (li, si, at);
+            else if (r == 1) v.cut(); else if (r == 2) v.copy(); else if (r == 3) v.paste(); else if (r == 4) v.clear();
             else if (r == 5 || r == 7) { if (v.onJump) v.onJump (si, 0, v.leaders[(size_t) li], r == 7 ? 2 : 1); }
             else if (r == 6) v.addSlot (si, 3);
             else if (r == 8) v.repeatClip (si, li, (int) v.song.order.size() - 1);
@@ -1209,6 +1558,47 @@ private:
             else if (r == 13) v.nudgeClip (si, li, beat);
             else if (r == 14) v.toggleClipOff (si, li);
             else if (r >= 100 && r <= 112) v.setClipColour (si, r - 101);
+        });
+    }
+
+    std::vector<int> blockInstruments (int si, int li) const   // what the notes of a block play
+    {
+        std::vector<int> v;
+        const int pi = song.order[(size_t) si], lead = leaders[(size_t) li], cols = song.columnsOf (lead);
+        const auto add = [&] (int i) { if (i >= 0 && i < (int) song.instruments.size() && v.size() < 16 && std::find (v.begin(), v.end(), i) == v.end()) v.push_back (i); };
+        if (pi >= 0 && pi < (int) song.patterns.size())
+            for (int r = 0; r < song.patterns[(size_t) pi].numRows; ++r)
+                for (int k = 0; k < cols; ++k) if (const auto& c = song.patterns[(size_t) pi].at (r, lead + k); c.note >= 0 && c.inst >= 0) add (c.inst);
+        if (v.empty()) add (song.tracks[lead].inst);
+        return v;
+    }
+
+    void showManyMenu (Blk at)   // right-click on a selection of several blocks
+    {
+        const int beat = juce::jmax (1, song.lpb), n = (int) sel.size();
+        bool allOff = true; int last = 0;
+        for (auto& b : uniqueBlocks()) allOff = allOff && song.patterns[(size_t) song.order[(size_t) b.first]].off[(size_t) leaders[(size_t) b.second]];
+        for (auto& b : sel) last = juce::jmax (last, b.first);
+        juce::PopupMenu m, nudge;
+        m.addSectionHeader (juce::String (n) + " blocks");
+        m.addItem (1, "Cut"); m.addItem (2, "Copy"); m.addItem (3, "Paste", ! held.empty() || audClip.src != nullptr); m.addItem (4, "Delete what is in them");
+        m.addSeparator();
+        m.addItem (5, "Once more, right after themselves   (Ctrl + D)", last + 1 < (int) song.order.size());
+        nudge.addItem (10, "A row earlier   (Alt + Left)"); nudge.addItem (11, "A row later   (Alt + Right)");
+        nudge.addItem (12, "A beat earlier   (Alt + Shift + Left)"); nudge.addItem (13, "A beat later   (Alt + Shift + Right)");
+        m.addSubMenu ("Nudge the notes (they wrap around the pattern)", nudge);
+        m.addItem (6, allOff ? "Activate the clips   (0)" : "Deactivate the clips: silent, but the notes stay   (0)");
+        m.addSeparator();
+        m.addItem (7, "Select only this block"); m.addItem (9, "Select all the blocks   (Ctrl + A)");
+        m.showMenuAsync (juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<LaneView> (this), at, beat] (int r)
+        {
+            if (safe == nullptr || r == 0) return;
+            auto& v = *safe;
+            if (r == 1) v.cut(); else if (r == 2) v.copy(); else if (r == 3) v.paste(); else if (r == 4) v.clear();
+            else if (r == 5) v.repeatMany(); else if (r == 6) v.toggleBlocksOff();
+            else if (r == 7) v.pick (at.first, at.second); else if (r == 9) v.pickAll();
+            else if (r >= 10 && r <= 13) v.nudgeBlocks (r == 10 ? -1 : r == 11 ? 1 : r == 12 ? -beat : beat);
+            v.repaint();
         });
     }
 
@@ -1259,7 +1649,16 @@ private:
         });
     }
 
-    Clip clip;                                   // the copied block
+    //==========================================================================
+#include "LaneAudio.inc"
+
+    std::vector<HeldBlock> held;                 // the copied blocks
+    std::vector<Blk> sel;                        // two or more selected blocks (else empty)
+    std::vector<Blk> bandBase;                   // (the selection before a Ctrl + click)
+    std::vector<int> selOrder;                   // the order list the selection belongs to
+    juce::Point<int> bandTo; bool wasIn = false;
+    int selRow = 0, undoSerial = 0;              // the row that was clicked last
+    DropAt fileAt;                               // a file that is dragged over the lanes
     std::vector<UndoStep> undoStack, redoStack;
     int selSlot = -1, selLane = -1;              // selLane -1 with a slot = the whole slot (picked on the ruler)
     int dragKind = 0;                            // 1 = a block, 2 = a slot on the ruler, 3 = the repeat handle, 4 = the right edge of a slot on the ruler (its length)
@@ -1415,7 +1814,8 @@ private:
         for (size_t si = 0; si < slotX.size(); ++si)
             if (row >= slotX[si] && row < slotX[si] + slotRows[si])
             {
-                if (onJump) onJump ((int) si, juce::jlimit (0, slotRows[si] - 1, (int) (row - slotX[si])), lead, open ? 2 : 0);
+                selRow = juce::jlimit (0, slotRows[si] - 1, (int) (row - slotX[si]));
+                if (onJump) onJump ((int) si, selRow, lead, open ? 2 : 0);
                 repaint();
                 return;
             }

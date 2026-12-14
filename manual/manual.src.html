@@ -166,7 +166,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
   <li><b>Smooth:</b> on = the pattern glides smoothly under a fixed bar while it plays. Off = the active row stays in the middle and the pattern jumps one row at a time.</li>
   <li><b>ConScroll</b> (continuous scroll): on = while playing, the previous and next pattern flow in above and below the one that plays. Off = only the playing pattern is shown.</li>
   <li><b>Loop:</b> on = the song starts again after the last pattern. Off = playback stops at the end.</li>
-  <li><b>Click</b> (metronome): on = a click on every beat while the song plays, higher on the first beat of every bar (a beat is one <b>LPB</b> of rows, a bar is four beats). The click is only sent to your speakers: it is never part of an exported or bounced file, a frozen track or the loudness readout, whatever the setting. The switch is remembered; the volume is set in <b>Config &gt; Audio</b>.</li>
+  <li><b>Click</b> (metronome): on = a click on every beat while the song plays, higher on the first beat of every bar (a beat is one <b>LPB</b> of rows, a bar is as long as the <a href="#meter">time signature</a> says). The click is only sent to your speakers: it is never part of an exported or bounced file, a frozen track or the loudness readout, whatever the setting. The switch is remembered; the volume is set in <b>Config &gt; Audio</b>.</li>
   </ul></li>
 <li id="topbar-right"><b>Notes:</b> a notepad that is saved inside the song. <b>CPU</b> shows how hard the audio engine works. The box next to it shows the order position, row and time. <b>Config</b> opens the settings.</li>
 </ul>
@@ -174,10 +174,16 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <p>The order list is the arrangement: each line is one slot of the song and says which pattern plays there. Click a line to edit that pattern. Double-click to rename the pattern. The buttons: <b>Ins</b> inserts a slot, <b>New</b> adds a slot with a new empty pattern, <b>Dup</b> adds a slot with a copy of the pattern, <b>Del</b> removes the slot, <b>P-</b> and <b>P+</b> choose the previous / next pattern number for the slot.</p>
 <h3 id="songpanel">Song panel</h3>
 <p>The coloured blocks are a map of the tracks in the current pattern; click a block to jump to that track, and click again to mute or solo it. Below it are the song title and the song numbers: <b>BPM</b> (tempo), <b>LPB</b> (lines per beat: rows that make one beat, these rows are marked), <b>Ticks</b> (subdivisions of a row, used by effect commands), <b>Patt</b> (pattern number in this slot), <b>Lng</b> (rows in this pattern) and <b>Tracks</b>.</p>
+<ul>
+<li id="meter"><b>The time signature</b> (<code>4/4</code>, beside the title): how many beats a bar has and which note is a beat. Choose one from the list or type another one. A quarter note is always <b>LPB</b> rows, so with 4 rows per beat a bar of 3/4 is 12 rows and one of 7/8 is 14. The marked rows, the grids of the lane view, the piano roll and the automation, the metronome, the launch grid of the session view, the MIDI export and synced plug-ins follow it.</li>
+<li id="hq"><b>HQ</b>: the new sound of version 0.3.264, per song. On: samples play in stereo and stay clean at every pitch, the drives, the filter drive and Distort make no false tones, Filter and Delay glide instead of stepping, the Reverb is denser, effects that look ahead (the Limiter, Distort) are kept in time with the rest, and a limiter guards the output. Off: the song sounds exactly as it did in older versions. New songs and the demos have it on; a song saved by an older version opens with it off. It takes two to three times the processor time of the old sound.</li>
+</ul>
 <h3 id="instpanel">Instruments panel</h3>
 <p>All instruments of the song. The icon shows the kind: a wave for a synth, bars for a sample, a plug for a plug-in. The small dot at the right of each instrument is green when at least one note in the song plays it and grey when nothing uses it; hold the mouse over the dot to see in which tracks it is used. Click to select; the selected instrument is the one your keys play. Double-click to edit it (a plug-in opens its own window, a synth or a sample opens the floating sample / synth editor window). Right-click for more. The buttons on the right: <b>Edit</b>, <b>Replace</b>, <b>New synth</b>, <b>Sample...</b> (load a sample), <b>Plug-in...</b>, <b>Record</b> and <b>Remove</b>. The <b>VST</b> button next to the title swaps the list for a table of all plug-ins of the song and the tracks they sit on (see <a href="#pluginlist">The plug-in list</a>). Drag the edge between the song panel and the Instruments panel to resize them.</p>
 <h3 id="viewtabs">View tabs</h3>
 <p><b>Pattern</b> (<kbd>F12</kbd>), <b>Mixer</b> (<kbd>Shift+F11</kbd>), <b>Automation</b> (<kbd>Ctrl+F11</kbd>), <b>Lanes</b> (<kbd>Shift+F12</kbd>) and <b>Session</b> (<kbd>Ctrl+Shift+F12</kbd>). <kbd>Alt+F12</kbd> switches the main window to full screen.</p>
+<p id="fold">The <b>double arrow</b> at the right end of the tabs folds the Order, song and Instruments panels away, so the view below gets their room; click it again to bring them back (<kbd>Ctrl+Alt+F12</kbd>, or <b>Window &gt; Fold the top panels away</b>). The program remembers it.</p>
+<figure><img src="img/pattern_folded.png" alt="The pattern editor with the top panels folded away"><figcaption>The top panels folded away. The purple shapes are audio clips (see <a href="#audioclips">Audio clips</a>).</figcaption></figure>
 <p class="note">The sample and synth editor is <b>not a tab</b>: it is a floating window of its own, so you can keep it next to the pattern editor, on a second screen or in full screen. See <a href="#floatwin">Floating windows and full screen</a>.</p>
 </section>
 
@@ -287,6 +293,15 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <li>One step only: the menu offers just the channels that play through their own strip. (If you later route a channel that others already join, each track still goes one step: what the others send into it keeps passing its effects and fader. All these strips then stand together in one frame.)</li>
 <li>It applies to the built-in instruments and to plug-in instruments (the mute and solo of the routed track itself only silence built-in instruments). An instrument with its own <i>Track</i> box set to a track or the master keeps that choice.</li>
 </ul>
+<h3 id="tracks">Tracks: move, insert, duplicate, delete</h3>
+<p>The track menu (click a header), the <b>Module</b> menu and the heads of the tracks in the lane view can change the order of the tracks, put an empty track in between, duplicate a track and delete one. The shortcuts work on the track of the cursor:</p>
+<ul>
+<li><kbd>Ctrl+Alt+Left</kbd> / <kbd>Ctrl+Alt+Right</kbd>: move the track one place.</li>
+<li><kbd>Ctrl+Alt+Insert</kbd>: an empty track before it.</li>
+<li><kbd>Ctrl+Alt+D</kbd>: duplicate the track.</li>
+<li><i>Delete the current track</i> has no key of its own; you can give it one in <b>Config &gt; Shortcuts</b>.</li>
+</ul>
+<p>Everything that belongs to the track goes along: its notes in every pattern, its audio clips, its automation, its clips in the session view, its fader, effects (plug-ins too) and sends. What points at the track keeps pointing at it: side chains, modulation, tracks that play through its channel, instruments with a fixed track and the visual synth. <kbd>Ctrl+Z</kbd> takes the whole step back.</p>
 <h3>The track menu</h3>
 <p>Click a track header (or press <kbd>Ctrl+I</kbd>) to choose the instrument of the track, add a plug-in instrument for it, set all notes of the pattern or of the whole track to that instrument, and to freeze the track (see <a href="#freeze">Freeze</a>).</p>
 </section>
@@ -365,7 +380,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <figure><img src="img/lanes.png" alt="Lane view"><figcaption>The lane view: tracks on the left, the song from left to right.</figcaption></figure>
 <ul>
 <li><b>The ruler</b> at the top shows the slot number and the pattern name; the slot the pattern editor is on is highlighted.</li>
-<li><b>Click a block</b> to move the pattern editor's cursor to that slot, row and track. <b>Double-click</b> a block to open the piano roll of that track on that slot, so you can edit its notes right away; the lane view shows the changes as you make them.</li>
+<li><b>Click a block</b> to move the pattern editor's cursor to that slot, row and track. While the song plays, a click only selects the block and the music goes on; click the <b>ruler</b> to let the song go on from that slot. <b>Double-click</b> a block to open the piano roll of that track on that slot, so you can edit its notes right away; the lane view shows the changes as you make them.</li>
 <li><b>On the left of each lane:</b> the track name and its instrument, <b>M</b> (mute) and <b>S</b> (solo), a volume bar you can drag (double-click: back to 0 dB) and a level meter under it.</li>
 <li><b>The line</b> is the play position while the song plays, and the pattern editor's cursor when it is stopped. With <b>Follow</b> on, the view pages along with the song.</li>
 <li><b>Mouse wheel:</b> scroll up and down. <kbd>Shift</kbd> + wheel scrolls sideways, <kbd>Ctrl</kbd> + wheel zooms the time axis, <kbd>Alt</kbd> + wheel makes the lanes taller or lower.</li>
@@ -374,14 +389,49 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <p>A block is the notes of one track in one slot.</p>
 <ul>
 <li><b>Select:</b> click a block; it gets an outline.</li>
+<li><b>Select several blocks:</b> drag from an empty place to draw a box, <kbd>Shift</kbd> + click picks everything between two blocks, <kbd>Ctrl</kbd> + click adds or removes one, <kbd>Ctrl+A</kbd> picks all of them and <kbd>Esc</kbd> lets go. Moving, copying, deleting, nudging, duplicating and the right-click menu then work on all of them together.</li>
 <li><b>Move:</b> drag a block to another slot, to another lane, or both. The notes leave the old place and replace what was at the new one.</li>
 <li><b>Copy:</b> hold <kbd>Ctrl</kbd> while you drag.</li>
 <li><b>Delete:</b> <kbd>Delete</kbd> removes the notes of the selected block.</li>
 <li><b>Cut, copy, paste:</b> <kbd>Ctrl+X</kbd>, <kbd>Ctrl+C</kbd>, <kbd>Ctrl+V</kbd> work on the selected block; paste replaces the block you have selected.</li>
 <li><b>Right-click</b> a block for the same commands, plus <i>Edit the notes in the piano roll</i>, <i>Open in the pattern editor</i>, <i>Make this slot unique</i> and <i>Nudge the notes</i>.</li>
 <li><b>Nudge:</b> <kbd>Alt+Left</kbd> / <kbd>Alt+Right</kbd> move the notes of the selected block a row earlier / later; add <kbd>Shift</kbd> to move a whole beat. The notes wrap around: what leaves at one end of the pattern comes back at the other.</li>
-<li><b>Undo / redo:</b> <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd> take back what you did in the lane view (the last 30 steps).</li>
+<li><b>Undo / redo:</b> <kbd>Ctrl+Z</kbd> and <kbd>Ctrl+Y</kbd> take back what you did (the last 30 steps of this view). <kbd>Ctrl+Z</kbd> always takes back the <b>latest</b> change, whether you made it here, in the pattern editor, in the session view or in the mixer.</li>
 </ul>
+<figure><img src="img/lanes_many.png" alt="Several blocks selected"><figcaption>Several blocks selected: they move, copy and disappear together.</figcaption></figure>
+<h3 id="audioclips">Audio clips</h3>
+<p>A track can play sound files and recordings as they are, next to its notes: a vocal, a guitar take, a field recording. A clip starts on a row of a pattern and goes on into the next patterns until its sound ends. It plays at its own speed and pitch, or it <a href="#cliptempo">follows the tempo of the song</a>. It goes through the fader, pan, effects and sends of its track.</p>
+<figure><img src="img/lanes_audio.png" alt="Lane view with audio clips"><figcaption>Audio clips in the lane view: a take cut in two on the Snare track, and a recording on the Hats track.</figcaption></figure>
+<ul>
+<li><b>Add a sound file:</b> drop it on a lane, or right-click and choose <i>Put a sound file here...</i> (WAV, AIFF, FLAC, OGG, MP3). The sound is kept inside the song file, without loss.</li>
+<li><b>Record:</b> right-click a lane and choose <i>Record onto this track from here...</i>, or use <b>Module &gt; Record sound onto this track from here...</b> (from the cursor). See <a href="#recordtrack">Record onto a track</a>.</li>
+<li><b>Move:</b> drag the clip, also to another track; <kbd>Ctrl</kbd> + drag copies it. It snaps to <b>beats</b>; hold <kbd>Alt</kbd> to snap to single rows.</li>
+<li><b>Trim:</b> drag the left or right edge (beats as well; with <kbd>Alt</kbd> the left edge snaps to rows and the right edge goes anywhere). Nothing is thrown away: drag it back, or choose <i>Play all of the sound again</i>.</li>
+<li><b>Fade:</b> drag the small squares in the top corners.</li>
+<li><b>Edit the sound:</b> double-click the clip (see <a href="#clipeditor">Edit the sound of a clip</a>).</li>
+<li><b>Right-click a clip</b> for its level, <i>Normalize</i>, mute, <i>Split the clip here</i>, cut, copy and delete. A split makes no seam: the two halves together sound as before.</li>
+<li>One clip sounds at a time on a track: a new one takes over from the one before. Start the song in the middle and a clip that began earlier is picked up at the right place.</li>
+<li>In the pattern editor a clip shows as a waveform behind the cells of its track.</li>
+<li><b>From the browser:</b> a sound can also be dragged straight out of the sample browser or the indexed sample library onto a lane.</li>
+</ul>
+<h4 id="clipeditor">Edit the sound of a clip</h4>
+<p><b>Double-click a clip</b> (or right-click it and choose <i>Edit the sound in the sample editor...</i>) and its sound opens in the <a href="#sampleeditor">sample editor</a>, in a window of its own: cut, fade, normalize, reverse, effects, stretch, remove noise and everything else there works on the clip. Every change is in the song at once, and the song can play on while you work. <b>Play</b> plays the selection, or the whole clip.</p>
+<figure><img src="img/clip_editor.png" alt="The sample editor on an audio clip"><figcaption>The sound of an audio clip in the sample editor.</figcaption></figure>
+<p>When the same piece of sound plays in more clips (copies, or patterns that are used again), a switch next to <b>Play</b> changes the other clips too; otherwise only this clip changes. Inside the window <kbd>Ctrl+Z</kbd> takes back one edit; in the lane view it takes back the whole visit.</p>
+<h4 id="cliptempo">Let a clip follow the tempo</h4>
+<p>Right-click a clip and open <b>Tempo</b>. With <i>Own speed</i> the clip keeps its length when you change the tempo. The other choices tie it to the song:</p>
+<ul>
+<li><b>Follow the song: it fits as it is now:</b> for a recording made on this song, or a loop that already fits.</li>
+<li><b>Follow the song: the sound is ... BPM (found by listening to it):</b> for a drum loop from somewhere else. The choice is only there when the program hears a clear beat; <b>type it...</b> lets you type the tempo.</li>
+<li><b>Follow the song: make it last</b> 1 beat, 2 beats, 1 to 32 bars: for a loop of which you know the length.</li>
+<li><b>How:</b> <i>Stretched</i> keeps the pitch, with settings of its own for <i>voices and held sounds</i> and for <i>drums</i> (the hits stay sharp). <i>Faster and slower</i> plays it like a record, so the pitch moves along.</li>
+</ul>
+<p>The clip follows a tempo curve on the master as well. Takes that you record onto a track follow the tempo by themselves (unless the song has a tempo curve); a file that you drop on a track keeps its own speed until you choose otherwise. The tempo of the sound is shown in the tag of the clip.</p>
+<h4 id="clipcross">Crossfades</h4>
+<p>When a clip follows another one on the same track without a gap, right-click the second one and choose <b>Crossfade with the clip before it</b> and a length from 10 ms to 4 s. The first sound goes on under the second while one fades out and the other fades in; the two curves are drawn over the clips. Use a short one to hide the seam between two takes and a long one to let two textures melt together.</p>
+<h4 id="cliptakes">Takes</h4>
+<figure><img src="img/clips_takes.png" alt="Audio clips with takes, a crossfade and a loop that follows the tempo"><figcaption>Three takes in one clip, cut in two parts that each play another take, with a crossfade between them. Below it a loop of 120 BPM that follows the tempo of the song.</figcaption></figure>
+<p>A clip that was recorded in several <a href="#recordtrack">takes</a> keeps all of them; its tag says which one plays (<i>2 of 3</i>). Right-click it and choose another one under <b>Take</b>. To build one good take out of several: <i>Split the clip here</i> where you want to change over, and choose another take for that part. <i>Keep only this one</i> removes the other takes, which makes the song file smaller.</p>
 <h3>Editing slots</h3>
 <ul>
 <li><b>Reorder:</b> drag a slot by its name in the ruler; a line shows where it will land. <kbd>Ctrl</kbd> + drag puts a copy there instead.</li>
@@ -417,8 +467,9 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <li><b>Fit:</b> the <b>Fit</b> button in the top-left corner zooms so that the whole song and all the lanes are in the window.</li>
 <li><b>Duplicate:</b> <kbd>Ctrl+D</kbd> copies the selected block into the next slot (with a whole slot selected on the ruler: a copy of the slot, as a new pattern).</li>
 </ul>
-<h3>Renaming a track</h3>
-<p>Double-click a track name in the left panel and type the new name; Enter keeps it, Escape cancels.</p>
+<h3>Tracks: rename, move, insert, duplicate, delete</h3>
+<p>Double-click a track name in the left panel and type the new name; Enter keeps it, Escape cancels. <b>Double-click the instrument</b> under the name to open its editor. <b>Drag the head of a track</b> up or down to give it another place; a line shows where it goes. <b>Right-click the head</b> for a menu to insert a track above or below it, duplicate it, move it or delete it. See <a href="#tracks">Tracks</a> for what goes along.</p>
+<figure><img src="img/lanes_move.png" alt="A track that is being moved in the lane view"><figcaption>A track on its way to another place.</figcaption></figure>
 </section>
 
 <section id="session" data-group="Writing music">
@@ -486,7 +537,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <ul>
 <li><b>Synth:</b> a built-in synthesizer. <b>New synth</b> makes one.</li>
 <li><b>Sample:</b> an audio file that is played higher or lower. <b>Sample...</b> (<kbd>Ctrl+L</kbd>) opens the sample browser inside the window. Double-click a folder to open it, <b>Up</b> (or <kbd>Backspace</kbd>) goes to the folder above. The box at the top right sorts the files by name or by the date they were last changed, newest or oldest first; the choice is remembered. With preview on you hear a file as you select it. The <b>Library</b> button switches to the indexed sample library (see below).</li>
-<li><b>Plug-in:</b> a VST2 or VST3 instrument. <b>Plug-in...</b> opens the plug-in list (see <a href="#plugins">Plug-ins</a>).</li>
+<li><b>Plug-in:</b> a VST2, VST3 or CLAP instrument. <b>Plug-in...</b> opens the plug-in list (see <a href="#plugins">Plug-ins</a>).</li>
 <li><b>ext.Hardware:</b> a synthesizer or drum machine outside the computer, played over MIDI out. <i>Instrument &gt; New ext.Hardware instrument</i> makes one (see <a href="#hardware">ext.Hardware</a>).</li>
 </ul>
 <p>Every note in a pattern carries the number of its instrument. A track also has its own instrument (shown under the track name): notes you enter on the track use it. Selecting an instrument in the list does not change the track's instrument; use the track menu for that.</p>
@@ -607,6 +658,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <h2>The synthesizer</h2>
 <p>Double-click a synth in the Instruments panel (or select it and press <kbd>F9</kbd>) to open the synth editor window. At the top are the <b>screens</b> of the sound (see <i>The screens above the page</i> below), the same on every page; the panel sits right under them. The knobs are in groups below, in the order of the signal (see <i>The order of the page</i> below); all groups are always shown, the advanced ones too. Every engine has one fixed arrangement of its groups, like the VA Synth page: when you make the window bigger or smaller, the whole page is scaled with it (centred, never taller than the room below the waveform), so the knobs always sit in the same places. At the left of the window is the <b>layer rack</b> (the synth model and the mix of every layer, see <i>Layers: stacking sounds</i> below). Right of it come the screens, then the <b>preset bar</b> and, at the left of the page, the <b>rail</b>: the page buttons <b>PLAY</b> (how the notes are played), <b>SOUND</b> (the controls of the model), <b>MOD</b> (modulation: envelopes, LFOs and a matrix, see <i>The MOD page</i> below) and <b>FX</b> (four effects inside the synth), with the four <b>MACROS</b> dials under them (see <i>The rail, the preset bar, FX, PLAY and FM between the oscillators</i> below). Along the bottom are <b>Undo</b>, <b>Redo</b>, <b>Audition C-4</b> and the name of the instrument. Every page uses the same dials: the name above, the dial with its value ring, the value in a box below. <b>Click the number</b> and type an exact value, or <b>double-click a dial</b> to set it back to its default. The groups are panels with a title line; the choices of a group sit next to its title. <b>Undo</b> and <b>Redo</b> (or <kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd>) step back through every change you made to the synth.</p>
 <figure><img src="img/synth.png" alt="Synth editor"><figcaption>The synth editor: the layer rack at the left, the screens of the sound at the top, then the preset bar and the groups of controls; Undo, Redo and Audition along the bottom.</figcaption></figure>
+<p id="quickstrip">Under the cards, above the keyboard, is the <b>quick strip</b>: cutoff, resonance and envelope depth of the filter, and attack, decay, sustain and release of the loudness envelope of the layer that is shown. They are the same settings as on the FILTER and ENVELOPES pages, at hand on every page. Turn the cutoff while the filter is off and a low-pass filter is switched on. (In a low window the strip is left out.)</p>
 <h3 id="synmodel">The synth model</h3>
 <p>There are five synth models: <b>VA Synth</b>, <b>Classic</b>, <b>Wavetable</b>, <b>Granular</b> and <b>Additive</b>. A new synth starts with the <b>VA Synth</b>, the default synth. To change it, click the <b>model box</b> at the top of its card in the layer rack and choose another one. The sound of the model you leave is <b>remembered</b>: choose that model again and everything is there exactly as you left it. A model you have never chosen starts with every control on its default, so nothing of the old settings is carried over. The remembered sounds are saved with the song. A preset, <b>INIT VOICE</b> and <b>Fatten</b> change only the sound you are on, and <b>Undo</b> (or <kbd>Ctrl+Z</kbd>) goes back through a change of model without losing a sound.</p>
 <h3>The screens above the page</h3>
@@ -834,6 +886,16 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <h2>Recording audio</h2>
 <p><b>Instrument &gt; Record audio into a new instrument...</b> (<kbd>Ctrl+Shift+R</kbd>), the <b>Record</b> button in the Instruments panel, or <b>Record...</b> in the sample editor window. Choose the input and mono or stereo, watch the level meter, press <b>Record</b>, then <b>Stop</b> and <b>Use recording</b>. The recording becomes a sample instrument and is saved as a WAV file in a folder next to the song.</p>
 <figure class="small"><img src="img/record.png" alt="Recording window"><figcaption>The recording window.</figcaption></figure>
+<p><b>Hear yourself (use headphones)</b> plays what comes in back to you while the window is open; the slider sets how loud. It is switched off every time the window opens, because a microphone near loudspeakers starts to howl. You hear yourself with the delay of the audio device: choose a small buffer (or ASIO) in <b>Config &gt; Audio</b>.</p>
+<h3 id="recordtrack">Record onto a track</h3>
+<p><b>Module &gt; Record sound onto this track from here...</b> (or right-click a lane in the lane view) records an <a href="#audioclips">audio clip</a> onto a track. With <b>Play the song while recording</b> on, the song plays from that place while you record, and the take is put back by the delay of your audio device, so it lies where you played it. Use headphones, or the microphone hears the song too. <b>Put it on the track</b> keeps the take. If it is still a little early or late, drag the left edge or move the clip; the delay your audio driver reports is not always exact.</p>
+<ul>
+<li><b>Count-in:</b> the metronome counts 1, 2 or 4 bars before the song begins (also when the <b>Click</b> is off). What you play during the count is kept: drag the start of the clip to the left to hear it.</li>
+<li><b>Repeat the pattern: every round is a take:</b> the pattern plays over and over until you press <b>Stop</b>, and every round becomes a take. Play until it is right. (This choice is there when the song plays along.)</li>
+<li><b>The list of takes:</b> click a take to choose it, listen to it with the triangle, throw it away with the cross. Pressing <b>Record</b> again adds more takes. <b>Put it on the track</b> places the chosen one; the others stay in the clip, so you can still <a href="#cliptakes">choose another one</a> later.</li>
+</ul>
+<figure class="small"><img src="img/record_takes.png" alt="Three takes in the recording window"><figcaption>Three takes; the last one is chosen.</figcaption></figure>
+<figure class="small"><img src="img/record_track.png" alt="Recording onto a track"><figcaption>Recording onto a track while the song plays.</figcaption></figure>
 </section>
 
 <section id="mixer" data-group="Mixing">
@@ -847,8 +909,8 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <li><b>Effect slots:</b> eight per track. Click an empty slot to choose an effect or a plug-in; click a filled slot for its menu (choose another effect, open the editor, bypass); double-click a filled slot to open its editor right away: the window of a plug-in, or the panel of a built-in effect (see Effect panels below). The signal runs through the slots from top to bottom.</li>
 <li><b>Effect windows stay open:</b> the editor of a built-in effect is a window of its own that stays open while you work, in the mixer and in the FX rack. It stays above the program, shows what its slot holds (also after <b>Bypass</b> in the slot menu, an undo or a move to another track) and closes with its close button or <kbd>Esc</kbd>, when the effect leaves its slot, or when you open another song. Choose another effect for the slot and the new window takes the place of the old one. The play keys (<kbd>Enter</kbd>, <kbd>Ctrl+Enter</kbd>, <kbd>F8</kbd> to stop), undo, save and the view keys work from these windows too. Every slot has its own window, so you can keep several open.</li>
 <li><b>Fader and meter:</b> the track volume under the label <b>LEVEL</b>. 0 dB is the normal level; the scale at the left shows +3, 0, -6, -12 and -24 dB. The <b>stereo meter</b> at the right shows the <b>left</b> and the <b>right</b> side apart (the bars marked <b>L</b> and <b>R</b>), after the fader and the pan: a track panned to one side moves one bar only. Each bar has marks at every quarter and its own thin <b>peak line</b> that stays for about a second; when a side reaches the top, its line and the dB readout turn red. The master strip has the same two bars for the whole mix. A see-through meter belongs to a track that <a href="#mixroute">plays through another channel</a>. The label <b>EFFECTS</b> marks the eight slots above the fader.</li>
-<li><b>Undo in the mixer:</b> while the mixer is shown, <b>Edit &gt; Undo</b> and <b>Redo</b> (<kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd>) step back and forward through your mixer changes: faders, pan, mute and solo, DC, the sends, the track EQ, the master fader, the mixer channel a track plays through, and every built-in effect (which effect, bypass and all its dials) on the tracks, the master and the FX racks. Dragging a fader or a dial counts as one step. Plug-in effect slots are not part of it (their sound is inside the plug-in). It starts empty when you open a song or add or remove a track.</li>
-<li><b>Delay compensation:</b> a plug-in that needs time to process (a look-ahead limiter, a linear-phase equaliser) reports that delay, and the program delays the other tracks by the same amount, so everything stays in time. The whole song then sounds a little later at the output (by the longest delay); an export removes that lead again. Not compensated: plug-ins in an FX rack or on the master, and plug-in instruments that play straight into the master.</li>
+<li><b>Undo in the mixer:</b> <b>Edit &gt; Undo</b> and <b>Redo</b> (<kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd>) take back the latest change, in the mixer or in another view, in the order you made them. In the mixer that goes for faders, pan, mute and solo, DC, the sends, the track EQ, the master fader, the mixer channel a track plays through, and every built-in effect (which effect, bypass and all its dials) on the tracks, the master and the FX racks. The side chains, the tempo, LPB, ticks, time signature and the HQ switch are part of it too. Dragging a fader or a dial counts as one step. A plug-in effect you removed or replaced comes back with the sound it had; what you turn <i>inside</i> a plug-in is not part of it. It starts empty when you open a song or add or remove a track.</li>
+<li><b>Delay compensation:</b> a plug-in that needs time to process (a look-ahead limiter, a linear-phase equaliser) reports that delay, and the program delays the other tracks by the same amount, so everything stays in time. The whole song then sounds a little later at the output (by the longest delay); an export removes that lead again. In a song with <b>HQ</b> on this also goes for the built-in Limiter and Distort, and for the FX racks. Not compensated: plug-in instruments that play straight into the master.</li>
 <li><b>Groups:</b> tracks that play through the same channel stand next to each other in a coloured frame (see <a href="#mixroute">Play through another mixer channel</a>).</li>
 <li><b>MASTER:</b> its own effect slots and fader; everything passes through it. The big number is the output level.</li>
 <li><b>VISUALS:</b> the button above the master strip opens the <a href="#visuals">visual synth</a>, a moving picture made from the master output.</li>
@@ -856,20 +918,20 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <h3>Built-in effects</h3>
 <table>
 <tr><th>Effect</th><th>Use</th></tr>
-<tr><td>Filter</td><td>Low-pass, high-pass or band-pass with resonance.</td></tr>
-<tr><td>Delay</td><td>Echo with feedback. <b>PingPong</b> lets the echoes cross from side to side; <b>Spread</b> sends the sound into the left echo only, so that with PingPong a sound from the middle echoes left, right, left.</td></tr>
-<tr><td>Reverb</td><td>Room and hall.</td></tr>
+<tr><td>Filter</td><td>Low-pass, high-pass or band-pass with resonance. <b>Model</b> chooses between the clean filter, a transistor ladder and a state-variable circuit; <b>Drive</b> pushes the two analog models.</td></tr>
+<tr><td>Delay</td><td>Echo with feedback. <b>PingPong</b> lets the echoes cross from side to side; <b>Spread</b> sends the sound into the left echo only, so that with PingPong a sound from the middle echoes left, right, left. <b>Tone</b> and <b>Low cut</b> take highs and lows out of every next echo.</td></tr>
+<tr><td>Reverb</td><td>Room and hall. <b>PreDelay</b> is the gap before it answers.</td></tr>
 <tr><td>Chorus</td><td>Thickens and widens.</td></tr>
 <tr><td>Distort</td><td>Drive, tone, mix and level.</td></tr>
-<tr><td>Compress</td><td>Threshold, ratio, attack, release, make-up gain.</td></tr>
+<tr><td>Compress</td><td>Threshold, ratio, attack, release, make-up gain, <b>Knee</b> (how gradually it starts) and <b>Mix</b> (how much of the untouched sound stays: parallel compression). <b>Side chain</b> chooses the track it listens to, so the bass ducks when the kick plays.</td></tr>
 <tr><td>DividedTime</td><td>(Called Halftime before version 0.3.161.) Plays what comes in slower, loop by loop, in time with the song. The top of its panel pictures one loop: what comes in above the line, what goes out below it. While sound passes through it shows that sound (<b>LIVE</b>), with the play position and a dashed marker where the slowed sound is being read; otherwise it draws what the settings do to an example drum pattern (<b>EXAMPLE</b>). Drag the two round handles above it for <b>Fade in</b> and <b>Fade out</b> (the effect comes in gently at the start of every loop and goes back to the original at its end). <b>Active</b>, top right, switches the effect on and off (automate it to drop the effect in). <b>Loop</b>, the ruler, runs from 1/32 of a bar to 8 bars: short loops keep the tempo like a pitch shifter, medium ones chop the groove, long ones slow the whole rhythm. <b>Slow down</b>: 1.5x, 2x or 4x. <b>Band</b>: only the frequencies under the curve are slowed (drag an edge, or the middle to move both; double-click for all), <b>Solo</b> lets you hear just that band. <b>Smooth</b> low keeps the hits sharp, high avoids clicks in long sounds; <b>Mix</b> blends in the original; <b>Tape</b> lets the speed glide down at the start of a loop; <b>Tone</b> takes highs off the slowed sound. Knobs are dragged up and down (or turned with the wheel), double-click gives the default and a right-click offers to automate a control.</td></tr>
 <tr><td>Limiter</td><td>Keeps the signal under a ceiling: Gain (drive into the limiter), Ceiling and Release. Uses a 2 ms look-ahead, so peaks are caught before they pass.</td></tr>
 <tr><td>Phaser</td><td>The sweeping, hollow sound of moving notches: Rate, Depth, Centre frequency, Feedback, Stages (2 to 12) and Mix.</td></tr>
 <tr><td>Flanger</td><td>The jet-like sweep of a very short moving delay: Rate, Depth, Delay, Feedback, Stereo and Mix.</td></tr>
-<tr><td>Gate</td><td>Silences what is quieter than the Threshold (noise between hits, long tails): Attack, Hold, Release, and Range (how far it goes down).</td></tr>
+<tr><td>Gate</td><td>Silences what is quieter than the Threshold (noise between hits, long tails): Attack, Hold, Release, and Range (how far it goes down). With a <b>Side chain</b> another track opens it.</td></tr>
 <tr><td>Multiband</td><td>A compressor in three bands (below 160 Hz, 160 Hz to 2.8 kHz, above 2.8 kHz): one Threshold and Ratio, a level for each band, and Release.</td></tr>
 <tr><td>Stretch</td><td>Extreme time stretching in the manner of PaulXStretch: turns any sound into a long, smooth cloud. <b>Stretch</b> (1 to 100 times), <b>Window</b> (short is grainy and rhythmic, long is smooth), <b>Pitch</b>, <b>Spread</b> (from tonal to noisy), <b>Octave</b> (adds the sound an octave up), <b>Freeze</b> (holds the last seconds for ever), <b>Catch up</b> (as it plays slower than the music it falls behind; after this many seconds it jumps to what is playing now), <b>Low cut</b>, <b>High cut</b>, <b>Width</b> and <b>Mix</b>. It starts to sound one window after the sound comes in. <b>Render to sample instrument</b>, at the bottom of its editor, stretches the track (the sound as it arrives at this effect; pattern or whole song), the whole mix (on the master bus) or the sample of an instrument in one go and adds the result as a new sample instrument, at most 10 minutes long.</td></tr>
-<tr><td>Convolver</td><td>A convolution reverb with five spaces made by the program (Room, Hall, Plate, Spring, Cathedral): Length, PreDelay, Tone, Width and Mix. It cannot load impulse-response files. It uses more processor power than the Reverb, most with long lengths.</td></tr>
+<tr><td>Convolver</td><td>A convolution reverb with five spaces made by the program (Room, Hall, Plate, Spring, Cathedral): Length, PreDelay, Tone, Width and Mix. With <b>Own file</b> it plays an impulse response of your own: choose a sound file (up to four seconds of it are used), which is kept in the song. It uses more processor power than the Reverb, most with long lengths.</td></tr>
 </table>
 <h3>Loudness meter and limiter on the master</h3>
 <p>The master strip shows <b>Momentary</b>, <b>Short-term</b> and <b>Integrated</b> loudness in LUFS (BS.1770, the standard streaming services use) and the highest peak. Click a number to reset the meter. Click the <b>MASTER</b> title for a menu that adds a ready-made Limiter to the master (for example for a loud mix or a quieter, streaming-friendly one) or resets the meter.</p>
@@ -1213,9 +1275,9 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 </section>
 
 <section id="plugins" data-group="Plug-ins">
-<h2>Plug-ins (VST2 and VST3)</h2>
+<h2>Plug-ins (VST2, VST3 and CLAP)</h2>
 <ol>
-<li>Tell the app where your plug-ins are: <b>Config &gt; General</b>, <b>VST / VST2 folders</b> and <b>VST3 folders</b> (several folders separated by <code>;</code>).</li>
+<li>Tell the app where your plug-ins are: <b>Config &gt; General</b>, <b>VST / VST2 folders</b>, <b>VST3 folders</b> and <b>CLAP folders</b> (several folders separated by <code>;</code>). The usual CLAP folders are filled in already.</li>
 <li>Scan: <b>Instrument &gt; Scan for new plug-ins</b>. The scan runs in the background; a plug-in that crashes while being scanned is skipped. <b>Rescan all plug-ins</b> starts over.</li>
 <li>Add one: <b>Plug-in...</b> in the Instruments panel for an instrument, or click a mixer slot for an effect.</li>
 </ol>
@@ -1228,8 +1290,10 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <li>The window of a plug-in is as big as the plug-in itself, on screens that are scaled (125 %, 150 %...) too. When you make the plug-in bigger or smaller (for example the interface size setting of Serum), the window follows and stays on the screen.</li>
 <li><b>The Track bar:</b> the window of a plug-in instrument, and the sample and synth window, have a bar above the editor with the box <b>Plays in track</b>. It says which track the sound of that instrument goes into, so that track's fader, pan, effects, EQ and mute shape it. <i>Auto</i> (the default) is the way it always was: the sound lands on the track that plays the note (for a plug-in: the last track that played it, so use one plug-in instrument per track). Pick <i>Track NN</i> to send the sound of the instrument into that track whatever track the notes are on (several instruments can share one track), or <i>Master</i> to send it straight to the master bus, past every track strip (then no fader, pan, effect, EQ, send or mute of a track applies; the effects inside a synth still do). The sample / synth window has one bar for whichever instrument is shown. The choice is saved with the song and moves along with its track when you add or remove a note column.</li>
 <li><b>The Track bar of an effect:</b> the window of a plug-in effect, and the parameter window of a built-in effect (double-click the effect in the mixer), show the box <b>In track</b>: the chain the effect sits in. Pick another track, or <i>Master</i>, and the effect moves to the first free effect slot of that chain, with its settings, its automation lanes, its modulation routes and (for a plug-in) the plug-in itself; the window stays open and follows it. When that chain has no free slot the effect stays where it is and the status bar says so. Effects of an FX rack have no bar.</li>
-<li>Only the main stereo output of a plug-in is used; extra outputs are switched off. Extra inputs (side chains) are switched off too and receive silence.</li>
+<li id="plugside"><b>Side chain:</b> a plug-in effect with a side-chain input shows a <b>Side chain</b> box in the bar above its window. Choose the track it should listen to (before that track's effects).</li>
+<li id="plugouts"><b>Extra outputs:</b> a plug-in instrument with more than one stereo output (a drum sampler, for example) shows <b>Extra outputs to the next tracks</b> in that bar. Switched on, output 2 plays into the track after its own, output 3 into the one after that, and so on, up to 15; each has its own fader and effects there. Switched off, everything stays in the main output.</li>
 <li>32-bit VST2 plug-ins run in a small helper program, so they work as well.</li>
+<li id="clap"><b>CLAP plug-ins</b> (<code>.clap</code>) work like the others: their own window, automation, presets saved with the song, side chain and extra outputs. A CLAP plug-in that only makes notes (an arpeggiator that sends notes to another plug-in) is left out of the list. The same plug-in as VST3 and as CLAP are two entries: a song keeps using the one it was made with. On Linux and macOS a CLAP plug-in shows a list of its settings instead of its own window.</li>
 <li><b>Module &gt; Plug-ins used in this song</b> (<kbd>Ctrl+P</kbd>) lists them all as text; the <b>VST</b> button of the Instruments panel shows them in a table (below).</li>
 <li>If a song uses a plug-in that is not installed, the instrument is shown as not installed; the notes stay and play again once you install it.</li>
 </ul>
@@ -1237,7 +1301,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <p>The <b>VST</b> button next to the caption of the Instruments panel (or <b>Instrument &gt; List of all plug-ins and their tracks</b>) swaps the instrument list for a list of every plug-in of the song, VSTi and VST. Click the button again to go back to the instruments.</p>
 <figure><img src="img/plugin_list.png" alt="The Instruments panel showing the plug-in list"><figcaption>The plug-in list: which plug-in, its preset, its channels and where it sits. The plug-in in red is not installed on this computer. (The plug-ins in the picture are examples.)</figcaption></figure>
 <ul>
-<li><b>Plug-in</b> and <b>Type</b>: the name, and whether it is an instrument or an effect, with its format (VST2 or VST3).</li>
+<li><b>Plug-in</b> and <b>Type</b>: the name, and whether it is an instrument or an effect, with its format (VST2, VST3 or CLAP).</li>
 <li><b>Preset</b>: the program the plug-in runs right now; it follows when you change the preset in the plug-in window. <i>not installed here</i> (red) means the plug-in could not be loaded on this computer; the notes and settings stay in the song.</li>
 <li><b>I/O</b>: inputs / outputs, for example <code>0/2</code> for an instrument and <code>2/2</code> for a stereo effect.</li>
 <li><b>Instrument / slot</b> and <b>Track</b>: an instrument shows its number and name and the tracks whose notes play it; an effect shows its Fx slot and the track it sits on (<i>Master</i> or an FX rack too).</li>
@@ -1407,6 +1471,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <h2>Files: save, open, import, export</h2>
 <ul>
 <li><b>Save</b> (<kbd>Ctrl+S</kbd>) writes a <code>.tkr</code> file. Samples you edited or imported are stored inside it; samples you recorded or processed with Effects are WAV files in a folder named after the song, next to it.</li>
+<li><b>Open recent</b> in the File menu lists the last twelve songs you opened or saved; <i>Clear this list</i> empties it.</li>
 <li><b>Open</b> (<kbd>Ctrl+O</kbd>) also reads Renoise songs (<code>.xrns</code>) and MadTracker 2 songs (<code>.mt2</code>): notes, samples and tempo are imported, and so is a VSTi: it becomes a plug-in instrument with the sound that was set in it (a 32-bit VST2 such as Serum works through the 32-bit bridge). The plug-in is looked for by its file name in your VST2 folders and the usual VST2 places, it need not be in the scanned list; when it is not installed the notes stay and the instrument shows N/A. The effect plug-ins of the song are imported too: each one goes into a free effect slot of the track it sat on (the master when that track does not exist), with the settings it had; one that is not installed is skipped (the status bar says which) and keeps its slot and its settings. MadTracker's automation and its own track effects are not imported. The title of the song is the name of the file. The text of the MadTracker file (the text field that MadTracker shows under the pattern list), the artist and the song message are put in the song notes (<b>Module &gt; Song notes</b>). An instrument slot that has no sample and that no note uses (MadTracker keeps the name of a deleted instrument but does not list it) is left out, so the instrument list is the one MadTracker shows, and the notes are renumbered to match. Save the result as a <code>.tkr</code>.</li>
 <li><b>A Renoise song</b> is brought as close as this program can play it, and stays editable. Layered and velocity-split samples, the instrument envelopes, filters, LFOs and effect chains, phrases and beat-synced loops are turned into sample zones (rendered while opening, which can take half a minute; they are saved inside the <code>.tkr</code>). The devices of a track, of its groups and of the master become the track faders, the 3-band track EQ and effects such as the filter, compressor, delay and reverb; An equaliser in front of a compressor stays in front of it. LFOs and commands that move a filter or a volume become automation lanes. It does not sound identical: the effects are this program's own, groups are copied onto each of their tracks, and devices without a counterpart are left out.</li>
 <li><b>Export audio</b> (<kbd>Ctrl+E</kbd>) makes a WAV (16, 24 or 32 bit, your choice of sample rate) or MP3 of the whole song.</li>
@@ -1449,12 +1514,23 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <ul>
 <li><b>Keyjazz:</b> play notes while edit mode is off. <b>Play after loading a module:</b> start playing as soon as a song is opened. <b>Confirm overwriting:</b> ask before saving over a file. <b>Preview samples:</b> hear a sample when you select it in the sample browser. <b>Open the indexed sample library:</b> use the library instead of the standard browser.</li>
 <li><b>Samples / Modules:</b> the folders the sample browser and the Open dialog start in.</li>
-<li><b>VST / VST2 folders, VST3 folders:</b> where plug-ins are scanned.</li>
+<li><b>VST / VST2 folders, VST3 folders, CLAP folders:</b> where plug-ins are scanned.</li>
 </ul>
 <h3>Audio</h3>
 <p>Choose the audio driver (Windows Audio or ASIO), the output device, the sample rate and the buffer size. A smaller buffer gives less delay between a key press and the sound, but needs more processor power; if the sound crackles, make the buffer bigger. ASIO gives the shortest delay when your audio interface has an ASIO driver. <b>Metronome volume</b> sets the loudness of the Click switch in the top bar.</p>
+<p><b>Output of songs with HQ on:</b> what keeps a loud mix inside full scale, while playing and in an export. The <b>limiter</b> (the usual setting) leaves everything below its ceiling of -0.3 dB alone and catches the peaks between the samples too; <b>soft clipping</b> colours loud sound; <b>hard clipping</b> only cuts off what is over the edge. Songs without HQ keep the older switch <i>Soft clipping</i>.</p>
 <h3>MIDI</h3>
 <p>Switch on the MIDI keyboards you want to play and record notes with. <b>Record velocity into the volume column</b> writes how hard you played into the volume of every recorded note.</p>
+<h4 id="pedal">Sustain pedal and modulation wheel</h4>
+<p>The <b>sustain pedal</b> (CC 64) holds the notes you play until you let it go. A note that you record is as long as the pedal held it. The <b>modulation wheel</b> (CC 1) gives synth and sample instruments vibrato; when an instrument uses the source <b>Mod wheel</b> in its modulation matrix, the wheel does what you set there instead. Plug-in instruments receive the pedal and the wheel themselves. The wheel can also be drawn: choose <b>Mod wheel</b> as the setting of an automation lane.</p>
+<h4 id="midilearn">MIDI learn: knobs and faders of a controller</h4>
+<p><b>Right-click</b> a fader, pan, mute or solo in the mixer, the level or a send of an FX rack, or a dial of an effect or of the synth, choose <b>MIDI learn</b>, and move a knob or fader on your controller (for mute and solo a key or pad works too). From then on they belong together, and the status line shows the value while you turn. The control takes the position of your knob as soon as you move it. <i>Forget</i> in the same menu lets go of it, and <kbd>Esc</kbd> stops the learning.</p>
+<figure class="small"><img src="img/midi_map.png" alt="The MIDI controllers window"><figcaption><b>Window &gt; MIDI controllers...</b> shows everything that was learned.</figcaption></figure>
+<ul>
+<li><b>Window &gt; MIDI controllers...</b> lists what was learned. The cross forgets one line, <b>Forget all</b> everything. <b>Learn a control of a plug-in</b>: press it, move something in the window of a plug-in, then a knob on the controller. <b>Learn a button for...</b> gives a pad to play / stop, record mode, pattern loop or the click.</li>
+<li><b>Recording movements:</b> with edit mode on and the song playing, the movements of faders, pans and the dials of effects, synths and plug-ins are written as automation into the pattern (sends, mute and solo are not).</li>
+<li>The map is kept <b>in the song</b>. Save a song with your usual map as a startup template and every new song has it. In a co-op session everybody keeps their own map.</li>
+</ul>
 <h4>MPE controllers</h4>
 <p>An MPE controller (ROLI Seaboard, LinnStrument, Expressive E Osmose, Sensel Morph and others) puts every note on its own MIDI channel, so each finger has its own pitch bend (sliding sideways), pressure (pressing harder) and slide (moving up and down the key, MIDI controller 74). While you hold a note, it follows its finger. Nothing has to be switched on for a controller that announces itself: the default <b>Auto</b> follows the zone the controller reports when it connects.</p>
 <ul>
@@ -1478,6 +1554,7 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <li><b>Pattern background:</b> <i>Dark</i> or <i>Light</i> gives the pattern steps (and the piano roll and lanes) a dark or a light background whatever the colour scheme is, for example a dark scheme with light, paper-like steps. <i>The scheme's own</i> follows the scheme.</li>
 <li><b>More colors:</b> see the Colors window below.</li>
 </ul>
+<p id="screenreader"><b>Screen readers:</b> knobs, sliders and buttons have names, and the pattern editor says where the cursor is and what stands there. This was made by the book and has not been tried with every screen reader.</p>
 <h4>The Lumen themes (0.3.218)</h4>
 <p><i>Lumen Blue</i> (midnight blue with turquoise), <i>Lumen Dark</i> (graphite with amber) and <i>Lumen Light</i> (paper white with vermilion) give the whole program the colours and the manner of the three looks of the synth and sample pages: flat panels with a thin line around them, one accent colour for whatever is chosen or switched on (the shown tab, lit buttons, switches, sliders, the play button), thin-ring dials with the value as an accent arc, and quiet small capitals for the captions. The second colour of the look (rose, sky blue or blue) is only used for the play line and a few markers. With <i>Look: Auto</i> on the synth and sample pages, those pages wear the look of the same name. The text on every surface and on the accent is checked for readability (at least 4.5 : 1); for that the vermilion of the Light look became a little deeper.</p>
 <h4>The Prism theme</h4>
@@ -1545,13 +1622,16 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 <tr><td><kbd>Ctrl+Shift+N</kbd> / <kbd>Ctrl+Shift+D</kbd></td><td>New pattern / duplicate pattern</td></tr>
 <tr><td><kbd>Ctrl+Shift+Numpad +</kbd> / <kbd>-</kbd></td><td>Transpose the pattern a semitone up / down</td></tr>
 <tr><td><kbd>Ctrl+Shift+C</kbd></td><td>Add a note column to the track</td></tr>
+<tr><td><kbd>Ctrl+Alt+Left</kbd> / <kbd>Ctrl+Alt+Right</kbd></td><td>Move the track to the left / right (in the lane view: up / down)</td></tr>
+<tr><td><kbd>Ctrl+Alt+Insert</kbd> / <kbd>Ctrl+Alt+D</kbd></td><td>Insert an empty track before this one / duplicate the track</td></tr>
 <tr><td><kbd>Ctrl+R</kbd></td><td>Piano roll</td></tr>
 <tr><td><kbd>Ctrl+Alt+B</kbd></td><td>Beat generator</td></tr>
-<tr><td><kbd>Alt+Left</kbd> / <kbd>Alt+Right</kbd></td><td>In the lane view: nudge the selected block a row earlier / later (with <kbd>Shift</kbd>: a beat)</td></tr>
+<tr><td><kbd>Alt+Left</kbd> / <kbd>Alt+Right</kbd></td><td>In the lane view: nudge the selected blocks a row earlier / later (with <kbd>Shift</kbd>: a beat)</td></tr>
 <tr><td colspan="2"><b>Windows</b></td></tr>
 <tr><td><kbd>F12</kbd> / <kbd>Shift+F11</kbd> / <kbd>Ctrl+F11</kbd> / <kbd>Shift+F12</kbd> / <kbd>Ctrl+Shift+F12</kbd></td><td>Pattern / Mixer / Automation / Lanes / Session</td></tr>
 <tr><td><kbd>F9</kbd> / <kbd>F10</kbd></td><td>The floating sample / synth editor window: shows it (<kbd>F9</kbd> in the window itself closes it again)</td></tr>
 <tr><td><kbd>Alt+F12</kbd></td><td>Full screen of the main window</td></tr>
+<tr><td><kbd>Ctrl+Alt+F12</kbd></td><td>Fold the top panels away / bring them back</td></tr>
 <tr><td><kbd>F11</kbd> / <kbd>Esc</kbd></td><td>In any floating window: full screen on / off (<kbd>Esc</kbd> only leaves full screen)</td></tr>
 <tr><td><kbd>Ctrl+K</kbd></td><td>Command palette: find and run any command</td></tr>
 <tr><td><kbd>Ctrl+F</kbd> / <kbd>Ctrl+Shift+K</kbd></td><td>Configuration / keyboard shortcuts</td></tr>
@@ -1576,6 +1656,12 @@ h3:target, li:target, section:target > h2 { animation: flash 1.8s ease-out; }
 </ul>
 <h3>The trouble log</h3>
 <p><b>Help &gt; Show the trouble log file (tracker.log)</b> opens the folder with <code>tracker.log</code>. The app writes there when the window stops responding, when the audio device stops, when a plug-in is loaded, and when the app crashes (with the place where it happened). A line each minute shows the audio device, processor load and memory. If something goes wrong, send this file with your report; it usually says which plug-in or device was involved.</p>
+</section>
+<section id="newversion" data-group="Reference">
+<h2>New versions</h2>
+<p><b>Help &gt; Check for a new version...</b> asks GitHub, where the releases are published, for the number of the newest release and compares it with yours. When there is a newer one, a button opens the download page in your browser; nothing is downloaded or installed by itself.</p>
+<p><b>Help &gt; Check every week, when M-Track3r starts</b> does the same once a week. It is off until you switch it on, and it only says something when there is a newer version. <i>Skip this version</i> keeps it quiet until the one after that. (On Linux the first item opens the download page instead, and there is no weekly check.)</p>
+<p class="note">Only the question itself is sent: nothing about you, your computer or your songs. As with every website, GitHub can see your network address. Apart from a co-op session, this is the only thing for which the program uses the internet.</p>
 </section>
 <section id="licences" data-group="Reference">
 <h2>About, licences and trademarks</h2>

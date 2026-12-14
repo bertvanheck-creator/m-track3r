@@ -3398,7 +3398,7 @@ inline juce::String runSynPanelFinishTests()
                 const auto& d = effectDef (t);
                 auto& f = p.testFxPanel (sl);
                 const juce::String E = juce::String (d.name) + " in slot " + juce::String (sl + 1);
-                if (in.fxType[sl] != t || f.getType() != t || p.testFxDials (sl) != (t == kFxSpectral ? 8 : d.numParams)) { ++wrong; continue; }   // (Spectral: its eight main settings)
+                if (in.fxType[sl] != t || f.getType() != t || p.testFxDials (sl) != (t == kFxSpectral ? 8 : t == 13 ? d.numParams - 1 : d.numParams)) { ++wrong; continue; }   // (Spectral: its eight main settings; Convolver: no file of its own in a synth)
                 for (int k = 0; k < d.numParams; ++k) if (std::abs (in.fxP[sl][k] - d.params[k].def) > 1.0e-4f * (1.0f + std::abs (d.params[k].def))) ++wrongDefaults;
                 if (f.summaryText().isEmpty() || f.nameRect().intersects (f.power())) bad.add (E + ": header");
                 const auto& cs = f.controls();

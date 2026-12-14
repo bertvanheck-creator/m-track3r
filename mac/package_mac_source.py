@@ -19,6 +19,9 @@ def wanted():
     for p in sorted((ROOT / 'assets' / 'neuro').rglob('*')):   # (the sounds of the Ferrofluid demo)
         if p.is_file():
             yield p.relative_to(ROOT).as_posix()
+    for p in sorted((ROOT / 'third_party' / 'clap').rglob('*')):
+        if p.is_file():
+            yield p.relative_to(ROOT).as_posix()
     for p in sorted((ROOT / 'third_party' / 'steam').glob('*.h')):   # (headers only: Steam co-op is off on the Mac)
         yield p.relative_to(ROOT).as_posix()
 

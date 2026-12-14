@@ -15,7 +15,7 @@ public:
     struct SparseCell { int row, track; Cell c; };
     struct PatSnap
     {
-        int rows = 64; juce::String name, section; int sectionColour = -1; std::vector<SparseCell> cells; std::vector<AutoLane> lanes; juce::uint64 hash = 0;
+        int rows = 64; juce::String name, section; int sectionColour = -1; std::vector<SparseCell> cells; std::vector<AutoLane> lanes; std::vector<AudioClip> clips; juce::uint64 hash = 0;
     };
     struct TrackLite { juce::String name; float vol = 0.8f, pan = 0; bool mute = false, solo = false; int inst = -1; };
     struct Snap
@@ -23,7 +23,7 @@ public:
         std::vector<std::shared_ptr<const PatSnap>> patterns;
         std::vector<int> order;
         std::vector<TrackLite> tracks;
-        float bpm = 125, master = 0.8f; int lpb = 4, ticks = 6;
+        float bpm = 125, master = 0.8f; int lpb = 4, ticks = 6, sigNum = 4, sigDen = 4;
     };
     struct Node { int parent = -1; juce::Time time; juce::String label; std::shared_ptr<const Snap> snap; };
 
@@ -78,7 +78,7 @@ public:
             for (auto& p : sn.patterns)
             {
                 Pattern pat (p->rows);
-                pat.name = p->name; pat.lanes = p->lanes; pat.section = p->section; pat.sectionColour = p->sectionColour;
+                pat.name = p->name; pat.lanes = p->lanes; pat.clips = p->clips; pat.section = p->section; pat.sectionColour = p->sectionColour;
                 for (auto& sc : p->cells) if (sc.row < pat.numRows) pat.at (sc.row, sc.track) = sc.c;
                 s.patterns.push_back (std::move (pat));
             }
@@ -88,7 +88,7 @@ public:
                 auto& d = s.tracks[t]; const auto& l = sn.tracks[t];
                 d.name = l.name; d.vol = l.vol; d.pan = l.pan; d.mute = l.mute; d.solo = l.solo; d.inst = l.inst;
             }
-            s.bpm = sn.bpm; s.masterVol = sn.master; s.lpb = sn.lpb; s.ticks = sn.ticks;
+            s.bpm = sn.bpm; s.masterVol = sn.master; s.lpb = sn.lpb; s.ticks = sn.ticks; s.sigNum = sn.sigNum; s.sigDen = sn.sigDen;
         }
         current = id; rev++;
         lastHash = fingerprint (s); pendingHash = 0; stable = 0;
@@ -122,6 +122,7 @@ private:
             mix (h, (juce::uint64) (l.track + 100) * 7919 + (juce::uint64) l.param);
             for (auto& pt : l.points) { mix (h, (juce::uint64) (pt.row * 64.0f)); mix (h, (juce::uint64) (pt.value * 4096.0f)); mix (h, (juce::uint64) ((pt.curve + 2.0f) * 256.0f)); }
         }
+        for (auto& k : p.clips) mix (h, clipHash (k));
         return h;
     }
 
@@ -131,7 +132,7 @@ private:
         juce::uint64 h = 1469598103934665603ull;
         for (auto& p : s.patterns) mix (h, hashPattern (p));
         for (int o : s.order) mix (h, (juce::uint64) o + 1);
-        mix (h, (juce::uint64) (s.bpm * 100.0f)); mix (h, (juce::uint64) (s.masterVol * 1000.0f)); mix (h, (juce::uint64) (s.lpb * 64 + s.ticks));
+        mix (h, (juce::uint64) (s.bpm * 100.0f)); mix (h, (juce::uint64) (s.masterVol * 1000.0f)); mix (h, (juce::uint64) (s.lpb * 64 + s.ticks)); if (s.sigNum != 4 || s.sigDen != 4) mix (h, (juce::uint64) (s.sigNum * 64 + s.sigDen));
         for (int t = 0; t < s.numTracks; ++t)
         {
             const auto& tr = s.tracks[t];
@@ -158,7 +159,7 @@ private:
             if (ps == nullptr)
             {
                 auto np = std::make_shared<PatSnap>();
-                np->rows = p.numRows; np->name = p.name; np->section = p.section; np->sectionColour = p.sectionColour; np->lanes = p.lanes; np->hash = h;
+                np->rows = p.numRows; np->name = p.name; np->clips = p.clips; np->section = p.section; np->sectionColour = p.sectionColour; np->lanes = p.lanes; np->hash = h;
                 for (int r = 0; r < p.numRows; ++r)
                     for (int t = 0; t < kMaxTracks; ++t)
                         if (! p.at (r, t).isEmpty()) np->cells.push_back ({ r, t, p.at (r, t) });
@@ -172,7 +173,7 @@ private:
             const auto& tr = s.tracks[t];
             sn->tracks.push_back ({ tr.name, tr.vol, tr.pan, tr.mute, tr.solo, tr.inst });
         }
-        sn->bpm = s.bpm; sn->master = s.masterVol; sn->lpb = s.lpb; sn->ticks = s.ticks;
+        sn->bpm = s.bpm; sn->master = s.masterVol; sn->lpb = s.lpb; sn->ticks = s.ticks; sn->sigNum = s.sigNum; sn->sigDen = s.sigDen;
         return sn;
     }
 

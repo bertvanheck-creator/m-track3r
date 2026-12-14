@@ -1145,6 +1145,7 @@ private:
     juce::File targetFile (const Instrument& in) const
     {
         auto dir = folder ? folder() : juce::File();
+        if (dir == juce::File()) return {};   // (no folder: the sound of an audio clip, which lives in the song itself)
         dir.createDirectory();
         auto clean = [] (juce::String s) { return juce::File::createLegalFileName (s.trim()); };
         const auto base = juce::String::formatted ("%02d ", instrument) + clean (in.name.isEmpty() ? juce::String ("sample") : in.name) + " - pitch edit";
@@ -1168,7 +1169,7 @@ private:
             rate = song.instruments[(size_t) instrument].sampleRate;
         }
         bool saved = false;
-        if (file.getParentDirectory().isDirectory() && ! file.exists())
+        if (file != juce::File() && file.getParentDirectory().isDirectory() && ! file.exists())
             if (auto fos = std::unique_ptr<juce::FileOutputStream> (file.createOutputStream()))
             {
                 juce::WavAudioFormat wav;
@@ -1186,7 +1187,7 @@ private:
             in.sampleEdited = ! saved;
         }
         if (onApplied) onApplied();
-        if (! saved)
+        if (! saved && folder != nullptr)
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Pitch editor",
                                                     "The edit was applied, but the WAV file could not be written to " + file.getParentDirectory().getFullPathName() + ", so the change is only kept inside the song.");
         if (onClose) onClose();

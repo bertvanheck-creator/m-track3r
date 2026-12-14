@@ -13,6 +13,15 @@ inline int mixerNumberOf (const Song& s, int lane)
     int n = 0; for (int t = 0; t <= ld && t < s.numTracks; ++t) if (! s.tracks[t].joined) ++n;
     return n;
 }
+// 0.3.264: the track as every view names it: the number on its mixer strip and its name ("01 Kick"); with its standard name just "Track 01"
+inline juce::String trackTitle (const Song& s, int lane)
+{
+    if (lane < 0 || lane >= kMaxTracks) return "?";
+    const int ld = s.leaderOf (lane), n = mixerNumberOf (s, ld);
+    const auto& nm = s.tracks[ld].name;
+    const auto num = juce::String (n).paddedLeft ('0', 2);
+    return nm.isEmpty() || nm == trackName (ld) ? "Track " + num : num + " " + nm;
+}
 // the strip the lane plays through (its own, or the one chosen with "play through mixer channel")
 inline int mixerNumberOfRoute (const Song& s, int lane) { return mixerNumberOf (s, s.mixLane (lane)); }
 

@@ -9,18 +9,23 @@ using juce::MathConstants;
 
 static const EffectDef kDefs[kNumEffects] = {
     { "-", 0, {} },
-    { "Filter", 3, { { "Type", 0, 2, 0, 0, "" },
+    { "Filter", 5, { { "Type", 0, 2, 0, 0, "" },
                      { "Cutoff", 20, 20000, 8000, 1000, "Hz" },
-                     { "Reso", 0.5f, 12, 0.7f, 1.5f, "Q" } } },
-    { "Delay", 5, { { "Time", 0.0625f, 4, 0.75f, 0.75f, "beat" },
+                     { "Reso", 0.5f, 12, 0.7f, 1.5f, "Q" },
+                     { "Model", 0, 2, 0, 0, "" },
+                     { "Drive", 0, 1, 0, 0, "" } } },
+    { "Delay", 7, { { "Time", 0.0625f, 4, 0.75f, 0.75f, "beat" },
                     { "Feedback", 0, 0.95f, 0.4f, 0, "" },
                     { "Mix", 0, 1, 0.3f, 0, "" },
                     { "PingPong", 0, 1, 0, 0, "" },
-                    { "Spread", 0, 1, 0, 0, "" } } },
-    { "Reverb", 4, { { "Size", 0, 1, 0.6f, 0, "" },
+                    { "Spread", 0, 1, 0, 0, "" },
+                    { "Tone", 500, 20000, 20000, 4000, "Hz" },
+                    { "Low cut", 20, 2000, 20, 200, "Hz" } } },
+    { "Reverb", 5, { { "Size", 0, 1, 0.6f, 0, "" },
                      { "Damping", 0, 1, 0.4f, 0, "" },
                      { "Mix", 0, 1, 0.25f, 0, "" },
-                     { "Width", 0, 1, 1, 0, "" } } },
+                     { "Width", 0, 1, 1, 0, "" },
+                     { "PreDelay", 0, 200, 0, 40, "ms" } } },
     { "Chorus", 5, { { "Rate", 0.05f, 8, 0.6f, 0.8f, "Hz" },
                      { "Depth", 0, 10, 3, 0, "ms" },
                      { "Delay", 1, 30, 12, 0, "ms" },
@@ -30,11 +35,13 @@ static const EffectDef kDefs[kNumEffects] = {
                       { "Tone", 200, 20000, 8000, 3000, "Hz" },
                       { "Mix", 0, 1, 1, 0, "" },
                       { "Level", 0, 1.5f, 0.7f, 0, "" } } },
-    { "Compress", 5, { { "Thresh", -60, 0, -18, 0, "dB" },
+    { "Compress", 7, { { "Thresh", -60, 0, -18, 0, "dB" },
                        { "Ratio", 1, 20, 4, 4, ":1" },
                        { "Attack", 0.1f, 100, 10, 10, "ms" },
                        { "Release", 10, 1000, 120, 150, "ms" },
-                       { "Makeup", 0, 24, 0, 0, "dB" } } },
+                       { "Makeup", 0, 24, 0, 0, "dB" },
+                       { "Knee", 0, 24, 0, 0, "dB" },
+                       { "Mix", 0, 1, 1, 0, "" } } },
     { "DividedTime", 12, { { "Loop", 0.125f, 32, 4, 2, "beat" },
                         { "Speed", 0.25f, 1, 0.5f, 0, "x" },
                         { "Ramp", 0, 1, 0, 0, "" },
@@ -73,12 +80,13 @@ static const EffectDef kDefs[kNumEffects] = {
                         { "Mid", -12, 12, 0, 0, "dB" },
                         { "High", -12, 12, 0, 0, "dB" },
                         { "Release", 20, 800, 150, 150, "ms" } } },
-    { "Convolver", 6, { { "Space", 0, 4, 1, 0, "" },
+    { "Convolver", 7, { { "Space", 0, 4, 1, 0, "" },
                         { "Length", 0.2f, 4, 1.6f, 1.2f, "s" },
                         { "PreDelay", 12, 200, 20, 50, "ms" },
                         { "Tone", 1000, 20000, 9000, 5000, "Hz" },
                         { "Width", 0, 1, 1, 0, "" },
-                        { "Mix", 0, 1, 0.3f, 0, "" } } },
+                        { "Mix", 0, 1, 0.3f, 0, "" },
+                        { "Own file", 0, 1, 0, 0, "" } } },
     { "Stretch", 11, { { "Stretch", 1, 100, 8, 8, "x" },
                        { "Window", 50, 1000, 250, 250, "ms" },
                        { "Pitch", -24, 24, 0, 0, "st" },
@@ -126,6 +134,7 @@ void resetSlot (EffectSlot& s, int type)
 {
     s.type = type == kPluginFx ? kPluginFx : juce::jlimit (0, kNumEffects - 1, type);
     s.bypass = false;
+    s.side = -1; s.impulse = nullptr;
     if (s.type != kPluginFx) s.plugin = PluginRef {};
     const auto& d = effectDef (s.type);
     for (int i = 0; i < kMaxFxParams; ++i) s.p[i] = i < d.numParams ? d.params[i].def : 0.0f;
@@ -148,13 +157,14 @@ float valueToNorm (const ParamDef& d, float v)
 bool isToggleParam (const ParamDef& d)
 {
     const juce::String n (d.name);
-    return n == "Solo" || n == "Power" || n == "Freeze" || n == "Generator" || n == "Auto gain";
+    return n == "Solo" || n == "Power" || n == "Freeze" || n == "Generator" || n == "Auto gain" || n == "Own file";
 }
 
 juce::String valueText (const ParamDef& d, float v)
 {
     const juce::String unit (d.unit);
     if (juce::String (d.name) == "Type") return v < 0.5f ? "Lowpass" : v < 1.5f ? "Highpass" : "Bandpass";
+    if (juce::String (d.name) == "Model") return v < 0.5f ? "Clean" : v < 1.5f ? "Ladder" : "OTA";
     if (juce::String (d.name) == "Space") { static const char* n[] = { "Room", "Hall", "Plate", "Spring", "Cathedral" }; return n[juce::jlimit (0, 4, juce::roundToInt (v))]; }
     if (isToggleParam (d)) return v < 0.5f ? "Off" : "On";
     if (juce::String (d.name) == "Loop")
@@ -206,6 +216,7 @@ bool describeParam (const Song& s, int track, int param, ParamDef& out, juce::St
               + (s.columnsOf (track) > 1 ? " - note column " + juce::String (mpeLaneColumn (param) + 1) : juce::String());
         return true;
     }
+    if (param == kWheelLane && track >= 0) { static const ParamDef kW { "Mod wheel", 0.0f, 1.0f, 0.0f, 0.0f, "" }; out = kW; label = "Mod wheel"; return true; }
     if (param < 2) return false;
     if (! isFxParamId (param)) return false;
     const int slot = fxIdSlot (param), n = fxIdIndex (param);
@@ -225,8 +236,16 @@ struct ConvState
     static constexpr int B = 512, N = 1024, H = N / 2 + 1;
     using Cx = std::complex<float>;
     double sr = 44100.0;
-    int space = -1, lenStep = -1, parts = 0, pos = 0, head = 0, sinceBuild = 1 << 30;
-    std::vector<Cx> ir[2], fdl, tw;
+    // the impulse response that plays, cut into blocks, and the memory of the input that goes with it
+    struct IrSet { std::vector<Cx> ir[2], fdl; int parts = 0; };
+    int space = -1, lenStep = -1, pos = 0, head = 0, sinceBuild = 1 << 30;
+    juce::int64 fileId = 0;
+    std::unique_ptr<IrSet> now = std::make_unique<IrSet>(), next = std::make_unique<IrSet>();
+    // While the app plays, a new one is made by the worker thread (0.3.264): 0 nothing to do, 1 wanted, 2 ready to take
+    std::atomic<int> state { 0 };
+    int wantSpace = 0, wantStep = 0;
+    ImpulseRef wantFile;
+    std::vector<Cx> tw;
     std::vector<float> in, prev, out[2], pre;
     int pw = 0;
     float lp[2] = { 0, 0 };
@@ -255,32 +274,50 @@ struct ConvState
         }
     }
 
-    // The impulse response of a space: decaying noise with its own colour, build-up and early reflections (the same every time).
-    void build (int sp, int step)
+    // The impulse response of a space (decaying noise with its own colour, build-up and early reflections, the same every time), or the user's own file
+    void make (IrSet& o, int sp, int step, const ImpulseFile* file) const
     {
-        space = sp; lenStep = step; sinceBuild = 0;
         const double secs = 0.1 * step;
-        const int n = juce::jmax (B, (int) (secs * sr));
         std::vector<float> h[2];
-        convImpulse (sp, secs, sr, h);
+        if (file != nullptr) convImpulse (*file, secs, sr, h); else convImpulse (sp, secs, sr, h);
+        const int n = juce::jmax (B, (int) h[0].size());
         const int np = (n + B - 1) / B;
         std::vector<Cx> tmp ((size_t) N);
         for (int c = 0; c < 2; ++c)
         {
-            ir[c].assign ((size_t) np * H, Cx());
+            o.ir[c].assign ((size_t) np * H, Cx());
             for (int p = 0; p < np; ++p)
             {
                 std::fill (tmp.begin(), tmp.end(), Cx());
-                for (int i = 0; i < B && p * B + i < n; ++i) tmp[(size_t) i] = h[c][(size_t) (p * B + i)];
+                for (int i = 0; i < B && p * B + i < (int) h[c].size(); ++i) tmp[(size_t) i] = h[c][(size_t) (p * B + i)];
                 fft (tmp.data(), false);
-                std::copy (tmp.begin(), tmp.begin() + H, ir[c].begin() + (std::ptrdiff_t) p * H);
+                std::copy (tmp.begin(), tmp.begin() + H, o.ir[c].begin() + (std::ptrdiff_t) p * H);
             }
         }
-        if (np != parts) { parts = np; fdl.assign ((size_t) np * H, Cx()); head = 0; }
+        o.parts = np; o.fdl.assign ((size_t) np * H, Cx());
+    }
+    void take()   // `next` starts to play (the same length: the sound that is ringing goes on in the new room)
+    {
+        if (next->parts == now->parts) std::swap (next->fdl, now->fdl); else head = 0;
+        std::swap (now, next);
+    }
+    void want (int sp, int step, const ImpulseRef* file, bool live)
+    {
+        const juce::int64 id = file != nullptr && *file != nullptr ? (*file)->id : 0;
+        if (state.load (std::memory_order_acquire) != 0) return;   // the worker is busy with the last wish
+        if (space >= 0 && ((sp == space && step == lenStep && id == fileId) || sinceBuild <= (int) (sr * 0.25))) return;
+        space = sp; lenStep = step; fileId = id; sinceBuild = 0;
+        if (! live) { make (*next, sp, step, id != 0 ? file->get() : nullptr); take(); return; }
+        wantSpace = sp; wantStep = step; wantFile = id != 0 ? *file : nullptr;
+        state.store (1, std::memory_order_release);
     }
 
     void block()
     {
+        if (state.load (std::memory_order_acquire) == 2) { take(); state.store (0, std::memory_order_release); }
+        const int parts = now->parts;
+        if (parts == 0) { prev = in; for (auto& o : out) std::fill (o.begin(), o.end(), 0.0f); return; }   // (the first one is still being made)
+        auto& fdl = now->fdl; auto& ir = now->ir;
         std::vector<Cx>& a = work;
         for (int i = 0; i < B; ++i) { a[(size_t) i] = prev[(size_t) i]; a[(size_t) (B + i)] = in[(size_t) i]; }
         fft (a.data(), false);
@@ -355,6 +392,81 @@ void convImpulse (int sp, double secs, double sr, std::vector<float> (&h)[2])
     }
 }
 
+// The user's own impulse response at the rate of the song: from its first sound on, at most `secs` long, as loud as the built-in spaces
+void convImpulse (const ImpulseFile& f, double secs, double sr, std::vector<float> (&h)[2])
+{
+    const int len = f.audio.getNumSamples(), nc = f.audio.getNumChannels();
+    for (auto& x : h) x.assign ((size_t) ConvState::B, 0.0f);
+    if (len < 2 || nc < 1 || ! (f.rate > 0.0)) return;
+    float peak = 0.0f;
+    for (int c = 0; c < juce::jmin (2, nc); ++c) peak = juce::jmax (peak, f.audio.getMagnitude (c, 0, len));
+    if (! (peak > 0.0f)) return;
+    int first = 0;
+    for (bool on = false; first < len && ! on;) { for (int c = 0; c < juce::jmin (2, nc); ++c) on = on || std::abs (f.audio.getSample (c, first)) > 0.02f * peak; if (! on) ++first; }
+    first = juce::jmax (0, first - 8);
+    const double step = f.rate / sr;
+    const int n = juce::jlimit (ConvState::B, juce::jmax (ConvState::B, (int) (secs * sr)), (int) ((len - first) / step));
+    hq::SincRead rd;
+    for (auto& x : h) x.assign ((size_t) n, 0.0f);
+    for (int i = 0; i < n; ++i)
+    {
+        rd.set (first + i * step, step);
+        h[0][(size_t) i] = rd.at (f.audio.getReadPointer (0), len);
+        h[1][(size_t) i] = nc > 1 ? rd.at (f.audio.getReadPointer (1), len) : h[0][(size_t) i];
+    }
+    const int fade = juce::jmin (n / 8, (int) (sr * 0.05));
+    double e = 0.0;
+    for (auto& x : h)
+    {
+        for (int i = 0; i < fade; ++i) x[(size_t) (n - 1 - i)] *= (float) i / (float) fade;
+        for (float v : x) e += (double) v * v;
+    }
+    const float g = e > 0.0 ? (float) std::sqrt (2.0 / e) : 0.0f;
+    for (auto& x : h) for (float& v : x) v *= g;
+}
+
+// Makes impulse responses next to the audio thread (a long one takes many times the length of an audio block)
+class ConvWorker : private juce::Thread, private juce::DeletedAtShutdown
+{
+public:
+    static void add (const std::shared_ptr<ConvState>& c)
+    {
+        static juce::CriticalSection once;
+        const juce::ScopedLock sl (once);
+        if (self() == nullptr) self() = new ConvWorker();
+        { const juce::ScopedLock sl2 (self()->lock); self()->list.push_back (c); }
+        self()->notify();
+    }
+private:
+    static ConvWorker*& self() { static ConvWorker* w = nullptr; return w; }
+    ConvWorker() : juce::Thread ("impulse responses") { list.reserve (256); startThread (juce::Thread::Priority::normal); }
+    ~ConvWorker() override { stopThread (5000); self() = nullptr; }
+    void run() override
+    {
+        while (! threadShouldExit())
+        {
+            std::vector<std::shared_ptr<ConvState>> now;
+            {
+                const juce::ScopedLock sl (lock);
+                list.erase (std::remove_if (list.begin(), list.end(), [] (const std::weak_ptr<ConvState>& w) { return w.expired(); }), list.end());
+                for (auto& w : list) if (auto s = w.lock()) now.push_back (std::move (s));
+            }
+            for (auto& s : now)
+                if (s->state.load (std::memory_order_acquire) == 1)
+                {
+                    s->make (*s->next, s->wantSpace, s->wantStep, s->wantFile.get());
+                    s->wantFile = nullptr;
+                    s->state.store (2, std::memory_order_release);
+                }
+            const bool idle = now.empty();
+            now.clear();
+            wait (idle ? -1 : 12);
+        }
+    }
+    juce::CriticalSection lock;
+    std::vector<std::weak_ptr<ConvState>> list;
+};
+
 static std::shared_ptr<ConvState> makeConvState (double sr)
 {
     auto c = std::make_shared<ConvState>();
@@ -379,9 +491,18 @@ stretch::Params stretchParams (const float* p)
 //==============================================================================
 void EffectProcessor::prepare (double sampleRate) { sr = sampleRate; if (hscope == nullptr) hscope = std::make_unique<HalfScope>(); }
 
-void EffectProcessor::setType (int t)
+void EffectProcessor::setType (int t, bool hqSound)
 {
-    type = t;
+    type = t; hqOn = hqSound;
+    fCut = -1.0f; fType = fModel = -1; fCtl = 0; sv1[0] = sv1[1] = sv2[0] = sv2[1] = 0.0;
+    for (int c = 0; c < 2; ++c) { fs[c].reset(); fls[c].reset(); fsh[c] = {}; dLp[c] = dHp[c] = 0.0f; }
+    dNow = dOld = -1.0; dFade = 1.0f;
+    dense.reset(); dist.reset();
+    for (auto& v : rvPre) { v.clear(); v.shrink_to_fit(); }
+    rvW = 0;
+    if (t == 5 && hqOn) dist = std::make_unique<hq::DistCore>();
+    if (t == 3 && hqOn) { dense = std::make_unique<hq::DenseReverb>(); dense->prepare (sr); for (auto& v : rvPre) v.assign (4096, 0.0f); }
+    if (t == 3 && ! hqOn) rvPre[0].assign ((size_t) (sr * 0.21) + 4, 0.0f);
     if (t != 0 && t != kFxHalftime && scope == nullptr) { scope = std::make_unique<FxScope>(); shared.store (scope.get(), std::memory_order_release); }
     if (scope != nullptr)
     {
@@ -421,7 +542,7 @@ void EffectProcessor::setType (int t)
     mbEnv[0] = mbEnv[1] = mbEnv[2] = 0.0f; mbRate = 0.0;
     conv.reset();
     if (t == 10) for (auto& v : cl) v.assign ((size_t) (sr * 0.02) + 4, 0.0f);
-    if (t == 13) conv = makeConvState (sr);
+    if (t == 13) { conv = makeConvState (sr); if (live) ConvWorker::add (conv); }
     if (t == 8)
     {
         lim = juce::jmax (8, (int) (sr * 0.002));   // 2 ms look-ahead
@@ -437,7 +558,7 @@ void EffectProcessor::setType (int t)
 
     if (t == 2)
         for (auto& v : dl) v.assign ((size_t) (sr * 4.0) + 2, 0.0f);
-    else if (t == 3)
+    else if (t == 3 && ! hqOn)
     {
         const auto& comb = fxmath::kReverbComb;
         static const int ap[4] = { 556, 441, 341, 225 };
@@ -494,11 +615,11 @@ void EffectProcessor::process (const float* p, float* l, float* r, int n, double
     if (watched) tap (l, r, n, false);
     switch (type)
     {
-        case 1: processFilter (p, l, r, n); break;
+        case 1: if (hqOn || p[3] > 0.5f || p[4] > 0.0f) processFilterHq (p, l, r, n); else processFilter (p, l, r, n); break;
         case 2: processDelay (p, l, r, n, bpm); break;
-        case 3: processReverb (p, l, r, n); break;
+        case 3: if (dense != nullptr) processReverbHq (p, l, r, n); else processReverb (p, l, r, n); break;
         case 4: processChorus (p, l, r, n); break;
-        case 5: processDist (p, l, r, n); break;
+        case 5: if (dist != nullptr) processDistHq (p, l, r, n); else processDist (p, l, r, n); break;
         case 6: processComp (p, l, r, n); break;
         case 7: processHalftime (p, l, r, n, bpm); break;
         case 8: processLimit (p, l, r, n); break;
@@ -528,18 +649,87 @@ void EffectProcessor::processFilter (const float* p, float* l, float* r, int n)
     for (int i = 0; i < n; ++i) { l[i] = bq.process (0, l[i]); r[i] = bq.process (1, r[i]); }
 }
 
+// The Filter with the new sound or an analog model (0.3.264). Clean: the same curve as before, made by a structure that can be swept without steps. Ladder:
+// the transistor ladder of the synth (low-pass; as high- or band-pass two OTA stages), OTA: its 12 dB state-variable filter. Drive pushes the input.
+void EffectProcessor::processFilterHq (const float* p, float* l, float* r, int n)
+{
+    const int ft = juce::jlimit (0, 2, juce::roundToInt (p[0])), model = juce::jlimit (0, 2, juce::roundToInt (p[3]));
+    const float cut = std::log2 (juce::jlimit (20.0f, (float) (sr * 0.45), p[1])), q = juce::jmax (0.3f, p[2]), drv = p[4];
+    if (fCut < 0.0f || ft != fType || model != fModel) { if (fModel != model) for (int c = 0; c < 2; ++c) { fs[c].reset(); fls[c].reset(); sv1[c] = sv2[c] = 0.0; } fCut = cut; fRes = q; fDrv = drv; fCtl = 0; }
+    fType = ft; fModel = model;
+    const float glide = 1.0f - (float) std::exp (-8.0 / (0.006 * sr));
+    float* io[2] = { l, r };
+    double g = 0.0, k = 1.0, a1 = 1.0;
+    float dg = 1.0f, dn = 1.0f;
+    auto coefs = [&]
+    {
+        const float hz = std::exp2 (fCut), push = 1.0f + 2.0f * fDrv;
+        g = std::tan (MathConstants<double>::pi * hz / sr); k = 1.0 / fRes; a1 = 1.0 / (1.0 + g * (g + k));
+        dg = 1.0f + 6.0f * fDrv; dn = 1.0f / std::tanh (dg);
+        if (model == 1 && ft == 0) flk.setK (hz, (float) sr, fxmath::ladderK (fRes), 4, 0.75f, 0.1f * push);
+        else if (model > 0) fk.setK (hz, (float) sr, 1.0f / fRes, 0.12f * push);
+    };
+    coefs();
+    for (int i = 0; i < n; ++i)
+    {
+        if (fCtl-- <= 0)
+        {
+            fCtl = 7;
+            if (fCut != cut || fRes != q || fDrv != drv)
+            {
+                fCut += glide * (cut - fCut); fRes += glide * (q - fRes); fDrv += glide * (drv - fDrv);
+                if (std::abs (cut - fCut) < 1.0e-4f && std::abs (q - fRes) < 1.0e-4f && std::abs (drv - fDrv) < 1.0e-4f) { fCut = cut; fRes = q; fDrv = drv; }
+                coefs();
+            }
+        }
+        for (int c = 0; c < 2; ++c)
+        {
+            float x = io[c][i];
+            if (fDrv > 0.0f) x = fsh[c].tanh ((double) x * dg) * dn;
+            if (model == 0)
+            {
+                const double v3 = x - sv2[c], v1 = a1 * (sv1[c] + g * v3), v2 = sv2[c] + g * v1;
+                sv1[c] = 2.0 * v1 - sv1[c]; sv2[c] = 2.0 * v2 - sv2[c];
+                io[c][i] = (float) (ft == 0 ? v2 : ft == 1 ? x - k * v1 - v2 : k * v1);
+                if (! std::isfinite (io[c][i])) { io[c][i] = 0.0f; sv1[c] = sv2[c] = 0.0; }
+            }
+            else if (model == 1 && ft == 0) io[c][i] = fls[c].process (flk, x);
+            else
+            {
+                float lp, bp, hp;
+                fs[c].run (fk, x, lp, bp, hp, ft == 2 ? fk.k : 1.0f);
+                io[c][i] = ft == 0 ? lp : ft == 1 ? hp : bp;
+            }
+        }
+    }
+}
+
 void EffectProcessor::processDelay (const float* p, float* l, float* r, int n, double bpm)
 {
     if (dl[0].empty()) return;
     const int len = (int) dl[0].size();
     const int dt = juce::jlimit (1, len - 1, (int) (p[0] * 60.0 / bpm * sr));
     const float fb = p[1], mix = p[2], ping = p[3];
+    const bool toneOn = p[5] < 19900.0f, lowOn = p[6] > 20.5f;   // (0.3.264) every echo a little darker / thinner than the one before it
+    const float lpA = 1.0f - std::exp (-MathConstants<float>::twoPi * juce::jmin (p[5], (float) (sr * 0.45)) / (float) sr), hpA = 1.0f - std::exp (-MathConstants<float>::twoPi * p[6] / (float) sr);
+    if (! hqOn || dNow < 0.0) { dNow = dOld = dt; dFade = 1.0f; }
+    else if (dFade >= 1.0f && (int) dNow != dt) { dOld = dNow; dNow = dt; dFade = 0.0f; }
+    const float fadeStep = (float) (1.0 / (0.03 * sr));
     const float spread = juce::jlimit (0.0f, 1.0f, p[4]);   // the sound goes into the left echo only (as loud in total): with PingPong a centred sound swings left and right
     for (int i = 0; i < n; ++i)
     {
-        int rp = dw - dt;
+        int rp = dw - (int) dNow;
         if (rp < 0) rp += len;
-        const float dL = dl[0][(size_t) rp], dR = dl[1][(size_t) rp];
+        float dL = dl[0][(size_t) rp], dR = dl[1][(size_t) rp];
+        if (dFade < 1.0f)   // a new time: from the old echo to the new one without a click
+        {
+            int ro = dw - (int) dOld; if (ro < 0) ro += len;
+            const float f = dFade * dFade * (3.0f - 2.0f * dFade);
+            dL = dL * f + dl[0][(size_t) ro] * (1.0f - f); dR = dR * f + dl[1][(size_t) ro] * (1.0f - f);
+            dFade += fadeStep;
+        }
+        if (toneOn) { dLp[0] += lpA * (dL - dLp[0]); dLp[1] += lpA * (dR - dLp[1]); dL = dLp[0]; dR = dLp[1]; }
+        if (lowOn) { dHp[0] += hpA * (dL - dHp[0]); dHp[1] += hpA * (dR - dHp[1]); dL -= dHp[0]; dR -= dHp[1]; }
         const float fL = (1.0f - ping) * dL + ping * dR, fR = (1.0f - ping) * dR + ping * dL;
         const float side = 0.7071068f * (l[i] + r[i]);
         dl[0][(size_t) dw] = l[i] + spread * (side - l[i]) + fb * fL;
@@ -555,9 +745,13 @@ void EffectProcessor::processReverb (const float* p, float* l, float* r, int n)
     if (combs[0][0].buf.empty()) return;
     const float room = fxmath::reverbFeedback (p[0]), damp = fxmath::reverbDamp (p[1]), mix = p[2];
     const float wet1 = p[3] * 0.5f + 0.5f, wet2 = (1.0f - p[3]) * 0.5f;
+    const int pl = (int) rvPre[0].size(), pd = juce::jlimit (0, pl - 1, (int) (p[4] * 0.001f * (float) sr));
     for (int i = 0; i < n; ++i)
     {
-        const float in = (l[i] + r[i]) * 0.015f;
+        float in = (l[i] + r[i]) * 0.015f;
+        rvPre[0][(size_t) rvW] = in;
+        if (pd > 0) { int q = rvW - pd; if (q < 0) q += pl; in = rvPre[0][(size_t) q]; }
+        if (++rvW >= pl) rvW = 0;
         float out[2] = { 0, 0 };
         for (int c = 0; c < 2; ++c)
         {
@@ -581,6 +775,26 @@ void EffectProcessor::processReverb (const float* p, float* l, float* r, int n)
         const float wl = out[0] * wet1 + out[1] * wet2, wr = out[1] * wet1 + out[0] * wet2;
         l[i] = l[i] * (1.0f - mix * 0.5f) + wl * mix * 3.0f;
         r[i] = r[i] * (1.0f - mix * 0.5f) + wr * mix * 3.0f;
+    }
+}
+
+// The new Reverb (0.3.264): the same knobs and the same length of the tail
+void EffectProcessor::processReverbHq (const float* p, float* l, float* r, int n)
+{
+    const float secs = (float) fxmath::reverbSeconds (p[0], 0.0f, false), mix = p[2];
+    const float wet1 = p[3] * 0.5f + 0.5f, wet2 = (1.0f - p[3]) * 0.5f;
+    for (int at = 0; at < n;)
+    {
+        const int m = juce::jmin (n - at, (int) rvPre[0].size());
+        float* wl = rvPre[0].data(); float* wr = rvPre[1].data();
+        dense->process (l + at, r + at, wl, wr, m, secs, p[1], p[4]);
+        for (int i = 0; i < m; ++i)
+        {
+            const float a = wl[i] * wet1 + wr[i] * wet2, b = wr[i] * wet1 + wl[i] * wet2;
+            l[at + i] = l[at + i] * (1.0f - mix * 0.5f) + a * mix;
+            r[at + i] = r[at + i] * (1.0f - mix * 0.5f) + b * mix;
+        }
+        at += m;
     }
 }
 
@@ -628,21 +842,47 @@ void EffectProcessor::processDist (const float* p, float* l, float* r, int n)
         }
 }
 
+// Distort at four times the rate, with the curve averaged between the samples (0.3.264). The clean part waits for the distorted one.
+void EffectProcessor::processDistHq (const float* p, float* l, float* r, int n)
+{
+    const float k = 1.0f + p[0] * 40.0f, norm = 1.0f / std::tanh (k);
+    const float a = (float) std::exp (-MathConstants<double>::twoPi * p[1] / sr);
+    const float mix = p[2], level = p[3];
+    float* io[2] = { l, r };
+    constexpr int D = hq::DistCore::kDelay;
+    for (int i = 0; i < n; ++i)
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            const float x = io[c][i];
+            auto& d = dist->dry[c];
+            d[(size_t) dist->dw] = x;
+            const float dry = d[(size_t) ((dist->dw - D) & 63)];
+            toneZ[c] = (1.0f - a) * dist->wet (c, x, k, norm) + a * toneZ[c];
+            io[c][i] = dry * (1.0f - mix) + toneZ[c] * level * mix;
+        }
+        dist->dw = (dist->dw + 1) & 63;
+    }
+}
+
 void EffectProcessor::processComp (const float* p, float* l, float* r, int n)
 {
     const float thresh = p[0], ratio = p[1], makeup = p[4];
     const float att = (float) std::exp (-1.0 / (juce::jmax (0.05f, p[2]) * 0.001 * sr));
     const float rel = (float) std::exp (-1.0 / (juce::jmax (1.0f, p[3]) * 0.001 * sr));
+    const float knee = p[5], mix = p[6];
+    const float *kl = sideL != nullptr ? sideL : l, *kr = sideR != nullptr ? sideR : r;   // (the side chain: it listens to another track)
     for (int i = 0; i < n; ++i)
     {
-        const float x = juce::jmax (std::abs (l[i]), std::abs (r[i]));
+        const float x = juce::jmax (std::abs (kl[i]), std::abs (kr[i]));
         compEnv = x > compEnv ? att * compEnv + (1.0f - att) * x : rel * compEnv + (1.0f - rel) * x;
         const float db = 20.0f * std::log10 (compEnv + 1.0e-9f);
-        const float cut = fxmath::compReductionDb (db, thresh, ratio);
+        const float cut = fxmath::compReductionDb (db, thresh, ratio, knee);
         const float gdb = cut + makeup;
         note (i, 0, -cut);
         if (i == n - 1) { meter (0, db); meter (1, -cut); }
-        const float g = std::exp (gdb * 0.11512925f);
+        float g = std::exp (gdb * 0.11512925f);
+        if (mix < 1.0f) g = 1.0f - mix + mix * g;   // (parallel compression)
         l[i] *= g;
         r[i] *= g;
     }
@@ -714,9 +954,10 @@ void EffectProcessor::processGate (const float* p, float* l, float* r, int n)
     const float rel = 1.0f - std::exp (-1.0f / (juce::jmax (1.0f, p[3]) * 0.001f * (float) sr));
     const float fall = std::exp (-1.0f / (0.010f * (float) sr));   // the level detector: rises at once, falls in 10 ms
     const int hold = (int) (p[2] * 0.001f * (float) sr);
+    const float *kl = sideL != nullptr ? sideL : l, *kr = sideR != nullptr ? sideR : r;
     for (int i = 0; i < n; ++i)
     {
-        const float x = juce::jmax (std::abs (l[i]), std::abs (r[i]));
+        const float x = juce::jmax (std::abs (kl[i]), std::abs (kr[i]));
         gateEnv = x > gateEnv ? x : gateEnv * fall;
         if (gateEnv >= open) gateHold = hold + 1;
         const bool on = gateHold > 0;
@@ -786,8 +1027,8 @@ void EffectProcessor::processConvolver (const float* p, float* l, float* r, int 
     if (conv == nullptr) return;
     auto& c = *conv;
     const int space = juce::jlimit (0, 4, juce::roundToInt (p[0])), step = juce::jlimit (2, 40, juce::roundToInt (p[1] * 10.0f));
-    // a new space or length makes a new impulse response (at most four times a second, so turning the dial stays smooth)
-    if (c.space < 0 || ((space != c.space || step != c.lenStep) && c.sinceBuild > (int) (sr * 0.25))) c.build (space, step);
+    // a new space, length or file makes a new impulse response (at most four times a second, so turning the dial stays smooth)
+    c.want (space, step, p[6] > 0.5f ? impulse : nullptr, live);
     c.sinceBuild = juce::jmin (1 << 30, c.sinceBuild + n);
     const int preLen = (int) c.pre.size();
     const int pre = juce::jlimit (0, preLen - 1, (int) (p[2] * 0.001 * sr) - ConvState::B);

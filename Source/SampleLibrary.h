@@ -160,6 +160,7 @@ public:
         table.setBounds (r);
     }
 
+    void closeAfterDrag() { finish ({}); }
     void mouseDown (const juce::MouseEvent& e) override { if (e.eventComponent == this && ! box.contains (e.getPosition())) finish ({}); }
     void parentSizeChanged() override { if (auto* p = getParentComponent()) setBounds (p->getLocalBounds()); }
 
@@ -212,6 +213,8 @@ private:
     void selectedRowsChanged (int row) override { if (autoBtn.getToggleState() && ! restoringSelection) audition (row, false); }
     void cellDoubleClicked (int row, int, const juce::MouseEvent&) override { choose (row); }
     void returnKeyPressed (int row) override { choose (row); }
+    juce::var getDragSourceDescription (const juce::SparseSet<int>& r) override   // a sound can be dragged onto a track
+    { return r.isEmpty() || r[0] < 0 || r[0] >= (int) rows.size() || juce::DragAndDropContainer::findParentDragContainerFor (&table) == nullptr ? juce::var() : sampledrag::describe (at (r[0]).path); }
 
     void cellClicked (int row, int, const juce::MouseEvent& e) override
     {

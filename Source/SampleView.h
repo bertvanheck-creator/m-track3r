@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include "MidiLearn.h"
 #include "Panels.h"
 #include "Engine.h"
 #include "SampleFx.h"
@@ -18,6 +19,7 @@
 #include "LayerModel.h"
 #include "SynthAuto.h"
 #include "LayerRack.h"
+#include "QuickStrip.h"
 #include <functional>
 #include <set>
 
@@ -531,6 +533,7 @@ public:
         repaint();
         if (onSelectionChanged) onSelectionChanged();
     }
+    bool noMarkers = false;   // (0.3.266: the sound of an audio clip has no slices)
     void addSliceAt (int pos)
     {
         if (! sampleWithAudio()) return;
@@ -723,7 +726,7 @@ public:
         if (h < 0)   // not on an envelope handle: on a slice flag select that slice, elsewhere a new slice marker (samples only)
         {
             if (const int fl = sliceHit (e.position); fl >= 0) { selectSlice (fl); return; }
-            if (! e.mods.isPopupMenu() && sampleWithAudio() && loopHit (e.position.x) < 0) { addSliceAt (posAt (e.x)); selA = selB = 0; if (onSelectionChanged) onSelectionChanged(); }
+            if (! e.mods.isPopupMenu() && ! noMarkers && sampleWithAudio() && loopHit (e.position.x) < 0) { addSliceAt (posAt (e.x)); selA = selB = 0; if (onSelectionChanged) onSelectionChanged(); }
             return;
         }
         {
@@ -2943,6 +2946,7 @@ public:
         m.addSectionHeader (c.name.isNotEmpty() ? c.name : juce::String ("Setting"));
         m.addItem (1, has ? "Edit the automation..." : "Automate this setting...", key >= 0);
         if (has) m.addItem (2, "Remove the automation (every pattern)");
+        if (key >= 0) midilearn::add (m, 20, kInstrumentTrack, param);
         int dst = 0;
         const bool vaEng = curEngine == 4;   // (the analog engine reads only the rows that move a setting by its key)
         if (rowsMode() && c.sl != nullptr && ! vaEng)
@@ -2971,6 +2975,7 @@ public:
         {
             if (self == nullptr || id <= 0) return;
             if (id > 200 && dst != 0) { self->toggleMod (id - 200, dst); return; }
+            if (id == 20 || id == 21) { midilearn::chosen (id, 20, kInstrumentTrack, param); return; }
             auto* root = self->master != nullptr ? self->master : self.getComponent();
             if (id == 1 && key >= 0)
             {
@@ -3841,7 +3846,7 @@ private:
     {
         auto c = std::make_unique<Ctl>();
         c->group = group; c->get = fns.first; c->set = fns.second; c->name = comboName (items);
-        auto cb = std::make_unique<ZoomCombo>();
+        auto cb = std::make_unique<ZoomCombo>(); cb->setTitle (c->name);
         int id = 1;
         for (auto& it : items) cb->addItem (comboItem (c->name, it), id++);
         cb->setWantsKeyboardFocus (false);
@@ -8264,11 +8269,11 @@ public:
         pills.push_back (std::move (p));
         return *pills.back();
     }
-    int layoutWidth() const { int x = 4; for (auto& p : pills) x += p->preferredWidth() + 2; return x + 2; }
+    int layoutWidth() const { int x = 4; for (auto& p : pills) if (p->isVisible()) x += p->preferredWidth() + 2; return x + 2; }
     void resized() override
     {
         int x = 4;
-        for (auto& p : pills) { const int pw = p->preferredWidth(); p->setBounds (x, 3, pw, getHeight() - 6); x += pw + 2; }
+        for (auto& p : pills) if (p->isVisible()) { const int pw = p->preferredWidth(); p->setBounds (x, 3, pw, getHeight() - 6); x += pw + 2; }
     }
     void paint (juce::Graphics& g) override
     {
@@ -8570,6 +8575,32 @@ public:
     std::function<void (const juce::File&)> onDropFile;
     bool dropHover = false;
 
+    // 0.3.266: the sound of an audio clip of the lane view in this editor (ClipEditor.h): only the Edit screen, without what belongs to an instrument (the loop, the
+    // envelope, slices, the root key, ...), and a Play button that plays the selection or the whole clip
+    void setClipMode (std::function<void()> play, std::function<void (bool)> allCopies)
+    {
+        clipMode = true; onClipPlay = std::move (play);
+        wave.noMarkers = true;
+        auditionBtn.setButtonText ("Play"); auditionBtn.setTooltip ("Plays the selection, or the whole clip; once more stops it");
+        auditionBtn.onClick = [this] { if (onClipPlay) onClipPlay(); };
+        allBtn.setButtonText ("Change every copy too"); allBtn.setWantsKeyboardFocus (false); allBtn.setLookAndFeel (&synSkin);
+        allBtn.onClick = [this, allCopies] { if (allCopies) allCopies (allBtn.getToggleState()); };
+        addChildComponent (allBtn);
+        loopPill->setVisible (false); selBar->pills.back()->setVisible (false);
+        sampleFolder = nullptr;
+        resized();
+    }
+    void setClipCopies (int others)
+    {
+        allBtn.setToggleState (false, juce::dontSendNotification);
+        allBtn.setButtonText ("Change the " + (others == 1 ? juce::String ("other clip") : juce::String (others) + " other clips") + " with this sound too");
+        allBtn.setTooltip ("The same piece of the same sound plays in " + juce::String (others) + (others == 1 ? " other clip" : " other clips") + " of the song. On: what you do here happens to all of them");
+        clipCopies = others; resized(); repaint();
+    }
+    void setClipPlaying (bool on) { auditionBtn.setButtonText (on ? "Stop" : "Play"); }
+    void selectedRange (int& from, int& to) const { if (wave.hasSelection()) { from = wave.selStart(); to = wave.selEnd(); } }
+    std::function<void()> onSampleEdited;   // an edit, an undo or a redo of the sample is being done
+
     void skinChanged() override { sendLookAndFeelChange(); resized(); repaint(); }   // (0.3.208: a look was chosen, or the colour theme changed)
     ~SampleView() override { auto& w = synfx::skinWatchers(); w.erase (std::remove (w.begin(), w.end(), (synfx::SkinWatcher*) this), w.end()); }
     SampleView (Song& s, Engine& e) : song (s), engine (e), wave (s), synth (s), rack (s, e)
@@ -8697,6 +8728,13 @@ public:
             m.onValueChange = [this, k] { const float v = (float) macroSl[k].getValue(); editInst ([&] (Instrument& in) { in.macro[k] = v; }); synth.syncValues(); };
             addChildComponent (m);
         }
+        quick.onBegin = [this] { synth.noteChange (nullptr); };   // 0.3.264: the filter and the loudness envelope, under the cards
+        quick.onEdit = [this] (const std::function<void (Instrument&)>& fn)
+        {
+            editInst ([&] (Instrument& in) { layers::edit (in, synth.layerIndex(), [&fn] (Instrument& s) { fn (s); }); });
+            synth.syncValues(); syncLayer();
+        };
+        addChildComponent (quick);
         keepBtn.setButtonText ("Keep length");
         keepBtn.setTooltip ("On: playing a higher or lower note changes only the pitch, not the speed / length of the sample (granular pitch shifting). Off: the classic tracker way, higher = faster.");
         keepBtn.setWantsKeyboardFocus (false);
@@ -9177,6 +9215,7 @@ public:
         const Instrument* host = selected >= 0 && selected < (int) song.instruments.size() ? &song.instruments[(size_t) selected] : nullptr;
         if (host == nullptr) return;
         const auto& in = layers::sound (*host, synth.layerIndex());
+        quick.sync (in);
         static const char* waves[] = { "Sine", "Triangle", "Saw", "Square", "Noise" };
         const juce::String d = juce::String (juce::CharPointer_UTF8 (" \xc2\xb7 "));
         for (int i = 0; i < 7; ++i)
@@ -9328,6 +9367,8 @@ public:
         return true;
     }
     ScreenPopout* testPopout() { return popout.get(); }
+    void midiTouch (int inst) { if (inst == selected) synth.noteChange (nullptr); }   // (one step of its undo for a whole movement)
+    void midiMoved (int inst) { if (isShowing() && inst == selected) { synth.externalRefresh(); wave.repaint(); rack.repaint(); } }   // a learned knob of a MIDI controller moved a setting of that synth
     void testOpenPopout (int tile) { openPopout (tile); }
     void testPollCards() { for (auto& c : cards) c->view.pollNow(); }   // dev: the pictures of the cards ask the engine now (the live screens in a screenshot)
     void testSetPicHeight (int h) { picUser = h; resized(); }   // dev: the height of the picture strip, as if dragged (0 = automatic)
@@ -9350,6 +9391,7 @@ public:
         else if (k == "crop") crop(); else if (k == "delete") deleteSel(); else if (k == "silence") silence(); else if (k == "repeat") repeatSel();
         else if (k == "gainup") amplify (3.0f); else if (k == "gaindown") amplify (-3.0f); else if (k == "invert") invert(); else if (k == "dc") removeDc();
         else if (k == "trim") trimSilence(); else if (k == "mono") toMono(); else if (k == "octup") resample (2.0); else if (k == "octdown") resample (0.5);
+        else if (clipMode && (k == "loopsel" || k == "loopclear" || k == "slice")) return true;
         else if (k == "loopsel") loopFromSelection(); else if (k == "loopclear") clearLoop(); else if (k == "effects") showEffects();
         else if (k == "slice") showScreen (3);   // (0.3.217: the Slices screen, in place of the slicer window)
         else if (k == "selectall")
@@ -9533,6 +9575,7 @@ public:
     {
         SampleState st;
         if (! capture (st)) return;
+        if (onSampleEdited) onSampleEdited();
         undoStack.push_back (std::move (st));
         if (undoStack.size() > 12) undoStack.erase (undoStack.begin());   // (a long sample is a few MB per step)
         redoStack.clear();
@@ -9541,6 +9584,7 @@ public:
     }
     void restore (const SampleState& st)
     {
+        if (onSampleEdited) onSampleEdited();
         {
             const juce::ScopedLock sl (song.lock);
             if (st.inst >= (int) song.instruments.size()) return;
@@ -9557,6 +9601,7 @@ public:
     void showModPage (bool on) { synth.testPickPage (on ? 1 : 0); resized(); }   // (dev screenshots: the MOD page of the synth)
     void refreshFxPictures() { synth.refreshFxPictures(); }
     void showSynthPage (int page) { synth.testPickPage (page); resized(); }       // (dev screenshots: 0 SOUND, 1 MOD, 2 FX, 3 PLAY)
+    juce::Component* filmStage (int s) { return s >= 0 && s < (int) flowBlocks.size() ? flowBlocks[(size_t) s].get() : nullptr; }   // dev (LessonFilm.inc): the tab of a card
     void setStage (int s) { stageSel = s; resized(); }   // (dev screenshots: a tab of the card page)
     // 0.3.244 self-test: Orbit Desk on the card page of the envelopes: the ring around the round screen sets the attack (a click at 3 o'clock = 25 %, a drag on to
     // just before the top = nearly 100 % and not round past it), the lit arc reaches the whole way at 100 %, and an attack of 0 has no width in the picture
@@ -10059,7 +10104,7 @@ public:
         if (keys.isVisible()) return true;
         for (auto& b : flowBlocks) if (b != nullptr && b->isVisible()) return true;
         for (auto& m : macroSl) if (m.isVisible()) return true;
-        return false;
+        return quick.isVisible();
     }
     bool testSelBarShown() const { return selBar != nullptr && selBar->isVisible(); }
 
@@ -10667,8 +10712,11 @@ public:
         menuItem (m, 4, "Octave down (resample)", "samp.octdown");
         m.addSeparator();
         menuItem (m, 5, "Repeat the selection", "samp.repeat", sel);
-        menuItem (m, 6, "Loop = selection", "samp.loopsel", sel);
-        menuItem (m, 7, "Clear the loop", "samp.loopclear", looped);
+        if (! clipMode)
+        {
+            menuItem (m, 6, "Loop = selection", "samp.loopsel", sel);
+            menuItem (m, 7, "Clear the loop", "samp.loopclear", looped);
+        }
         m.addSeparator();
         menuItem (m, 8, "Select the whole sample", "samp.selectall");
         showToolMenu (m, morePill, [this] (int r)
@@ -10758,7 +10806,7 @@ public:
         g.setColour (synfx::muted());
         g.setFont (uiFont (10.0f, true).withExtraKerningFactor (0.12f));
         for (int k = 0; k < 6; ++k)
-            if (sampScreen == 0 && ! groupCap[k].isEmpty() && caps[k][0] != 0) g.drawText (caps[k], groupCap[k].translated (2, 0).withWidth (juce::jmax (groupCap[k].getWidth(), 120)), juce::Justification::centredLeft, false);
+            if (sampScreen == 0 && ! (k == 4 && clipMode) && ! groupCap[k].isEmpty() && caps[k][0] != 0) g.drawText (caps[k], groupCap[k].translated (2, 0).withWidth (juce::jmax (groupCap[k].getWidth(), 120)), juce::Justification::centredLeft, false);
         if (selected >= (int) song.instruments.size()) return;
         const auto& in = song.instruments[(size_t) selected];
         const int len = in.sample.getNumSamples();
@@ -10768,7 +10816,7 @@ public:
         const juce::String dot (juce::CharPointer_UTF8 ("  \xc2\xb7  "));
         if (! screenBar.isEmpty())   // the bar of the screens: the name of the sample and what it is at the right
         {
-            const auto tx = screenBar.withTrimmedLeft (380);
+            const auto tx = screenBar.withTrimmedLeft (clipMode ? 0 : 380);
             g.setColour (synfx::ink()); g.setFont (uiFont (15.0f, true));
             const float nw = juce::jmin ((float) tx.getWidth() * 0.4f, juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), in.name) + 4.0f);
             g.drawText (in.name, tx.getX() + 6, tx.getY() + 8, (int) nw, 28, juce::Justification::centredLeft, true);
@@ -10803,7 +10851,7 @@ public:
                 put ("      Length  ", false); put (secs (n) + " s", true);
                 if (in.sampleBpm >= 20.0f) { put ("  =  ", false); put (juce::String (n * in.sampleBpm / 60.0, 2) + " beats", true); }
             }
-            else put ("Drag to select      double-click: a slice marker      wheel: zoom      shift + wheel: scroll", false);
+            else put (clipMode ? "Drag to select      wheel: zoom      shift + wheel: scroll" : "Drag to select      double-click: a slice marker      wheel: zoom      shift + wheel: scroll", false);
             double vs, vn;
             wave.viewOf (vs, vn);
             const juce::String right = juce::String (rate / 1000.0, 1) + " kHz" + dot + chans() + dot + secs (len / rate) + " s" + (vn < (double) len - 0.5 ? dot + "zoom x" + juce::String (len / vn, 1) : juce::String());
@@ -10853,13 +10901,13 @@ public:
             for (int i = 0; i < 3; ++i)
             {
                 juce::Path wv; const float y0 = H * (0.30f + 0.17f * (float) i), amp = 34.0f + 14.0f * (float) i;
-                wv.startNewSubPath (W * 0.42f, H);
-                wv.lineTo (W * 0.42f, y0 + amp);
+                wv.startNewSubPath (0.0f, H);   // (0.3.264: from edge to edge; they began at 42 % of the width, with a hard vertical seam there)
+                wv.lineTo (0.0f, y0 - amp * 0.3f); wv.cubicTo (W * 0.14f, y0 - amp * 0.8f, W * 0.28f, y0 + amp * 2.2f, W * 0.42f, y0 + amp);
                 wv.cubicTo (W * 0.6f, y0 - amp, W * 0.78f, y0 + amp * 1.6f, W, y0 - amp * 0.4f);
                 wv.lineTo (W, H); wv.closeSubPath();
                 g.setColour (synfx::pal().hi.withAlpha (synfx::light() ? 0.10f : 0.05f)); g.fillPath (wv);
                 g.setColour (synfx::pal().hi.withAlpha (synfx::light() ? 0.35f : 0.18f));
-                juce::Path edge; edge.startNewSubPath (W * 0.42f, y0 + amp); edge.cubicTo (W * 0.6f, y0 - amp, W * 0.78f, y0 + amp * 1.6f, W, y0 - amp * 0.4f);
+                juce::Path edge; edge.startNewSubPath (0.0f, y0 - amp * 0.3f); edge.cubicTo (W * 0.14f, y0 - amp * 0.8f, W * 0.28f, y0 + amp * 2.2f, W * 0.42f, y0 + amp); edge.cubicTo (W * 0.6f, y0 - amp, W * 0.78f, y0 + amp * 1.6f, W, y0 - amp * 0.4f);
                 g.strokePath (edge, juce::PathStrokeType (1.0f));
             }
             g.setColour (synfx::pal().hi.withAlpha (synfx::light() ? 0.35f : 0.06f)); g.fillRect (0.0f, 0.0f, (float) rackPort.getRight() + 6.0f, H);   // (a lighter band behind the rack)
@@ -11005,9 +11053,14 @@ public:
         g.setColour (synfx::muted());
         g.setFont (uiFont (11.0f, true));
         const char* labels[] = { "Attack", "Decay", "Sustain", "Release", "Gain" };
-        for (int i = 0; ! synthMode && sampScreen != 2 && i < 5; ++i)   // (on the Envelope screen the dials sit in its panel)
+        for (int i = 0; ! synthMode && ! clipMode && sampScreen != 2 && i < 5; ++i)   // (on the Envelope screen the dials sit in its panel)
             g.drawText (labels[i], knobBounds (i).withHeight (12), juce::Justification::centred);
-        if (selected < (int) song.instruments.size())
+        if (clipMode)
+        {
+            g.setFont (uiFont (12.5f));
+            g.drawText ("What you do here is in the song right away. Undo in the lane view takes all of it back.", clipText, juce::Justification::centredRight, true);
+        }
+        else if (selected < (int) song.instruments.size())
         {
             const auto& in = song.instruments[(size_t) selected];
             g.setColour (synthMode ? synfx::muted() : synfx::ink());
@@ -11132,6 +11185,11 @@ public:
                     tabBar = r.removeFromTop (looks ? (sk == 4 ? 66 : 58) : r.getHeight() < 560 ? 78 : 94);
                     layoutFlow (tabBar.reduced (10, 0), synth.modelShown() == 4);
                 }
+                {   // the quick strip stands between the cards and the keys, when the page is tall enough to spare the room
+                    const bool room = r.getHeight() >= 620 && r.getWidth() >= 820;
+                    quick.setVisible (room);
+                    if (room) quick.setBounds (r.removeFromBottom (QuickStrip::kHeight).reduced (8, 0));
+                }
                 boardPort.setBounds (r);
                 boardW = r.getWidth() - 12; boardH = r.getHeight();
                 board.setSize (boardW, layoutCards (boardW, boardH));
@@ -11208,19 +11266,20 @@ public:
         keys.setVisible (false);
         for (auto& b : flowBlocks) if (b != nullptr) b->setVisible (false);
         for (auto& m : macroSl) m.setVisible (false);
+        quick.setVisible (false);
         tabBar = {}; flowLine = flowMod = {}; flowArrows.clear();
         juce::Component* old[] = { &attack, &decay, &sustain, &release, &gain, &rootNote, &rootLabel };
         for (auto* c : old) c->setVisible (true);
         waveCombo.setVisible (false);   // (the oscillator shape belongs to the synth page)
-        auto ctl = r.removeFromBottom (178);
+        auto ctl = r.removeFromBottom (clipMode ? 56 : 178);
         {   // 0.3.214, the Edit screen: the toolbar, the overview, the ruler, the waveform, the status line
             auto top = r.reduced (10, 0);
             screenBar = top.removeFromTop (40);   // (0.3.215: the screens Edit / Loop, the name of the sample)
-            screenSeg->setBounds (screenBar.getX(), screenBar.getY() + 8, 360, 28); screenSeg->setVisible (true); screenSeg->setSelected (sampScreen);
+            screenSeg->setBounds (screenBar.getX(), screenBar.getY() + 8, 360, 28); screenSeg->setVisible (! clipMode); screenSeg->setSelected (sampScreen);
             const bool ed = sampScreen == 0;
             const auto loopArea = top.withTrimmedTop (4);
             layoutTools (top.removeFromTop (54));
-            for (auto& t : tools) t.b->setVisible (ed);
+            for (auto& t : tools) t.b->setVisible (ed && ! (clipMode && t.group == 4));
             top.removeFromTop (6);
             overview->setBounds (top.removeFromTop (30)); overview->setVisible (ed);
             top.removeFromTop (2);
@@ -11240,6 +11299,23 @@ public:
             bpmSl.setColour (juce::Slider::trackColourId, synfx::accent (0).b.withAlpha (synfx::light() ? 0.28f : 0.4f));
             bpmSl.setColour (juce::Slider::textBoxOutlineColourId, synfx::edge());
             syncMode.setColour (juce::ComboBox::textColourId, synfx::ink());
+        }
+        if (clipMode)   // under the waveform: Play, the copies of the clip, a line of text
+        {
+            for (juce::Component* c : { (juce::Component*) &attack, (juce::Component*) &decay, (juce::Component*) &sustain, (juce::Component*) &release, (juce::Component*) &gain, (juce::Component*) &rootNote, (juce::Component*) &rootLabel,
+                                        (juce::Component*) &bpmSl, (juce::Component*) &bpmDetectBtn, (juce::Component*) &bpmDoubleBtn, (juce::Component*) &bpmHalfBtn, (juce::Component*) &bpmTripleBtn, (juce::Component*) &bpmThirdBtn,
+                                        (juce::Component*) &syncBtn, (juce::Component*) &syncMode, (juce::Component*) &bpmSongBtn, (juce::Component*) &recordBtn, (juce::Component*) &keepBtn, (juce::Component*) &grainSl, (juce::Component*) &viewBtn })
+                c->setVisible (false);
+            infoArea = {};
+            auto row = ctl.reduced (10, 11);
+            auditionBtn.setBounds (row.removeFromLeft (140)); auditionBtn.setVisible (true);
+            row.removeFromLeft (16);
+            allBtn.setVisible (clipCopies > 0);
+            if (clipCopies > 0) allBtn.setBounds (row.removeFromLeft (330));
+            clipText = row.withTrimmedLeft (12);
+            layoutEnv (envArea, false); layoutSli (envArea, false);
+            placeSelBar();
+            return;
         }
         {   // tempo strip above the knobs
             auto st = juce::Rectangle<int> (8, ctl.getY() + 2, juce::jmin (520, ctl.getRight() - 170 - 8), 24);
@@ -11492,7 +11568,12 @@ private:
     juce::Label rootLabel;
     juce::ComboBox waveCombo;
     juce::TextButton auditionBtn, recordBtn;
+    bool clipMode = false; int clipCopies = 0;   // 0.3.266: see setClipMode
+    std::function<void()> onClipPlay;
+    juce::ToggleButton allBtn;
+    juce::Rectangle<int> clipText;
     MiniKeys keys;
+    QuickStrip quick;
     MacroLook macroLook;   // (before the sliders: it must outlive them)
     juce::Slider macroSl[4]; juce::Rectangle<int> macroCell[4];
     juce::ToggleButton keepBtn;

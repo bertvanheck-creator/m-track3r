@@ -52,7 +52,8 @@ public:
         setupPath (songsEd, songsBrowse, songsLbl, "Modules:", c.songPath);
         setupPath (vst2Ed, vst2Browse, vst2Lbl, "VST / VST2 folders:", c.vst2Paths, true);
         setupPath (vst3Ed, vst3Browse, vst3Lbl, "VST3 folders:", c.vst3Paths, true);
-        hint.setText ("Plug-in folders: several folders are separated by ;  - Browse adds one. They are scanned in addition to the default locations; use Plug-ins > Scan for new plug-ins afterwards.", juce::dontSendNotification);
+        setupPath (clapEd, clapBrowse, clapLbl, "CLAP folders:", c.clapPaths, true);
+        hint.setText ("Plug-in folders: several folders are separated by ;  - Browse adds one. Use Instrument > Scan for new plug-ins afterwards.", juce::dontSendNotification);
         hint.setFont (juce::FontOptions (12.0f));
         hint.setJustificationType (juce::Justification::topLeft);
         addAndMakeVisible (hint);
@@ -62,7 +63,8 @@ protected:
     void layoutExtras (juce::Rectangle<int> r) override
     {
         for (auto row : { std::make_tuple (&samplesLbl, &samplesEd, &samplesBrowse), std::make_tuple (&songsLbl, &songsEd, &songsBrowse),
-                          std::make_tuple (&vst2Lbl, &vst2Ed, &vst2Browse), std::make_tuple (&vst3Lbl, &vst3Ed, &vst3Browse) })
+                          std::make_tuple (&vst2Lbl, &vst2Ed, &vst2Browse), std::make_tuple (&vst3Lbl, &vst3Ed, &vst3Browse),
+                          std::make_tuple (&clapLbl, &clapEd, &clapBrowse) })
         {
             auto line = r.removeFromTop (26);
             std::get<0> (row)->setBounds (line.removeFromLeft (100));
@@ -98,9 +100,9 @@ private:
         addAndMakeVisible (br);
     }
 
-    juce::Label samplesLbl, songsLbl, vst2Lbl, vst3Lbl, hint;
-    juce::TextEditor samplesEd, songsEd, vst2Ed, vst3Ed;
-    juce::TextButton samplesBrowse, songsBrowse, vst2Browse, vst3Browse;
+    juce::Label samplesLbl, songsLbl, vst2Lbl, vst3Lbl, clapLbl, hint;
+    juce::TextEditor samplesEd, songsEd, vst2Ed, vst3Ed, clapEd;
+    juce::TextButton samplesBrowse, songsBrowse, vst2Browse, vst3Browse, clapBrowse;
     std::unique_ptr<juce::FileChooser> chooser;
 };
 
@@ -111,8 +113,14 @@ public:
         selector (dm, 0, 0, 2, 2, false, false, true, false)
     {
         addAndMakeVisible (selector);
-        addToggle ("Soft clipping (tanh limiter instead of hard clip)", Config::get().softClip);
+        addToggle ("Soft clipping instead of hard clipping (songs without the new sound)", Config::get().softClip);
         addToggle ("Remove DC offset from the output (5 Hz filter, also used when exporting)", Config::get().dcFilter);
+        outLbl.setText ("Output of songs with HQ on:", juce::dontSendNotification);
+        outBox.addItemList ({ "Limiter at -0.3 dB true peak (leaves everything below it alone)", "Soft clipping (colours loud sound)", "Hard clipping (nothing but the edge)" }, 1);
+        outBox.setSelectedId (Config::get().outMode + 1, juce::dontSendNotification);
+        outBox.setTooltip ("What keeps a loud mix inside full scale, while playing and when exporting. HQ is the switch beside the song title.");
+        outBox.onChange = [this] { Config::get().outMode = juce::jmax (0, outBox.getSelectedId() - 1); onChanged(); };
+        addAndMakeVisible (outLbl); addAndMakeVisible (outBox);
         metroLbl.setText ("Metronome volume:", juce::dontSendNotification);
         metroLbl.setTooltip ("The click of the Click switch in the top bar. It only goes to the speakers and is never part of an export, bounce or freeze.");
         metroVol.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -130,13 +138,18 @@ protected:
         auto line = r.removeFromTop (26);
         metroLbl.setBounds (line.removeFromLeft (140));
         metroVol.setBounds (line.removeFromLeft (320));
+        r.removeFromTop (4);
+        line = r.removeFromTop (26);
+        outLbl.setBounds (line.removeFromLeft (190));
+        outBox.setBounds (line.removeFromLeft (430));
         selector.setBounds (r.withTrimmedTop (6));
     }
 
 private:
     juce::AudioDeviceSelectorComponent selector;
-    juce::Label metroLbl;
+    juce::Label metroLbl, outLbl;
     juce::Slider metroVol;
+    juce::ComboBox outBox;
 };
 
 class MidiPage : public OptionsPage

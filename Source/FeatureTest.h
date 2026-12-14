@@ -787,7 +787,7 @@ inline void ftPluginListTest (juce::String& log)
     bool order = count && rows[0].instrument && rows[0].inst == 1 && rows[1].instrument && rows[1].inst == 2
                  && rows[2].track == -1 && rows[3].track == 1 && rows[3].slot == 0 && rows[4].track == 1 && rows[4].slot == 2 && rows[5].track == rackAddr (1);
     bool text = count && rows[0].name == "Serum" && rows[0].type == "Instrument (VST2)" && rows[1].type == "Instrument (VST3)"
-                && rows[0].tracks == "03 bass" && rows[0].firstTrack == 3 && rows[1].tracks == "not used" && rows[1].firstTrack == -1
+                && rows[0].tracks == "04 bass" && rows[0].firstTrack == 3 && rows[1].tracks == "not used" && rows[1].firstTrack == -1
                 && rows[2].tracks == "Master" && rows[2].where == "Fx 1 (bypassed)" && rows[2].type == "Effect (VST2)"
                 && rows[3].tracks == "Track 02" && rows[3].where == "Fx 1" && rows[3].firstTrack == 1 && rows[4].type == "Effect (VST3)"
                 && rows[5].tracks.startsWith ("FX rack") && rows[5].firstTrack == -1;
@@ -1168,7 +1168,7 @@ inline void ftFingerprintTest (juce::String& log)
         for (int p = 0; same && p < x->getProperties().size(); ++p)
             same = juce::JSON::toString (x->getProperties().getValueAt (p)) == juce::JSON::toString (y->getProperty (x->getProperties().getName (p)));
     }
-    same = same && newV["instruments"][(int) s->instruments.size() - 1].hasProperty ("pcm");
+    same = same && newV["instruments"][(int) s->instruments.size() - 1].hasProperty ("pcmf");
     const bool quick = tLocked < 20.0;
     const bool ok = embeds && sees && same && quick;
     log << "Unsaved changes with a 1-minute recorded sample: a changed sample value is seen " << (sees ? "ok" : "bad") << ", the file is the same " << (same ? "ok" : "bad")
@@ -3661,7 +3661,7 @@ static void ftFxPanelsTest (juce::String& log)
         std::set<int> have;
         for (size_t i = 0; i < p->controls().size(); ++i)
         {
-            const auto& c = p->controls()[i]; have.insert (c.prm);
+            const auto& c = p->controls()[i]; if (c.prm >= 0) have.insert (c.prm);
             if (! p->getLocalBounds().contains (c.cell) || c.cell.intersects (FxPanel::displayRect())) bad.add (nm + ": control outside");
             for (size_t j = 0; j < i; ++j) if (c.cell.intersects (p->controls()[j].cell)) bad.add (nm + ": controls overlap");
         }
@@ -3680,6 +3680,13 @@ static void ftFxPanelsTest (juce::String& log)
         for (const auto& c : p->controls())
         {
             const int k = c.prm;
+            if (c.kind == FxPanel::Kind::Extra)   // (the side chain, the impulse response: a click asks for the menu)
+            {
+                int asked = 0; const auto was = p->extraClick; p->extraClick = [&asked] { ++asked; };
+                drag (c.cell.getCentre(), c.cell.getCentre()); p->extraClick = was;
+                if (asked != 1 || ! p->extraText || p->extraText().isEmpty()) bad.add (nm + ": the button with a menu");
+                continue;
+            }
             if (c.kind == FxPanel::Kind::Knob)
             {
                 const auto at = p->controlRect (k).getCentre();
@@ -4577,7 +4584,7 @@ inline juce::String runFeatureTests()
 
         Instrument a; a.type = Instrument::Synth; a.name = "adv";
         const auto plainVar = Song::instrumentToVar (a, true, false);
-        const bool plainClean = ! plainVar.hasProperty ("eng") && ! plainVar.hasProperty ("grs") && ! plainVar.hasProperty ("fma") && ! plainVar.hasProperty ("pcm");
+        const bool plainClean = ! plainVar.hasProperty ("eng") && ! plainVar.hasProperty ("grs") && ! plainVar.hasProperty ("fma") && ! plainVar.hasProperty ("pcm") && ! plainVar.hasProperty ("pcmf");
         a.engine = 2; a.wtTable = 5; a.wtWarpMode = 3; a.wtPos = 0.42f; a.wtEnv = -0.5f; a.wtEnvTime = 1.5f; a.wtWarp = 0.33f;
         a.grSource = 0; a.grShape = 2; a.grPos = 0.7f; a.grSize = 120.0f; a.grDensity = 40.0f; a.grSpray = 0.25f; a.grPitch = 1.5f; a.grSpread = 0.9f; a.grScan = -0.5f; a.grReverse = 0.4f;
         a.fmAmount = 0.6f; a.fmRatio = 3.5f; a.lfo2Shape = 3; a.lfo2Target = 4; a.lfo2Rate = 7.0f; a.lfo2Depth = 0.45f; a.glide = 0.12f; a.drift = 0.3f; a.crush = 0.2f; a.crushRate = 0.1f;

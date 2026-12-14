@@ -81,6 +81,30 @@ inline juce::Colour contrastOn (juce::Colour c, juce::Colour bg)
     return c.interpolatedWith (bg.getPerceivedBrightness() > 0.5f ? juce::Colours::black : juce::Colours::white, 0.8f).withAlpha (c.getAlpha());
 }
 
+// 0.3.264: the contrast between two colours as the web guidelines measure it (4.5 : 1 is the least for small text)
+inline double contrastRatio (juce::Colour a, juce::Colour b)
+{
+    auto lum = [] (juce::Colour c)
+    {
+        auto lin = [] (float v) { return v <= 0.04045f ? (double) v / 12.92 : std::pow (((double) v + 0.055) / 1.055, 2.4); };
+        return 0.2126 * lin (c.getFloatRed()) + 0.7152 * lin (c.getFloatGreen()) + 0.0722 * lin (c.getFloatBlue());
+    };
+    const double x = lum (a), y = lum (b);
+    return (juce::jmax (x, y) + 0.05) / (juce::jmin (x, y) + 0.05);
+}
+// `c` moved towards `to` until it stands out enough on every one of the backgrounds
+inline juce::Colour readableOn (juce::Colour c, juce::Colour to, std::initializer_list<juce::Colour> bgs, double least)
+{
+    for (int i = 0; i <= 20; ++i)
+    {
+        const auto t = c.interpolatedWith (to, (float) i / 20.0f);
+        bool ok = true;
+        for (const auto& b : bgs) if (contrastRatio (t, b) < least) ok = false;
+        if (ok) return t;
+    }
+    return to;
+}
+
 struct Theme
 {
     juce::Colour window, panel, field, text, textDim, accent, accentText;
@@ -296,6 +320,9 @@ struct Config
     bool exportDither = true, smoothScroll = true, dcFilter = true;
     bool metronome = false;    // click on every beat while playing (to the speakers only, never in an export)
     float metroVol = 0.5f;     // its volume, 0 - 1
+    int recCount = 1;          // the count-in of a recording onto a track, in bars (0.3.266)
+    int outMode = 0;           // the last stage of songs with the new sound (0.3.264): 0 limiter, 1 soft clipping, 2 hard clipping
+    bool topHidden = false;   // 0.3.264: the order / song / instruments panels above the view are folded away
     bool loopSong = false; // Play starts over at the first pattern after the last one instead of stopping
     bool softStep = false; // step mode: the pattern slides the last row (off: strobing dots on some screens); set "softStep" in the config file to try it
     bool conScroll = true; // smooth mode: the previous / next pattern flow in above and below the playing one
@@ -316,10 +343,26 @@ struct Config
     int instPanelW = 340; // width of the instrument panel in the top row (the divider between it and the middle panel is draggable)
     juce::String scheme = "Aurora";
     juce::String samplePath, songPath;
+    static constexpr int kMaxRecent = 12;
+    juce::StringArray recent;        // the songs that were opened or saved last, the newest first (0.3.266)
+    bool checkVersion = false; juce::int64 versionAsked = 0; juce::String versionSkip;   // ask once a week whether there is a newer version (off until it is switched on)
     juce::String instWinSamp, instWinSynth;   // size and place of the floating sample editor / synth editor window ("x y w h"), 0.3.120
     juce::String dockWin[4];   // 0.3.220: the place of the Mixer / Automation / Lanes / Session window when undocked ("x y w h")
     int dockFloat = 0;         // ... and which of them are in their own window (bit 0-3): they open there again at the next start
     juce::String paletteRecent;   // 0.3.221: the commands last run from the command palette (one id a line, newest first)
+    // 0.3.265: the folders CLAP plug-ins are installed in (the CLAP standard names them, so they are filled in for everyone)
+    static juce::String usualClapFolders()
+    {
+       #if JUCE_WINDOWS
+        const auto common = juce::SystemStats::getEnvironmentVariable ("CommonProgramW6432", juce::SystemStats::getEnvironmentVariable ("CommonProgramFiles", "C:\\Program Files\\Common Files"));
+        return common + "\\CLAP;" + juce::File::getSpecialLocation (juce::File::windowsLocalAppData).getChildFile ("Programs\\Common\\CLAP").getFullPathName();
+       #elif JUCE_MAC
+        return juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile ("Library/Audio/Plug-Ins/CLAP").getFullPathName() + ";/Library/Audio/Plug-Ins/CLAP";
+       #else
+        return juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile (".clap").getFullPathName() + ";/usr/lib/clap;/usr/local/lib/clap";
+       #endif
+    }
+    juce::String clapPaths = usualClapFolders();
    #if JUCE_LINUX
     juce::String vst2Paths, vst3Paths = juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile (".vst3").getFullPathName() + ";/usr/lib/vst3;/usr/local/lib/vst3";
    #elif JUCE_MAC
@@ -413,6 +456,9 @@ struct Config
             }
             else if (own.count ("accent") != 0 && rowColour == 0) t.bandBar = t.accent;
         }
+        // 0.3.264: the dim text stays readable on every surface it is drawn on (a colour you chose yourself is left alone)
+        if (const auto it = colours.find (scheme); it == colours.end() || it->second.count ("textDim") == 0)
+            t.textDim = readableOn (t.textDim, t.text, { t.window, t.panel, t.card, t.field }, 4.6);
         return t;
     }
 
@@ -452,7 +498,9 @@ struct Config
                 if (auto* so = sch.value.getDynamicObject())
                     for (auto& kv : so->getProperties()) colours[sch.name.toString()][kv.name.toString()] = (juce::uint32) (juce::int64) kv.value;
         b ("metronome", metronome);
+        if (v.hasProperty ("recCount")) recCount = juce::jlimit (0, 4, (int) v["recCount"]);
         if (v.hasProperty ("metroVol")) metroVol = juce::jlimit (0.0f, 1.0f, (float) (double) v["metroVol"]);
+        if (v.hasProperty ("outMode")) outMode = juce::jlimit (0, 2, (int) v["outMode"]);
         if (v.hasProperty ("topFont")) topFont = juce::jlimit (0.7f, 2.0f, (float) (double) v["topFont"]);
         if (v.hasProperty ("rowScale")) rowScale = juce::jlimit (0.7f, 2.5f, (float) (double) v["rowScale"]);
         if (v.hasProperty ("patFont")) patFont = juce::jlimit (0.7f, 2.5f, (float) (double) v["patFont"]);
@@ -464,14 +512,17 @@ struct Config
         if (v.hasProperty ("browserSort")) browserSort = juce::jlimit (0, 7, (int) v["browserSort"]);
         if (v.hasProperty ("browserMode")) browserMode = juce::jlimit (0, 2, (int) v["browserMode"]);
         if (v.hasProperty ("instPanelW")) instPanelW = juce::jlimit (200, 4000, (int) v["instPanelW"]);
-        b ("exportDither", exportDither); b ("smoothScroll", smoothScroll); b ("loopSong", loopSong); b ("conScroll", conScroll); b ("softStep", softStep); b ("dcFilter", dcFilter);
+        b ("exportDither", exportDither); b ("smoothScroll", smoothScroll); b ("loopSong", loopSong); b ("topHidden", topHidden); b ("conScroll", conScroll); b ("softStep", softStep); b ("dcFilter", dcFilter);
         samplePath = v["samplePath"].toString();
         instWinSamp = v["instWinSamp"].toString(); instWinSynth = v["instWinSynth"].toString();
         for (int k = 0; k < 4; ++k) dockWin[k] = v[juce::Identifier ("dockWin" + juce::String (k))].toString();
         if (v.hasProperty ("dockFloat")) dockFloat = juce::jlimit (0, 15, (int) v["dockFloat"]);
         paletteRecent = v["paletteRecent"].toString();
         vst2Paths = v["vst2Paths"].toString(); if (v.hasProperty ("vst3Paths")) vst3Paths = v["vst3Paths"].toString();
+        if (v.hasProperty ("clapPaths")) clapPaths = v["clapPaths"].toString();
         songPath = v["songPath"].toString();
+        recent.clear(); if (auto* ra = v["recent"].getArray()) for (auto& x : *ra) if (recent.size() < kMaxRecent && x.toString().isNotEmpty()) recent.add (x.toString());
+        checkVersion = (bool) v["checkVersion"]; versionAsked = (juce::int64) v["versionAsked"]; versionSkip = v["versionSkip"].toString();
         audioState = v["audioState"].toString();
         startupTemplate = v["startupTemplate"].toString();
         synthLayout = v["synthLayout"].toString();
@@ -511,9 +562,10 @@ struct Config
         o->setProperty ("octave", octave); o->setProperty ("editStep", editStep);
         o->setProperty ("keyLayout", keyLayout); o->setProperty ("fps", fps); o->setProperty ("scheme", scheme);
         o->setProperty ("exportFormat", exportFormat); o->setProperty ("exportBits", exportBits); o->setProperty ("exportRate", exportRate);
-        o->setProperty ("conScroll", conScroll); o->setProperty ("softStep", softStep); o->setProperty ("sampleSort", sampleSort); o->setProperty ("browserSort", browserSort); o->setProperty ("browserMode", browserMode); o->setProperty ("exportKbps", exportKbps); o->setProperty ("instPanelW", instPanelW); o->setProperty ("scrollStep", scrollStep); o->setProperty ("uiScale", uiScale); o->setProperty ("synthZoom", synthZoom); o->setProperty ("topScale", topScale); o->setProperty ("topFont", topFont); o->setProperty ("rowScale", rowScale); o->setProperty ("patFont", patFont); o->setProperty ("rowColour", (juce::int64) rowColour); o->setProperty ("beatColour", (juce::int64) beatColour); o->setProperty ("exportDither", exportDither); o->setProperty ("smoothScroll", smoothScroll); o->setProperty ("loopSong", loopSong); o->setProperty ("dcFilter", dcFilter);
+        o->setProperty ("conScroll", conScroll); o->setProperty ("topHidden", topHidden); o->setProperty ("softStep", softStep); o->setProperty ("sampleSort", sampleSort); o->setProperty ("browserSort", browserSort); o->setProperty ("browserMode", browserMode); o->setProperty ("exportKbps", exportKbps); o->setProperty ("instPanelW", instPanelW); o->setProperty ("scrollStep", scrollStep); o->setProperty ("uiScale", uiScale); o->setProperty ("synthZoom", synthZoom); o->setProperty ("topScale", topScale); o->setProperty ("topFont", topFont); o->setProperty ("rowScale", rowScale); o->setProperty ("patFont", patFont); o->setProperty ("rowColour", (juce::int64) rowColour); o->setProperty ("beatColour", (juce::int64) beatColour); o->setProperty ("exportDither", exportDither); o->setProperty ("smoothScroll", smoothScroll); o->setProperty ("loopSong", loopSong); o->setProperty ("dcFilter", dcFilter);
         o->setProperty ("chordColour", (juce::int64) chordColour); o->setProperty ("patternBg", patternBg);
-        o->setProperty ("metronome", metronome); o->setProperty ("metroVol", (double) metroVol);
+        if (recCount != 1) o->setProperty ("recCount", recCount);
+        o->setProperty ("metronome", metronome); o->setProperty ("metroVol", (double) metroVol); o->setProperty ("outMode", outMode);
         {
             auto* co = new juce::DynamicObject();
             for (auto& sch : colours)
@@ -525,8 +577,10 @@ struct Config
             }
             o->setProperty ("colours", juce::var (co));
         }
-        o->setProperty ("vst2Paths", vst2Paths); o->setProperty ("vst3Paths", vst3Paths);
+        o->setProperty ("vst2Paths", vst2Paths); o->setProperty ("vst3Paths", vst3Paths); o->setProperty ("clapPaths", clapPaths);
         o->setProperty ("samplePath", samplePath); o->setProperty ("songPath", songPath);
+        if (! recent.isEmpty()) { juce::Array<juce::var> ra; for (auto& x : recent) ra.add (x); o->setProperty ("recent", ra); }
+        if (checkVersion || versionAsked != 0) { o->setProperty ("checkVersion", checkVersion); o->setProperty ("versionAsked", versionAsked); o->setProperty ("versionSkip", versionSkip); }
         o->setProperty ("instWinSamp", instWinSamp); o->setProperty ("instWinSynth", instWinSynth);
         for (int k = 0; k < 4; ++k) if (dockWin[k].isNotEmpty()) o->setProperty ("dockWin" + juce::String (k), dockWin[k]);
         o->setProperty ("dockFloat", dockFloat);

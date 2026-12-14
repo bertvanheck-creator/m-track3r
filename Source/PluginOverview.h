@@ -30,9 +30,7 @@ struct PluginRow
 // "10 d1" / "Track 10": the track as the track list shows it
 inline juce::String trackLabel (const Song& s, int t)
 {
-    if (t < 0 || t >= kMaxTracks) return trackName (juce::jmax (0, t));
-    const auto& nm = s.tracks[t].name;
-    return nm.isNotEmpty() && nm != trackName (t) ? idxText (t) + " " + nm : trackName (t);   // (a track that still has its standard name: just "Track 01")
+    return t < 0 || t >= kMaxTracks ? trackName (juce::jmax (0, t)) : trackTitle (s, t);
 }
 
 // The program name a plug-in runs ("-" when it has none)

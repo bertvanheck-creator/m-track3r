@@ -17,6 +17,7 @@ public:
     std::function<float (int)> get;                  // the value of parameter n
     std::function<void (int, float)> set;
     std::function<void (int)> automate;
+    std::function<void (juce::PopupMenu&, int k, int id)> learnAdd; std::function<bool (int result, int id, int k)> learnPick;   // (0.3.266) MIDI learn
     std::function<const HalfScope*()> scope;         // the picture of the sound in the effect (may be missing: then the example is drawn)
 
     HalftimePanel() { setSize (kW, kH); startTimerHz (30); }
@@ -46,10 +47,12 @@ public:
         {
             juce::PopupMenu m;
             m.addItem (1, "Automate " + juce::String (effectDef (kFxHalftime).params[prm].name), automate != nullptr);
+            if (learnAdd) learnAdd (m, prm, 10);
             m.addItem (2, "Default value");
             m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withMousePosition(), [safe = juce::Component::SafePointer<HalftimePanel> (this), prm] (int id)
             {
                 if (safe == nullptr) return;
+                if (id >= 10 && safe->learnPick) safe->learnPick (id, 10, prm);
                 if (id == 1 && safe->automate) safe->automate (prm);
                 if (id == 2) safe->change (prm, effectDef (kFxHalftime).params[prm].def);
             });

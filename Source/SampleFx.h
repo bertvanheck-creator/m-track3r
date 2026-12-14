@@ -401,6 +401,7 @@ private:
     juce::File targetFile (const Instrument& in) const
     {
         auto dir = folder ? folder() : juce::File();
+        if (dir == juce::File()) return {};   // (no folder: the sound of an audio clip, which lives in the song itself)
         dir.createDirectory();
         auto clean = [] (juce::String s) { return juce::File::createLegalFileName (s.trim()); };
         const auto base = juce::String::formatted ("%02d ", instrument) + clean (in.name.isEmpty() ? juce::String ("sample") : in.name) + " - " + clean (samplefx::defs()[(size_t) fxIndex()].name);
@@ -455,7 +456,7 @@ private:
             rate = song.instruments[(size_t) instrument].sampleRate;
         }
         bool saved = false;
-        if (file.getParentDirectory().isDirectory())
+        if (file != juce::File() && file.getParentDirectory().isDirectory())
         {
             if (file.exists()) saved = false;          // (cannot happen: targetFile picks a free name) never overwrite
             else if (auto fos = std::unique_ptr<juce::FileOutputStream> (file.createOutputStream()))
@@ -489,11 +490,11 @@ private:
             in.sampleEdited = ! saved;                      // (not saved as a file: keep the audio inside the song instead)
         }
         if (onApplied) onApplied();
-        if (! saved)
+        if (! saved && folder != nullptr)
             juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Sample effects",
                                                     "The effect was applied, but the WAV file could not be written to " + file.getParentDirectory().getFullPathName()
                                                     + ", so the change is only kept inside the song.");
-        else
+        else if (saved)
             info.setText ("Saved " + file.getFileName() + " in " + file.getParentDirectory().getFullPathName(), juce::dontSendNotification);
         if (onClose) onClose();
     }

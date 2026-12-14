@@ -28,7 +28,7 @@ struct MidiImportResult
 // columnsOnly: only add the note columns the file needs (so the caller can take its undo snapshot after the columns exist).
 // exact: a note that does not start on a row keeps its timing: it goes on the row before it with a delay (EDx, in ticks of the row) instead of being moved to the nearest row.
 inline MidiImportResult importMidi (Song& song, const juce::MidiFile& file, int track, int orderSlot, int row, int fallbackInst,
-                                    bool columnsOnly = false, const std::function<void (int)>& columnInserted = {}, bool exact = false)
+                                    bool columnsOnly = false, const std::function<bool (int lead)>& addColumn = {}, bool exact = false)
 {
     MidiImportResult res;
     const int tpq = file.getTimeFormat();
@@ -114,10 +114,8 @@ inline MidiImportResult importMidi (Song& song, const juce::MidiFile& file, int 
         const int need = (int) freeAt.size();
         while (song.columnsOf (cur) < need)
         {
-            const int at = cur + song.columnsOf (cur);
-            if (! song.insertColumn (cur)) break;
+            if (! (addColumn ? addColumn (cur) : song.insertColumn (cur))) break;
             ++res.columnsAdded;
-            if (columnInserted) columnInserted (at);
         }
         const int cols = song.columnsOf (cur);
         if (! columnsOnly)

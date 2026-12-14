@@ -239,16 +239,25 @@ private:
         add ("view.auto", "Windows", "Automation", "ctrl + F11");
         add ("view.lanes", "Windows", "Lane view", "shift + F12");
         add ("view.session", "Windows", "Session view", "ctrl + shift + F12");
+        add ("view.foldtop", "Windows", "Fold the top panels away (order, song, instruments)", "ctrl + alt + F12");
+        add ("track.recordhere", "Windows", "Record sound onto this track from the cursor");
         add ("view.fullscreen", "Windows", "Full screen", "alt + F12");
         add ("view.visuals", "Windows", "Visual synth (master output)");
         add ("module.config", "Windows", "Configuration", "ctrl + F");
         add ("module.shortcuts", "Windows", "Keyboard shortcuts settings", "ctrl + shift + K");   // (Ctrl+K until 0.3.220: that is the command palette now)
+        add ("view.midi", "Windows", "MIDI controllers: what their knobs move");
         add ("view.palette", "Windows", "Command palette: find and run any command", "ctrl + K");
         add ("view.performance", "Windows", "Performance: CPU per track");
         add ("pattern.groove", "Pattern", "Groove pool");
 
         add ("module.addtrack", "Module", "Add track");
         add ("module.removetrack", "Module", "Remove last track");
+        add ("track.insert", "Module", "Insert a track before the current one", "ctrl + alt + insert");
+        add ("track.insertafter", "Module", "Insert a track after the current one");
+        add ("track.duplicate", "Module", "Duplicate the current track", "ctrl + alt + D");
+        add ("track.moveleft", "Module", "Move the current track one place to the left (up in the lane view)", "ctrl + alt + cursor left");
+        add ("track.moveright", "Module", "Move the current track one place to the right (down in the lane view)", "ctrl + alt + cursor right");
+        add ("track.delete", "Module", "Delete the current track");
         add ("track.addcolumn", "Module", "Add a note column to the current track (polyphony)", "ctrl + shift + C");
         add ("track.removecolumn", "Module", "Remove the last note column of the current track");
         add ("track.pianoroll", "Module", "Piano roll of the current track", "ctrl + R");

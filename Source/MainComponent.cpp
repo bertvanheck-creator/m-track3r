@@ -7,6 +7,9 @@
 #include "ToolsTest.h"
 #include "ToolsStress.h"
 #include "AnalogTest.h"
+#include "HqTest.h"
+#include "WorkTest.h"
+#include "ClapTest.h"
 #include "FilterTest.h"
 #include "SessionTest.h"
 #include "Bench.h"
@@ -82,6 +85,8 @@ MainComponent::MainComponent()
 
     grid.octave = cfg.octave; grid.editStep = cfg.editStep; grid.follow = cfg.follow; // last used toolbar settings
     song.initEmpty(); // start with a blank song, or the startup template chosen under File (demos are under File; dev flag --demo / --demo-funk loads one)
+    song.hqSound = true;   // (0.3.264: a new song has the new sound; a template says for itself)
+    engine.setLive (true);
     applyStartupTemplate();
 
     menuBar.setModel (this);
@@ -235,13 +240,27 @@ MainComponent::MainComponent()
     // which always shows the slot the pattern editor is on (the menu can open the pattern editor instead)
     laneView.onJump = [this] (int order, int row, int track, int open)
     {
-        if (order != grid.orderIndex && order >= 0 && order < (int) song.order.size()) orderList.onSelect (order);
-        if (auto* p = grid.pat()) grid.cursorRow = juce::jlimit (0, p->numRows - 1, row);
+        // (0.3.266) picking something never moves the music: while the song plays and the pattern editor follows it, the click only selects
+        const bool valid = order >= 0 && order < (int) song.order.size(), playing = engine.isPlaying();
+        const int wanted = valid ? song.order[(size_t) order] : -1;
+        if (open == 1 && playing && grid.follow) followToggle.triggerClick();   // the editor is to stay on that slot
+        const bool ties = playing && grid.follow && open != 1;
+        if (! ties)
+        {
+            const bool other = valid && order != grid.orderIndex;
+            if (other) grid.orderIndex = order;
+            if (auto* p = grid.pat()) grid.cursorRow = juce::jlimit (0, p->numRows - 1, row);
+            if (other) refreshStructure();
+        }
         grid.cursorTrack = juce::jlimit (0, song.numTracks - 1, track);
         refreshView();
         if (open == 1) showView (View::Pattern);
-        else if (open == 2) openPianoRoll (track);
+        else if (open == 2) openPianoRoll (track, ties ? wanted : -1);
     };
+    laneView.onPlayFrom = [this] (int order) { if (order >= 0 && order < (int) song.order.size()) orderList.onSelect (order); };
+    laneView.onEditInstrument = [this] (int i) { openInstrumentEditor (i); };
+    laneView.onEditClip = [this] { editClipSound(); };
+    laneView.onPickSound = [this] (std::function<void (const juce::File&)> done) { chooseSample ("Put a sound on the track", done); };
     laneView.onMixChanged = [this] { mixer.refresh(); trackMap.repaint(); grid.repaint(); };
     laneView.onPickAutomation = [this] (int t) { showAutomationMenu (t); };   // which setting a lane shows (shared with the pattern editor)
     laneView.onParamLabel = [this] (int lt, int p) { ParamDef pd {}; juce::String l; return describeAny (song, engine, lt, p, pd, l) ? l : juce::String ("(not available)"); };
@@ -249,6 +268,12 @@ MainComponent::MainComponent()
     laneView.onEdited = [this] { refreshStructure(); if (orderList.isVisible()) orderList.refresh(); trackMap.repaint(); };   // blocks or slots were moved, copied or removed
     viewSession.onClick = [this] { showView (View::Session); };
     // 0.3.220: a view in its own window (the undock button, a right-click on its tab, the Window menu)
+    addAndMakeVisible (foldBtn);
+    foldBtn.setTooltip ("Fold the order, song and instruments panels away, or bring them back");
+    foldBtn.onClick = [this] { foldTop (! Config::get().topHidden); };
+    grid.setTitle ("Pattern editor"); mixer.setTitle ("Mixer"); autoView.setTitle ("Automation"); laneView.setTitle ("Lane view"); sessionView.setTitle ("Session view");   // (for screen readers)
+    orderList.setTitle ("Order list"); instList.setTitle ("Instruments"); info.setTitle ("Song settings"); trackMap.setTitle ("Track overview");
+    playBtn.setTitle ("Play the song"); playPatBtn.setTitle ("Loop the pattern"); playCurBtn.setTitle ("Play from the cursor"); stopBtn.setTitle ("Stop"); editBtn.setTitle ("Edit mode");
     addChildComponent (undockBtn);
     undockBtn.setTooltip ("Open this view in a window of its own (\"Dock in main window\" at the top of that window puts it back)");
     undockBtn.onClick = [this] { undockView (view); };
@@ -452,7 +477,7 @@ MainComponent::MainComponent()
         const bool loaded = r.instrument ? engine.getInstrumentPlugin (r.inst) != nullptr : engine.getFxPlugin (r.track, r.slot) != nullptr;
         if (! loaded)
         {
-            statusLbl.setText (r.name + " is not loaded" + (pendingPlugins > 0 ? " yet" : " - it is not installed on this computer (add its folder in Configuration > VST2 folders)"), juce::dontSendNotification);
+            statusLbl.setText (r.name + " is not loaded" + (pendingPlugins > 0 ? " yet" : " - it is not installed on this computer (add its folder in Configuration > General and scan)"), juce::dontSendNotification);
             return;
         }
         if (r.instrument) openInstrumentEditor (r.inst); else fxPluginAction (r.track, r.slot, PluginAction::Edit);
@@ -471,7 +496,26 @@ MainComponent::MainComponent()
     instList.isLoaded = [this] (int i) { return engine.getInstrumentPlugin (i) != nullptr || pendingPlugins > 0; };
     grid.onTrackMenu = [this] (int t) { showTrackMenu (t); };
     grid.onMixRoute = [this] (int t) { showMixRouteMenu (t); };
+    laneView.onRecordClip = [this] (int t, int slot, int r) { recordOntoTrack (t, slot, r); };
     laneView.onMixRoute = [this] (int t) { showMixRouteMenu (t); };
+    laneView.onTrackMenu = [this] (int t) { showTrackEditMenu (t); };
+    midilearn::hook() = { [this] (int t, int p) { learnMidi (t, p); }, [this] (int t, int p) { forgetMidi (t, p); },
+                          [this] (int t, int p) { showView (View::Auto); autoView.showParam (t, p); },
+                          [this] (int t, int p) { for (auto& b : song.midiMap) if (b.track == t && b.param == p) return midilearn::controlName (b); return juce::String(); } };
+    laneView.onMoveTrack = [this] (int t, int before) { const int at = song.leaderOf (t); const auto from = trackedit::moveTo (song, at, before); editTracks (from, "move track", TrackRemap (from, song.numTracks).place (at)); };
+    undoorder::trackOwner() = &trackUndo;
+    info.onTrackCount = [this] (int n) { setTrackCount (n); };
+    coop.onTrackOp = [this] (const std::vector<int>& from)
+    {
+        const TrackRemap r (from, song.numTracks);
+        if (! r.ok()) return false;
+        const auto fresh = beforeTrackEdit (r);
+        std::vector<std::unique_ptr<juce::AudioPluginInstance>> gone;
+        trackedit::run (song, from, [&] (const TrackRemap& m) { engine.remapTracks (m, gone); });
+        afterTrackEdit (r, gone, fresh);
+        grid.clearUndo(); laneView.clearUndo(); sessionView.clearUndo(); trackUndo.clear(); trackRedo.clear(); mixUndo.reset (song); undoorder::clear();   // (what was done here before has other tracks under it now)
+        return true;
+    };
     sessionView.onMixRoute = [this] (int t) { showMixRouteMenu (t); };
     grid.onMixChanged = [this] { mixer.refresh(); trackMap.repaint(); repaint(); };   // mute / solo / effect from the right-click menu of the pattern
     grid.onPianoRoll = [this] (int t) { openPianoRoll (t); };
@@ -487,7 +531,29 @@ MainComponent::MainComponent()
     grid.onRemoveColumn = [this] (int t) { removeColumn (t); };
     mixer.onPluginFx = [this] (int t, int s, PluginAction a) { fxPluginAction (t, s, a); };
     mixer.onVisuals = [this] { visualSynth().showWindow(); };
-    mixUndo.onApplied = [this] { mixer.refresh(); mixer.repaint(); trackMap.repaint(); grid.repaint(); laneView.repaint(); sessionView.repaint(); };
+    mixUndo.onKeepState = [this] (int t, int s)
+    {
+        if (auto* p = engine.getFxPlugin (t, s)) { juce::MemoryBlock st; p->getStateInformation (st); const juce::ScopedLock sl (song.lock); slotRef (song, t, s).plugin.state = st; }
+    };
+    mixUndo.onPluginSlot = [this] (int t, int s)
+    {
+        if (auto* old = engine.getFxPlugin (t, s)) plugins.closeEditor (old);
+        engine.setFxPlugin (t, s, nullptr);
+        auto& fx = slotRef (song, t, s);
+        if (fx.type == kPluginFx && fx.plugin.isSet())
+        {
+            resolveLocalPlugin (fx.plugin);
+            const auto desc = fx.plugin.desc;
+            if (fx.plugin.canLoad()) loadPluginRef (fx.plugin, [this, t, s, desc] (auto p)
+            {
+                if (t >= song.numTracks && ! isRackAddr (t)) return;
+                const auto& now = slotRef (song, t, s);
+                if (now.type == kPluginFx && now.plugin.desc == desc) { engine.setFxPlugin (t, s, std::move (p)); pluginsChanged(); }   // (not when it was redone meanwhile)
+            });
+        }
+        pluginsChanged();
+    };
+    mixUndo.onApplied = [this] { info.refresh(); if (songMapWin != nullptr) songMapWin->repaint(); mixer.refresh(); mixer.repaint(); trackMap.repaint(); grid.repaint(); laneView.repaint(); sessionView.repaint(); };
     fxMoveHook() = [this] (int t, int s, int to) { return moveEffectTo (t, s, to); };   // (the Track bar of the effect editors)
     fxScopeHook() = [this] (int t, int s) { return engine.halfScope (t, s); };
     fxLiveHook() = [this] (int t, int s) { return engine.fxScope (t, s); };
@@ -516,7 +582,8 @@ MainComponent::MainComponent()
     };
     plugins.onParamTouched = [this] (juce::AudioProcessor* proc, int idx)
     {
-        if (! autoView.isLearning()) return;
+        const bool forMidi = midiLearn.on && midiLearn.plugin;
+        if (! autoView.isLearning() && ! forMidi) return;
         int track = 0, param = -1;
         for (int i = 0; i < (int) song.instruments.size() && param < 0; ++i)
             if (engine.getInstrumentPlugin (i) == proc) { track = kInstrumentTrack; param = pluginParamId (i, idx); }
@@ -524,6 +591,7 @@ MainComponent::MainComponent()
             for (int s = 0; s < kNumFxSlots; ++s)
                 if (engine.getFxPlugin (t, s) == proc) { track = t; param = pluginParamId (s, idx); break; }
         if (param < 0) return;
+        if (forMidi) { learnMidi (track, param); return; }
         autoView.stopLearning();
         showView (View::Auto);
         autoView.showParam (track, param);
@@ -1159,7 +1227,6 @@ MainComponent::MainComponent()
     if (args.contains ("--shot-record")) // dev: render the recording window to a png
     {
         RecordPanel rp (deviceManager);
-        rp.setBounds (0, 0, 500, 300);
         juce::PNGImageFormat png;
         juce::FileOutputStream out (juce::File (argValue ("--shot-record")));
         if (out.openedOk()) { out.setPosition (0); out.truncate(); png.writeImageToStream (rp.createComponentSnapshot (rp.getLocalBounds()), out); }
@@ -1846,6 +1913,124 @@ MainComponent::MainComponent()
         const auto out = juce::File (argValue ("--test-security"));
         juce::MessageManager::callAsync ([this, out] { out.replaceWithText (runSecurityTests()); juce::JUCEApplication::quit(); });
     }
+    if (args.contains ("--ask-version")) // dev: what the server really answers to Help > Check for a new version, written to a file
+    {
+        versionCheck = std::make_unique<UpdateCheck>();
+        versionCheck->ask ([out = juce::File (argValue ("--ask-version"))] (UpdateCheck::Result r) { out.replaceWithText ("status " + juce::String (r.status) + " reached " + juce::String ((int) r.reached) + " version " + r.version + " page " + r.page + juce::newLine); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--shot-work")) // dev: the pictures of the manual that came with 0.3.266 only
+    {
+        juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-work"))]
+        {
+            Config::get().scheme = "Aurora"; Config::get().patternBg = 0; Config::get().chordColour = 0; applyConfig();   // (in memory only)
+            loadDemo (2); if (auto* w = getTopLevelComponent()) w->setSize (2048, 1104); setSize (2048, 1073);
+            workShots (dir); juce::JUCEApplication::quit();
+        });
+    }
+    if (args.contains ("--test-work")) // dev: self-test of 0.3.266: the lane view, the tracks, MIDI, clips on the tempo, recording (also part of --test-features)
+    {
+        const auto out = juce::File (argValue ("--test-work"));
+        juce::Timer::callAfterDelay (2000, [this, out] { out.replaceWithText (ftWork() + workTests()); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--test-hq")) // dev: self-test of the new sound, audio clips, the meter, side chains and undo (0.3.264; also part of --test-features)
+    {
+        const auto out = juce::File (argValue ("--test-hq"));
+        juce::Timer::callAfterDelay (3000, [this, out]
+        {
+            auto text = ftHq();
+            a11y::nameEverything();   // every control of the main window and the synth page has a name a screen reader can say
+            juce::StringArray bare; int all = 0;
+            std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
+            {
+                const bool ctl = dynamic_cast<juce::Button*> (&c) != nullptr || dynamic_cast<juce::Slider*> (&c) != nullptr || dynamic_cast<juce::ComboBox*> (&c) != nullptr;
+                if (ctl) { ++all; auto* b = dynamic_cast<juce::Button*> (&c); if (c.getTitle().isEmpty() && (b == nullptr || ! a11y::wordy (b->getButtonText()))) bare.add (juce::String (typeid (c).name()).fromLastOccurrenceOf ("::", false, false) + " in " + (c.getParentComponent() != nullptr ? juce::String (typeid (*c.getParentComponent()).name()).fromLastOccurrenceOf ("::", false, false) : juce::String())); }
+                for (auto* k : c.getChildren()) walk (*k);
+            };
+            a11y::nameAll (*this); a11y::nameAll (sampleView); walk (*this); walk (sampleView);
+            text << "hq: names for screen readers: " << (bare.size() * 20 <= all ? "OK" : "FAIL") << " (" << all - bare.size() << " of " << all << " controls have one" << (bare.isEmpty() ? juce::String() : "; without: " + bare.joinIntoString (", ").substring (0, 900)) << ")" << juce::newLine;
+            text << "hq: the spoken cursor: " << (grid.spokenCursor().contains ("row ") ? "OK" : "FAIL") << " (" << grid.spokenCursor() << ")" << juce::newLine;
+            out.replaceWithText (text); juce::JUCEApplication::quit();
+        });
+    }
+    if (args.contains ("--test-scan-clap")) // dev: the plug-in scan as the program does it, of the CLAP folders only and with a list of its own (0.3.265)
+    {
+        const auto out = juce::File (argValue ("--test-scan-clap"));
+        juce::Timer::callAfterDelay (1000, [out]
+        {
+            PluginHost::otherListFile() = out.withFileExtension ("xml"); PluginHost::otherListFile().deleteFile();
+            static juce::String a = Config::get().vst2Paths, b = Config::get().vst3Paths; Config::get().vst2Paths = Config::get().vst3Paths = {};
+            static auto host = std::make_unique<PluginHost>();
+            for (auto* kind : { "VST", "VST3", "CLAP" })   // three that were found before: the VSTs stay (no folder is set for them), the CLAP (from a folder that is not set) goes
+            { juce::PluginDescription d; d.name = juce::String ("Earlier ") + kind; d.pluginFormatName = kind; d.fileOrIdentifier = juce::String ("D:\\Before\\x.") + kind; d.uniqueId = 5; host->getList().addType (d); }
+            host->startScan (juce::JUCEApplication::getCommandLineParameterArray().contains ("--rescan-all"));
+            struct Wait : juce::Timer { juce::File out; int n = 0; void timerCallback() override
+            {
+                if (host->isScanning() && ++n < 900) return;
+                stopTimer(); Config::get().vst2Paths = a; Config::get().vst3Paths = b;
+                juce::String t = host->getStatus() + "\n";
+                for (auto& d : host->getList().getTypes()) t << d.pluginFormatName << " | " << d.name << " | " << d.manufacturerName << " | " << autoPluginCategory (d) << " | " << (d.isInstrument ? "instrument" : "effect") << "\n";
+                out.replaceWithText (t); host.reset(); juce::JUCEApplication::quit();
+            } };
+            static Wait w; w.out = out; w.startTimer (200);
+        });
+    }
+    if (args.contains ("--test-clap")) // dev: self-test of the CLAP host, and of the .clap files named after it (0.3.265; the first part is also in --test-features)
+    {
+        const auto words = juce::JUCEApplication::getCommandLineParameterArray();
+        const auto out = juce::File (words[words.indexOf ("--test-clap") + 1].unquoted());
+        juce::StringArray files; for (const auto& a : words) if (a.unquoted().endsWithIgnoreCase (".clap") || a.unquoted().endsWithIgnoreCase (".vst3")) files.add (a.unquoted());   // (a .vst3: the same song test, to compare with)
+        juce::Timer::callAfterDelay (1500, [this, out, files] { juce::MessageManager::callAsync ([this, out, files]   // (not from a timer: the test of a window lets messages through, timers too)
+        {
+            static bool once = false; if (once) return; once = true;
+            auto text = ftClap(); out.replaceWithText (text);
+            for (const auto& f : files) { if (f.endsWithIgnoreCase (".clap")) text << clapTryFile (juce::File (f)); out.replaceWithText (text + (f == files[files.size() - 1] ? "done\n" : "")); }
+            if (files.isEmpty()) { juce::JUCEApplication::quit(); return; }
+            // the way a song goes: found in the list by what it is (a path from elsewhere is not used), made by the plug-in host, played by the engine, its sound kept
+            const bool vst3 = files[0].endsWithIgnoreCase (".vst3");
+            juce::OwnedArray<juce::PluginDescription> found; if (vst3) { juce::VST3PluginFormat fmt; fmt.findAllTypesForFile (found, files[0]); } else { clapfmt::Format fmt; fmt.findAllTypesForFile (found, files[0]); }
+            if (found.isEmpty()) { juce::JUCEApplication::quit(); return; }
+            PluginRef r; r.name = found[0]->name; r.desc = descToXml (*found[0]).replace (juce::File (files[0]).getParentDirectory().getFullPathName(), "D:\\Elsewhere");
+            PluginRef early = r; const bool unknown = ! resolveLocalPlugin (early) || ! plugins.getList().getTypes().isEmpty();
+            plugins.getList().addType (*found[0]);   // (in memory only)
+            const bool here = resolveLocalPlugin (r) && pluginFormatName (r) == (vst3 ? "VST3" : "CLAP") && pluginFilePath (r).equalsIgnoreCase (files[0]);
+            text << "in a song: found by name and id " << (unknown && here ? "ok" : "FAIL") << "\n"; out.replaceWithText (text);
+            juce::PluginDescription d; if (auto x = juce::parseXML (r.desc)) d.loadFromXml (*x);
+            plugins.createInstance (d, [this, out, text] (std::unique_ptr<juce::AudioPluginInstance> p, const juce::String& err) mutable
+            {
+                if (p == nullptr) { out.replaceWithText (text + "  not made: " + err + "  FAIL\n"); juce::JUCEApplication::quit(); return; }
+                auto sp = std::make_unique<Song>(); Song& s = *sp; ftBase (s, 64, 1); s.hqSound = true;
+                const bool inst = p->getPluginDescription().isInstrument; const auto name = p->getName();
+                if (inst) { Instrument pi; pi.type = Instrument::Plugin; pi.name = name; s.instruments.push_back (pi); s.tracks[0].inst = (int) s.instruments.size() - 1; s.patterns[0].at (0, 0) = { 60, s.tracks[0].inst, kNone, 0, 0 }; }
+                else { Instrument a = defaultSynth (0); a.gain = 0.5f; s.instruments.push_back (a); s.tracks[0].inst = (int) s.instruments.size() - 1; s.patterns[0].at (0, 0) = { 60, s.tracks[0].inst, kNone, 0, 0 }; s.tracks[0].fx[0].type = kPluginFx; }
+                auto e = std::make_unique<Engine> (s); e->prepareToPlay (512, 44100.0);
+                if (inst) e->setInstrumentPlugin (s.tracks[0].inst, std::move (p)); else e->setFxPlugin (0, 0, std::move (p));
+                juce::AudioBuffer<float> b (2, 512); float peak = 0; int round = 0, calls = 0;
+                for (; round < 6 && peak < 0.001f; ++round)   // (some need a moment before they sound: again, in real time)
+                {
+                    e->play (0, 0);
+                    for (int k = 0; k < 150; ++k) { b.clear(); juce::AudioSourceChannelInfo in (&b, 0, 512); e->getNextAudioBlock (in); peak = juce::jmax (peak, b.getMagnitude (0, 512));
+                        if (round > 0) { juce::Thread::sleep (11); if (auto* c = dynamic_cast<clapfmt::Instance*> (inst ? e->getInstrumentPlugin (s.tracks[0].inst) : e->getFxPlugin (0, 0))) { c->houseKeeping(); ++calls; } } }
+                    e->stop();
+                }
+                for (int again = 0; again < 2; ++again)   // the first 0.13 s of a warm plug-in, in real time
+                {
+                    e->play (0, 0); float f0 = 0;
+                    for (int k = 0; k < 150; ++k) { b.clear(); juce::AudioSourceChannelInfo in (&b, 0, 512); e->getNextAudioBlock (in); if (k < 12) f0 = juce::jmax (f0, b.getMagnitude (0, 512)); juce::Thread::sleep (11); }
+                    e->stop(); text << "  played again: first 0.13 s " << juce::String (f0, 3) << "\n";
+                }
+                // an export: switched off and on again at another rate, and rendered at once, faster than real time
+                e->prepareToPlay (512, 48000.0); e->play (0, 0); float fast = 0, first = 0;
+                for (int k = 0; k < 150; ++k) { b.clear(); juce::AudioSourceChannelInfo in (&b, 0, 512); e->getNextAudioBlock (in); fast = juce::jmax (fast, b.getMagnitude (0, 512)); if (k == 11) first = fast; }
+                text << "  sounded in round " << round << "; exported right after: peak " << juce::String (fast, 3) << " (first 0.13 s " << juce::String (first, 3) << ") " << (fast > 0.001f ? "ok" : "FAIL") << "\n";
+                e->play (0, 0); float twice = 0; for (int k = 0; k < 12; ++k) { b.clear(); juce::AudioSourceChannelInfo in (&b, 0, 512); e->getNextAudioBlock (in); twice = juce::jmax (twice, b.getMagnitude (0, 512)); }
+                text << "  fast once more, without switching off: first 0.13 s " << juce::String (twice, 3) << "\n";
+                auto* live = inst ? e->getInstrumentPlugin (s.tracks[0].inst) : e->getFxPlugin (0, 0);
+                juce::MemoryBlock st; if (live != nullptr) live->getStateInformation (st);
+                text << "  " << name << " played by the engine: peak " << juce::String (peak, 3) << ", state " << (int) st.getSize() << " bytes " << (peak > 0.001f && st.getSize() > 0 ? "ok" : "FAIL") << "\n";
+                e.reset(); out.replaceWithText (text + "done\n"); juce::JUCEApplication::quit();
+            });
+        }); });
+    }
     if (args.contains ("--test-spectral")) // dev: self-test of the Spectral effect only (0.3.260; also part of --test-features)
     {
         const auto out = juce::File (argValue ("--test-spectral"));
@@ -2027,6 +2212,9 @@ MainComponent::MainComponent()
             text << runRollSelectTests();
             text << ftDemoSongs();
             text << ftSpectral();
+            text << ftHq();
+            text << ftWork();
+            text << ftClap();
             text << runSecurityTests();
             const int pat = song.order[0];
             text << "pattern 0 rows " << song.patterns[(size_t) pat].numRows << " bpm " << song.bpm << " lpb " << song.lpb << " -> expected " << juce::String (song.patterns[(size_t) pat].numRows * 60.0 / song.bpm / song.lpb, 3) << " s\n";
@@ -2231,7 +2419,7 @@ MainComponent::MainComponent()
                 if (auto* p = grid.pat()) if (grid.cursorRow < 0 || grid.cursorRow >= p->numRows) return "cursor row " + juce::String (grid.cursorRow) + " of " + juce::String (p->numRows);
                 return {};
             };
-            static const char* kindName[] = { "move block", "move slot", "add slot", "remove slot", "section", "move run", "duplicate run", "delete run", "repeat", "resize", "split", "join", "nudge", "paste", "automation point" };
+            static const char* kindName[] = { "many moved", "many pasted", "many off / nudged", "move block", "move slot", "add slot", "remove slot", "section", "move run", "duplicate run", "delete run", "repeat", "resize", "split", "join", "nudge", "paste", "automation point" };
             for (int chain = 0; chain < 14; ++chain)
             {
                 loadDemo (2); showView (View::Lanes); laneView.refresh(); laneView.testClearUndo();
@@ -2243,11 +2431,15 @@ MainComponent::MainComponent()
                     const int n = (int) song.order.size();
                     const int si = rnd.nextInt (n), lane = rnd.nextInt (juce::jmax (1, song.numLeaders()));
                     const int a = rnd.nextInt (n), b = juce::jmin (n - 1, a + rnd.nextInt (3));
-                    const int kind = rnd.nextInt (15);
+                    const int kind = rnd.nextInt (18) - 3;
                     const int R = song.patterns[(size_t) song.order[(size_t) si]].numRows;
                     if (auto* cp = grid.pat()) grid.cursorRow = rnd.nextInt (cp->numRows);   // (the cursor may be anywhere, also past a new end)
+                    std::vector<LaneView::Blk> some; if (kind < 0) for (int i = 0; i < 5; ++i) some.push_back ({ rnd.nextInt (n), rnd.nextInt (juce::jmax (1, song.numLeaders())) });
                     switch (kind)
                     {
+                        case -3: laneView.testSelectMany (some); laneView.moveBlocks (laneView.blocks(), rnd.nextInt (5) - 2, rnd.nextInt (5) - 2, rnd.nextBool()); break;
+                        case -2: laneView.testSelectMany (some); laneView.copy(); laneView.testSelect (si, lane); laneView.paste(); break;
+                        case -1: laneView.testSelectMany (some); if (rnd.nextBool()) laneView.toggleBlocksOff(); else laneView.nudgeBlocks (rnd.nextInt (20) - 10); break;
                         case 0:  laneView.testMoveBlock (si, lane, rnd.nextInt (n), rnd.nextInt (juce::jmax (1, song.numLeaders())), rnd.nextBool()); break;
                         case 1:  laneView.testMoveSlot (si, rnd.nextInt (n + 1), rnd.nextBool()); break;
                         case 2:  laneView.testAddSlot (si, rnd.nextInt (4)); break;
@@ -2268,18 +2460,18 @@ MainComponent::MainComponent()
                     const auto after = ftFullHash (song);
                     if (after != before) { ++changed; ++perKindChanged[kind]; }
                     const auto prob = sane();
-                    if (prob.isNotEmpty()) { ++insane; note ("chain " + juce::String (chain) + " step " + juce::String (it) + " " + kindName[kind] + ": " + prob); }
+                    if (prob.isNotEmpty()) { ++insane; note ("chain " + juce::String (chain) + " step " + juce::String (it) + " " + kindName[kind + 3] + ": " + prob); }
                     if (after != before && rnd.nextBool())   // one step back and forth
                     {
-                        if (! laneView.canUndo()) { ++undoBad; note (juce::String (kindName[kind]) + ": changed the song but there is nothing to undo"); }
+                        if (! laneView.canUndo()) { ++undoBad; note (juce::String (kindName[kind + 3]) + ": changed the song but there is nothing to undo"); }
                         else
                         {
                             laneView.undo();
-                            if (ftFullHash (song) != before) { ++undoBad; note (juce::String (kindName[kind]) + ": undo did not bring the song back"); }
-                            const auto p2 = sane(); if (p2.isNotEmpty()) { ++insane; note ("after undo of " + juce::String (kindName[kind]) + ": " + p2); }
+                            if (ftFullHash (song) != before) { ++undoBad; note (juce::String (kindName[kind + 3]) + ": undo did not bring the song back"); }
+                            const auto p2 = sane(); if (p2.isNotEmpty()) { ++insane; note ("after undo of " + juce::String (kindName[kind + 3]) + ": " + p2); }
                             laneView.redo();
-                            if (ftFullHash (song) != after) { ++redoBad; note (juce::String (kindName[kind]) + ": redo did not bring the edit back"); }
-                            const auto p3 = sane(); if (p3.isNotEmpty()) { ++insane; note ("after redo of " + juce::String (kindName[kind]) + ": " + p3); }
+                            if (ftFullHash (song) != after) { ++redoBad; note (juce::String (kindName[kind + 3]) + ": redo did not bring the edit back"); }
+                            const auto p3 = sane(); if (p3.isNotEmpty()) { ++insane; note ("after redo of " + juce::String (kindName[kind + 3]) + ": " + p3); }
                         }
                     }
                 }
@@ -2297,7 +2489,7 @@ MainComponent::MainComponent()
             }
             juce::String log;
             log << "lane view fuzz: " << ops << " random operations in " << chains << " chains of 25: " << changed << " changed the song\n";
-            for (auto& kv : perKind) log << "  " << kindName[kv.first] << ": " << kv.second << " tried, " << perKindChanged[kv.first] << " changed something\n";
+            for (auto& kv : perKind) log << "  " << kindName[kv.first + 3] << ": " << kv.second << " tried, " << perKindChanged[kv.first] << " changed something\n";
             log << "songs that were not sane after an operation: " << insane << (insane == 0 ? "  ok" : "  FAIL") << "\n";
             log << "undo that did not restore the song: " << undoBad << (undoBad == 0 ? "  ok" : "  FAIL") << "\n";
             log << "redo that did not restore the edit: " << redoBad << (redoBad == 0 ? "  ok" : "  FAIL") << "\n";
@@ -2638,6 +2830,30 @@ MainComponent::MainComponent()
                 for (int k = 0; k < 12; ++k) laneView.undo();
                 laneView.setAutomationMode (false);
             }
+            {   // audio clips (0.3.264): a take in two parts and a texture under the middle of the song; and the same in the pattern editor, and with the top panels folded away
+                auto voice = [] (double secs, int kind)   // (a made-up recording: phrases that swell and fall)
+                {
+                    juce::AudioBuffer<float> b (2, (int) (secs * 44100.0)); juce::Random rnd (kind * 7 + 3); double ph = 0, f0 = 220;
+                    for (int i = 0; i < b.getNumSamples(); ++i)
+                    {
+                        const double t = i / 44100.0, word = std::fmod (t, 0.62 + 0.1 * kind), e = std::sin (juce::MathConstants<double>::pi * juce::jmin (1.0, word / (kind == 0 ? 0.45 : 0.68)));
+                        if (i % 4410 == 0) f0 = 180.0 + 90.0 * rnd.nextDouble();
+                        ph += f0 / 44100.0; const double x = (0.5 * std::sin (6.2832 * ph) + 0.25 * std::sin (12.566 * ph) + 0.12 * (rnd.nextDouble() - 0.5)) * e * (0.55 + 0.35 * std::sin (t * 1.7));
+                        b.setSample (0, i, (float) x); b.setSample (1, i, (float) x * 0.9f);
+                    }
+                    return b;
+                };
+                orderList.onSelect (5); showView (View::Lanes); laneView.refresh();
+                laneView.addSound (ClipAudio::make ("Take 1", voice (6.4, 0), 44100.0), 1, 5, 0, 0.0);
+                laneView.testPickAudio (5, 0); laneView.testSplitAudio (laneView.testSlotStart (5) + 24.0);
+                laneView.addSound (ClipAudio::make ("Street noise", voice (7.0, 1), 44100.0), 3, 5, 8, 0.0);
+                shotMain ("lanes_audio");
+                showView (View::Pattern); grid.cursorRow = 24; shotMain ("pattern_audio");
+                Config::get().topHidden = true; resized(); shotMain ("pattern_folded"); Config::get().topHidden = false; resized();
+                for (int k = 0; k < 3; ++k) laneView.undo();
+                orderList.onSelect (4); grid.cursorRow = 24; showView (View::Pattern);
+            }
+            workShots (dir);
             selectInstrument (0); shotView ("sample", 560);
             { int syn = -1; for (int i = 0; i < (int) song.instruments.size(); ++i) if (song.instruments[(size_t) i].type == Instrument::Synth) { syn = i; break; }
               if (syn >= 0) { selectInstrument (syn); sampleView.showAdvancedSynth(); shotView ("synth", 900);
@@ -2706,7 +2922,8 @@ MainComponent::MainComponent()
             }
             { BeatDialog p (song, grid); snap (p, "beat"); }
             { ColoursPanel p ([] {}); snap (p, "colours"); }
-            { ConfigDialog p (deviceManager, [] {}); p.setSize (juce::jmax (620, p.getWidth()), juce::jmax (520, p.getHeight()));
+            { const juce::ScopedValueSetter<juce::String> clapDirs (Config::get().clapPaths, "C:\\Program Files\\Common Files\\CLAP");   // (a picture for everyone: no user name in a path)
+              ConfigDialog p (deviceManager, [] {}); p.setSize (juce::jmax (620, p.getWidth()), juce::jmax (520, p.getHeight()));
               p.setCurrentTabIndex (0); snap (p, "config_general"); p.setCurrentTabIndex (3); snap (p, "config_display"); p.setCurrentTabIndex (4); snap (p, "config_shortcuts"); }
             { PluginPicker p (plugins, true, [] (const juce::PluginDescription&) {}); snap (p, "plugin_picker"); }
             { RackPanel p (song, [] (int, int, PluginAction) {}); p.setBounds (0, 0, 560, 640); snap (p, "rack"); }
@@ -2789,7 +3006,8 @@ MainComponent::MainComponent()
             { ResampleDialog p; snap (p, "resample"); }
             { PerformPanel p (song, engine); p.setSize (760, 520); snap (p, "perform"); }
             // (no screenshot of the co-op dialog: it shows the user name and network address of this computer)
-            { RecordPanel p (deviceManager); if (p.getWidth() < 10) p.setSize (520, 300); snap (p, "record"); }
+            { RecordPanel p (deviceManager); p.plainNames(); snap (p, "record"); }
+            { RecordPanel::WithSong ws; ws.play = [] (int, bool) {}; ws.stop = [] {}; ws.played = [] { return (juce::int64) 0; }; ws.late = [] { return 0; }; RecordPanel p (deviceManager, ws); p.plainNames(); snap (p, "record_track"); }
             { history.reset (song); { const juce::ScopedLock sl (song.lock); song.patterns[0].at (3, 2).note = 50; } for (int i = 0; i < 6; ++i) history.poll (song);
               { const juce::ScopedLock sl (song.lock); song.bpm += 4.0f; } for (int i = 0; i < 6; ++i) history.poll (song);
               HistoryPanel p (history); p.setSize (520, 460); snap (p, "history"); }
@@ -2827,6 +3045,10 @@ MainComponent::MainComponent()
             else out.withFileExtension ("txt").replaceWithText (err);
             juce::JUCEApplication::getInstance()->quit();
         });
+    if (args.contains ("--shot-film")) // dev: the raw material of the fourth promotional film (PromoFilm.inc), then quits
+        juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-film"))] { makeFilm (dir); });
+    if (args.contains ("--shot-lesson")) // dev: the raw material of the tutorial film (LessonFilm.inc), then quits
+        juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-lesson"))] { makeLesson (dir); });
     if (args.contains ("--shot-plates")) // dev: screens and looks for the second promotional film (PromoPlates.inc), then quits
         juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-plates"))] { makePlates (dir); });
     if (args.contains ("--shot-promo")) // dev (0.3.249): a 60 s promotional film of the app into the given folder (PromoMaker.inc), then quits
@@ -3088,6 +3310,10 @@ MainComponent::MainComponent()
                + ", track1 name '" + song.tracks[1].name + "', last inst sample len " + juce::String (song.instruments.back().sample.getNumSamples())
                + ", p0(9,4) note " + juce::String (song.patterns[0].at (9, 4).note)
                + ", mute t0 " + juce::String ((int) song.tracks[0].mute) + " t3 " + juce::String ((int) song.tracks[3].mute)
+               + ", clip gain " + juce::String (song.patterns[0].clips.empty() ? 0.0f : song.patterns[0].clips[0].gain, 2) + ", clips " + juce::String ((int) song.patterns[0].clips.size()) + " of " + juce::String (song.patterns[0].clips.empty() || song.patterns[0].clips[0].src == nullptr ? 0 : song.patterns[0].clips[0].src->audio.getNumSamples())
+               + " samples, impulse " + juce::String (song.masterFx[7].impulse == nullptr ? 0 : song.masterFx[7].impulse->audio.getNumSamples()) + ", hq " + juce::String ((int) song.hqSound) + ", meter " + juce::String (song.sigNum) + "/" + juce::String (song.sigDen)
+               + ", side " + juce::String (song.tracks[2].fx[7].side)
+               + ", tracks " + juce::String (song.numTracks) + " '" + song.tracks[2].name + "', takes " + [this] { juce::String s; for (auto& k : song.patterns[0].clips) s << k.track << ":" << k.numTakes() << "/" << k.take << "/" << k.bpm << " "; return s; }()
                + ", owner first '" + song.instruments[0].owner + "' last '" + song.instruments.back().owner + "'");
         };
         auto finish = [this, out, log] { out.replaceWithText (*log); juce::JUCEApplication::getInstance()->quit(); };
@@ -3129,14 +3355,24 @@ MainComponent::MainComponent()
                     L ("guest joined");
                     juce::Timer::callAfterDelay (1500, [this, L, dumpState, finish]
                     {
-                        { const juce::ScopedLock sl (song.lock); song.patterns[0].at (5, 2).note = 61; song.patterns[0].at (5, 2).inst = 0; song.bpm = 111.0f; song.tracks[0].mute = true; }
+                        { const juce::ScopedLock sl (song.lock); song.patterns[0].at (5, 2).note = 61; song.patterns[0].at (5, 2).inst = 0; song.bpm = 111.0f; song.tracks[0].mute = true;
+                          AudioClip k; k.track = 4; k.row = 3; k.src = hqRamp (2.0, 44100.0); k.length = 2.0; song.patterns[0].clips.push_back (k);   // (0.3.264)
+                          juce::AudioBuffer<float> ir (2, 5000); ir.clear(); ir.setSample (0, 10, 1.0f);
+                          song.masterFx[7].type = 13; hqDefaults (song.masterFx[7]); song.masterFx[7].impulse = ImpulseFile::make ("ir", std::move (ir), 44100.0);
+                          song.tracks[2].fx[7].type = 6; hqDefaults (song.tracks[2].fx[7]); song.tracks[2].fx[7].side = 1; song.hqSound = ! song.hqSound; song.sigNum = 3; }
+                        {   // (0.3.266) a clip with two takes that follows the tempo, and a little later a track that is moved
+                            const juce::ScopedLock sl (song.lock); AudioClip k; k.track = 6; k.row = 0; k.length = 1.5; k.bpm = 100.0f; k.mode = 3;
+                            auto tk = std::make_shared<std::vector<ClipTake>>(); tk->push_back ({ hqRamp (1.5, 44100.0), 0.0 }); tk->push_back ({ hqRamp (1.7, 44100.0), 0.1 }); k.src = (*tk)[1].src; k.take = 1; k.takes = tk;
+                            song.patterns[0].clips.push_back (k);
+                        }
+                        juce::Timer::callAfterDelay (1600, [this, L] { const auto name = song.tracks[6].name; trackCommand (TrackLeft, 6); L ("host moved track 7 to the left: " + name + " is now at 6: " + juce::String ((int) (song.tracks[5].name == name))); });
                         L ("host edited p0 and bpm");
                         juce::Timer::callAfterDelay (8500, [this, L, dumpState, finish]
                         {
                             dumpState ("host sees guest edits");
                             juce::Timer::callAfterDelay (2000, [this, L, dumpState, finish]
                             {
-                                L ("fingerprint " + juce::String ((juce::int64) coop.songFingerprint()));
+                                L ("fingerprint " + juce::String ((juce::int64) coop.songFingerprint()) + " " + coop.componentHashes());
                                 juce::Timer::callAfterDelay (1500, [this, L, dumpState, finish]
                                 {
                                     coop.stop(); L ("host stopped the session");
@@ -3173,6 +3409,8 @@ MainComponent::MainComponent()
                         dumpState ("guest sees host edits");
                         {
                             const juce::ScopedLock sl (song.lock);
+                            if (song.patterns.size() < 2) song.patterns.emplace_back (64);   // (a fresh start has one pattern)
+                            if (! song.patterns[0].clips.empty()) song.patterns[0].clips[0].gain = 0.5f;
                             song.patterns[1].at (6, 3).note = 55; song.patterns[1].at (6, 3).inst = 0;
                             song.tracks[1].name = "GuestTrack"; song.tracks[3].mute = true;
                             Instrument in; in.type = Instrument::Sampler; in.name = "GuestSample"; in.source = "C:/does/not/exist/guest.wav"; /* loaded from a file on the guest */
@@ -3180,10 +3418,11 @@ MainComponent::MainComponent()
                             for (int i = 0; i < 1234; ++i) in.sample.setSample (0, i, std::sin (i * 0.05f) * 0.5f);
                             song.instruments.push_back (std::move (in));
                         }
+                        { const int n = song.numTracks; trackCommand (TrackDup, 1); L ("guest duplicated track 2: " + juce::String (n) + " -> " + juce::String (song.numTracks)); }
                         L ("guest edited p1, track name, added a sample instrument");
                         juce::Timer::callAfterDelay (6000, [this, L, dumpState, finish]
                         {
-                            L ("fingerprint " + juce::String ((juce::int64) coop.songFingerprint()));
+                            L ("fingerprint " + juce::String ((juce::int64) coop.songFingerprint()) + " " + coop.componentHashes());
                             auto waitStart = juce::Time::getMillisecondCounter();
                             auto poll2 = std::make_shared<std::function<void()>>();
                             *poll2 = [this, L, dumpState, finish, waitStart, poll2]
@@ -3789,6 +4028,7 @@ MainComponent::MainComponent()
         });
     }
     startTimerHz (10);
+    juce::Timer::callAfterDelay (9000, [sp = juce::Component::SafePointer<MainComponent> (this)] { if (sp != nullptr) sp->askVersion (false); });
     if (Config::get().autosave && ! args.contains ("--") && recoveryDir().getChildFile ("autosave.tkr").existsAsFile())
         juce::Timer::callAfterDelay (1500, [sp = juce::Component::SafePointer<MainComponent> (this)] { if (sp != nullptr) sp->offerRecovery(); });
     juce::MessageManager::callAsync ([sp = juce::Component::SafePointer<MainComponent> (this)] { if (sp) sp->grid.grabKeyboardFocus(); });
@@ -3799,6 +4039,8 @@ MainComponent::~MainComponent()
     juce::Desktop::getInstance().removeFocusChangeListener (this);
     for (int i = juce::Desktop::getInstance().getNumComponents(); --i >= 0;)   // (the windows that outlive this component must not call anyWindowKeys)
         if (auto* c = juce::Desktop::getInstance().getComponent (i)) c->removeKeyListener (&anyWindowKeys);
+    delete configDlg.getComponent();   // (0.3.264: it listens to the audio device, so closing the program with this window open crashed on the way out)
+    clipEditor.reset();
     fxMoveHook() = nullptr;
     fxStretchHook() = nullptr;
     fxScopeHook() = nullptr;
@@ -3926,7 +4168,7 @@ void MainComponent::resized()
     topCard = r.removeFromTop (S (W < 700 ? 50 : 56));
     r.removeFromTop (8);
     // the order / info / instruments row shrinks, then disappears, as the window gets shorter
-    const int upperH = H < 600 ? 0 : S (H < 760 ? 124 : 184);
+    const int upperH = H < 600 || Config::get().topHidden ? 0 : S (H < 760 ? 124 : 184);
     auto upper = r.removeFromTop (upperH);
     if (upperH > 0) r.removeFromTop (8);
     viewCard = r;
@@ -4023,6 +4265,8 @@ void MainComponent::resized()
     // ---- view tabs + status
     tabStrip = viewCard.withHeight (46);
     auto ts = tabStrip.reduced (10, 7);
+    foldBtn.setVisible (H >= 600);
+    if (H >= 600) foldBtn.setBounds (ts.removeFromRight (32).withSizeKeepingCentre (30, 30));
     undockBtn.setBounds (ts.removeFromRight (32).withSizeKeepingCentre (30, 30));   // (0.3.220)
     const bool narrow = ts.getWidth() < 480;
     if (narrow)
@@ -4063,6 +4307,7 @@ const char* MainComponent::shortcutIdFor (int menuId)
         { EditUndo, "edit.undo" }, { EditRedo, "edit.redo" }, { EditCut, "edit.cut" }, { EditCopy, "edit.copy" },
         { EditPaste, "edit.paste" }, { EditClear, "edit.clear" }, { EditSelectAll, "edit.selectall" },
         { ModuleConfig, "module.config" }, { ModuleShortcuts, "module.shortcuts" }, { WinPalette, "view.palette" }, { WinPerformance, "view.performance" }, { PatGroove, "pattern.groove" },
+        { TrackInsBefore, "track.insert" }, { TrackInsAfter, "track.insertafter" }, { TrackDup, "track.duplicate" }, { TrackLeft, "track.moveleft" }, { TrackRight, "track.moveright" }, { TrackDelete, "track.delete" },
         { ModuleAddTrack, "module.addtrack" }, { ModuleRemoveTrack, "module.removetrack" },
         { PatBeat, "pat.beat" }, { PatNew, "pat.new" }, { PatDup, "pat.dup" }, { PatClear, "pat.clear" },
         { PatTranspUp, "pat.transpup" }, { PatTranspDown, "pat.transpdown" }, { PatOctUp, "pat.octup" }, { PatOctDown, "pat.octdown" },
@@ -4073,7 +4318,7 @@ const char* MainComponent::shortcutIdFor (int menuId)
         { SampSilence, "samp.silence" }, { SampRepeat, "samp.repeat" }, { SampGainUp, "samp.gainup" }, { SampGainDown, "samp.gaindown" },
         { SampInvert, "samp.invert" }, { SampDc, "samp.dc" }, { SampTrim, "samp.trim" }, { SampMono, "samp.mono" }, { SampOctUp, "samp.octup" },
         { SampOctDown, "samp.octdown" }, { SampLoopSel, "samp.loopsel" }, { SampLoopClear, "samp.loopclear" },
-        { WinPattern, "view.pattern" }, { WinMixer, "view.mixer" }, { WinSample, "view.sample" }, { WinAuto, "view.auto" }, { WinLanes, "view.lanes" }, { WinSession, "view.session" }, { WinColours, "view.colours" }, { WinVisuals, "view.visuals" },
+        { WinPattern, "view.pattern" }, { WinMixer, "view.mixer" }, { WinSample, "view.sample" }, { WinAuto, "view.auto" }, { WinLanes, "view.lanes" }, { WinFoldTop, "view.foldtop" }, { MidiMapCmd, "view.midi" }, { ModRecordTrack, "track.recordhere" }, { WinSession, "view.session" }, { WinColours, "view.colours" }, { WinVisuals, "view.visuals" },
     };
     for (auto& m : map)
         if (m.cmd == menuId) return m.id;
@@ -4111,6 +4356,7 @@ bool MainComponent::runCommand (const juce::String& id)
 
 bool MainComponent::keyPressed (const juce::KeyPress& key)
 {
+    if (key.isKeyCode (juce::KeyPress::escapeKey) && midiLearn.on) { midiLearn.on = false; statusLbl.setText ("MIDI learn: stopped", juce::dontSendNotification); return true; }
     if (key.isKeyCode (juce::KeyPress::escapeKey) && sampleView.isShowing() && sampleView.closePopout()) return true;
     if (auto* e = Shortcuts::get().find (key))
         return runCommand (e->id);
@@ -4134,6 +4380,7 @@ bool MainComponent::playNoteKey (const juce::KeyPress& k, bool inMainWindow)
 bool MainComponent::windowKey (const juce::KeyPress& k, juce::Component* window)
 {
     if (window == nullptr) return false;
+    if (k.isKeyCode (juce::KeyPress::escapeKey) && midiLearn.on) { midiLearn.on = false; statusLbl.setText ("MIDI learn: stopped", juce::dontSendNotification); return true; }
     if (k.isKeyCode (juce::KeyPress::escapeKey) && sampleView.isShowing() && sampleView.closePopout()) return true;   // (a pop-out window of the synth page)
     if (window == getTopLevelComponent())   // the main window: when the focus is inside this component, keyPressed above has already had the key
         return ! isParentOf (juce::Component::getCurrentlyFocusedComponent()) && keyPressed (k);
@@ -4561,6 +4808,12 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
     {
         case 0:
             item (FileNew, "New", "Ctrl+N"); item (FileOpen, "Open...", "Ctrl+O");
+            {
+                juce::PopupMenu rec; const auto& list = Config::get().recent;
+                for (int i = 0; i < list.size(); ++i) { const juce::File f (list[i]); rec.addItem (RecentBase + i, f.getFileName() + "     " + f.getParentDirectory().getFileName(), true, f == currentFile); }   // (not looked up here: a drive of the network that is away would hold the menu up)
+                if (list.isEmpty()) rec.addItem (-1, "(no songs yet)", false); else { rec.addSeparator(); rec.addItem (RecentClear, "Clear this list"); }
+                m.addSubMenu ("Open recent", rec);
+            }
             item (FileSave, "Save", "Ctrl+S"); item (FileSaveAs, "Save As...", "Ctrl+Shift+S");
             m.addSeparator();
             item (FileSaveTemplate, "Save as startup template...");
@@ -4597,7 +4850,11 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
         case 2:
             item (ModuleConfig, "Configuration..."); item (WinColours, "Colors..."); item (ModuleShortcuts, "Keyboard shortcuts..."); item (ModulePlugins, "Plug-ins used in this song..."); item (ModFxRack, "FX rack..."); item (ModNotes, "Song notes..."); item (ModMatrixCmd, "Modulation matrix / sidechain...");
             m.addSeparator();
-            item (ModuleAddTrack, "Add track", {}, song.numTracks < kMaxTracks);
+            item (ModRecordTrack, "Record sound onto this track from here...");
+            item (ModHqSound, "HQ sound for this song (stereo samples, clean drives, limiter, new reverb)", {}, true, song.hqSound);
+            m.addSeparator();
+            addTrackItems (m, grid.cursorTrack);
+            item (ModuleAddTrack, "Add track at the end", {}, song.numTracks < kMaxTracks);
             item (ModAddColumn, "Add note column to current track (polyphony)", {}, song.numTracks < kMaxTracks);
             item (ModRemoveColumn, "Remove last note column of current track", {}, song.columnsOf (song.leaderOf (grid.cursorTrack)) > 1);
             item (ModPianoRoll, "Piano roll of current track...");
@@ -4662,7 +4919,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
             item (InstFatten, "Fatten selected synth (fuller, wider)");
             item (InstFattenAll, "Fatten all synths in this song");
             item (InstRemove, "Remove selected instrument...");
-            item (InstPlugin, "New plug-in instrument (VST2 / VST3)..."); item (InstChangePlugin, "Change plug-in of selected instrument...");
+            item (InstPlugin, "New plug-in instrument (VST2 / VST3 / CLAP)..."); item (InstChangePlugin, "Change plug-in of selected instrument...");
             item (InstHardware, "New ext.Hardware instrument (MIDI out to a synth or drum machine)...");
             item (InstTrackMenu, "Choose instrument for current track...");
             {
@@ -4708,7 +4965,9 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
             item (SongMapCmd, "Song map...");
             item (CoopCmd, "Co-op session (host / join)...");
             item (AnalyserCmd, "Mix analyser...");
+            item (MidiMapCmd, "MIDI controllers...");
             item (WinPerformance, "Performance (CPU per track)...");
+            item (WinFoldTop, "Fold the top panels away (order, song, instruments)", {}, true, Config::get().topHidden);
             item (WinPalette, "Command palette...");
             item (WinVisuals, "Visual synth (master output)...");
             break;
@@ -4718,6 +4977,9 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
             item (HelpKeys, "Keyboard shortcuts..."); item (HelpEffects, "Effect commands");
             m.addSeparator();
             item (HelpLog, "Show the trouble log file (tracker.log)");
+            m.addSeparator();
+            item (HelpVersion, "Check for a new version...");
+            if (UpdateCheck::canAsk) item (HelpVersionWeekly, "Check every week, when M-Track3r starts", {}, true, Config::get().checkVersion);
             m.addSeparator();
             item (HelpAbout, "About M-Track3r and licences...");
             break;
@@ -4736,6 +4998,12 @@ void MainComponent::menuItemSelected (int id, int)
             confirmDiscard ([this, which = id == FileDemoVictory ? 7 : id == FileDemoGlitch ? 6 : id == FileDemoDeep ? 5 : id == FileDemoTrap ? 4 : id == FileDemoElectro ? 3 : id == FileDemoHalfTwo ? 2 : id == FileDemoFunk ? 1 : 0] { loadDemo (which); });
             break;
         case FileOpen: openSong(); break;
+        case RecentClear: Config::get().recent.clear(); Config::get().save(); break;
+        case HelpVersion: askVersion (true); break;
+        case HelpVersionWeekly:
+            Config::get().checkVersion = ! Config::get().checkVersion; Config::get().save();
+            statusLbl.setText (Config::get().checkVersion ? "M-Track3r asks GitHub once a week whether there is a newer version. Nothing about you or your songs is sent." : "M-Track3r does not look for new versions any more.", juce::dontSendNotification);
+            break;
         case FileSave: saveSong (false); break;
         case FileSaveAs: saveSong (true); break;
         case FileExport: exportWav(); break;
@@ -4743,21 +5011,25 @@ void MainComponent::menuItemSelected (int id, int)
         case FileExportMidi: exportMidi(); break;
         case FileImportMidi: importMidiDialog(); break;
         case FileQuit: requestQuit(); break;
-        case EditUndo: if (editTarget() == View::Mixer) { if (! mixUndo.undo (song)) statusLbl.setText ("Nothing to undo in the mixer", juce::dontSendNotification); } else if (editTarget() == View::Lanes) laneView.undo(); else if (editTarget() == View::Session) sessionView.undo(); else grid.undo(); break;   // the lane view has its own history; the floating sample / synth editor undoes with Ctrl+Z inside its window (instrumentWindowKey) or with its own buttons
-        case EditRedo: if (editTarget() == View::Mixer) { if (! mixUndo.redo (song)) statusLbl.setText ("Nothing to redo in the mixer", juce::dontSendNotification); } else if (editTarget() == View::Lanes) laneView.redo(); else if (editTarget() == View::Session) sessionView.redo(); else grid.redo(); break;
+        case EditUndo: undoAnywhere (false); break;   // the latest change, in the pattern, the lane view, the session view or the mixer; the sample / synth editor undoes inside its own window (instrumentWindowKey)
+        case EditRedo: undoAnywhere (true); break;
         case EditCut: if (editTarget() == View::Lanes) laneView.cut(); else grid.copySel (true); break;   // in the lane view: the selected block
         case EditCopy: if (editTarget() == View::Lanes) laneView.copy(); else grid.copySel (false); break;
         case EditPaste: if (editTarget() == View::Lanes) laneView.paste(); else grid.paste(); break;
         case EditClear: if (editTarget() == View::Lanes) laneView.clear(); else grid.clearSel(); break;
         case EditSelectAll: grid.selectAll(); break;
         case ModuleConfig: showConfig(); break;
+        case TrackInsBefore: case TrackInsAfter: case TrackDup: case TrackLeft: case TrackRight: case TrackDelete: trackCommand (id, grid.cursorTrack); break;
         case ModuleAddTrack: addTrack (1); break;
+        case ModHqSound: info.setHq (! song.hqSound); break;
         case ModuleRemoveTrack: addTrack (-1); break;
         case PatNew: orderCommand (OrderList::NewPattern); break;
         case PatDup: orderCommand (OrderList::DupPattern); break;
         case PatClear: grid.clearPattern(); break;
         case PatBeat: showBeatGenerator(); break;
         case PatGroove: showGroove(); break;
+        case WinFoldTop: foldTop (! Config::get().topHidden); break;
+        case ModRecordTrack: recordOntoTrack (song.leaderOf (grid.cursorTrack), grid.orderIndex, grid.cursorRow); break;
         case WinPalette: showPalette(); break;
         case WinPerformance: showPerformance(); break;
         case FixRhythmBase: case FixRhythmBase + 1: case FixRhythmBase + 2: case FixRhythmBase + 3: case FixRhythmBase + 4: case FixRhythmBase + 5:
@@ -4777,6 +5049,7 @@ void MainComponent::menuItemSelected (int id, int)
         case SongMapCmd: showSongMap(); break;
         case CoopCmd: showCoop(); break;
         case AnalyserCmd: showAnalyser(); break;
+        case MidiMapCmd: showMidiMap(); break;
         case PatTranspUp: grid.transpose (1); break;
         case PatTranspDown: grid.transpose (-1); break;
         case PatOctUp: grid.transpose (12); break;
@@ -4896,6 +5169,7 @@ void MainComponent::menuItemSelected (int id, int)
                 Config::get().startupTemplate = k >= 0 && k < files.size() ? files[k].getFileName() : juce::String();
                 Config::get().save();
             }
+            else if (id >= RecentBase && id < RecentClear) openRecent (id - RecentBase);
             else if (id >= TemplateDeleteBase && id < TemplateDeleteBase + 100)
             {
                 const auto files = templateFiles();
@@ -4923,7 +5197,7 @@ void MainComponent::menuItemSelected (int id, int)
 //==============================================================================
 void MainComponent::togglePlay()
 {
-    if (engine.isPlaying()) stopPlay(); else playSong();
+    if (engine.isPlaying() || engine.isCounting()) stopPlay(); else playSong();
 }
 
 void MainComponent::showView (View v)
@@ -5016,6 +5290,29 @@ void MainComponent::redockView (View v, bool show)
 }
 
 // Undo / Copy / Paste / ... act on the view in the window that is active (a view in its own window when that window is in front, else the view of the main window)
+// Takes back (or brings back) the latest change, wherever it was made (0.3.264, see UndoOrder.h)
+void MainComponent::undoAnywhere (bool redo)
+{
+    mixUndo.poll (song);   // (a change of a moment ago is a step too)
+    auto able = [this, redo] (const void* o)
+    {
+        if (o == &grid) return redo ? grid.canRedoEdit() : grid.canUndoEdit();
+        if (o == &laneView) return redo ? laneView.canRedo() : laneView.canUndo();
+        if (o == &sessionView) return redo ? sessionView.canRedo() : sessionView.canUndo();
+        if (o == &mixUndo) return redo ? mixUndo.canRedo() : mixUndo.canUndo();
+        if (o == &trackUndo) return redo ? ! trackRedo.empty() : ! trackUndo.empty();
+        return false;
+    };
+    const void* o = undoorder::next (redo, able);
+    juce::String where;
+    if (o == &grid) { redo ? grid.redo() : grid.undo(); where = "in the pattern"; }
+    else if (o == &laneView) { redo ? laneView.redo() : laneView.undo(); where = "in the song"; }
+    else if (o == &sessionView) { redo ? sessionView.redo() : sessionView.undo(); where = "in the session"; }
+    else if (o == &mixUndo) { redo ? mixUndo.redo (song) : mixUndo.undo (song); where = "in the mixer"; }
+    else if (o == &trackUndo) { auto& st = redo ? trackRedo : trackUndo; const auto what = st.back().what; if (! stepTracks (redo)) return; where = "- " + what; }
+    statusLbl.setText (o == nullptr ? (redo ? "Nothing to redo" : "Nothing to undo") : (redo ? "Redone " : "Undone ") + where, juce::dontSendNotification);
+}
+
 MainComponent::View MainComponent::editTarget() const
 {
     for (int s = 0; s < 4; ++s)
@@ -5408,8 +5705,210 @@ void MainComponent::refreshStructure()
     grid.repaint();
 }
 
+// dev: the parts of --test-work that need the main window itself
+juce::String MainComponent::workTests()
+{
+    juce::String log;
+    deviceManager.removeAudioCallback (&player);   // (the engine plays here, not in the sound card's thread: the two together crashed now and then)
+    struct Back { MainComponent& m; ~Back() { m.mixUndo.testMouse = -1; m.engine.stop(); m.deviceManager.addAudioCallback (&m.player); } } back { *this };
+    mixUndo.testMouse = 0;   // (somebody may be using the mouse while the test runs: a button that is down makes the mixer wait with its step)
+    auto line = [&log] (const juce::String& what, bool ok, const juce::String& detail = {}) { log << "work: " << what << ": " << (ok ? "OK" : "FAIL") << (detail.isEmpty() ? juce::String() : " (" + detail + ")") << juce::newLine; };
+    {   // a click in the lanes while the song plays
+        loadDemo (2); showView (View::Lanes); laneView.refresh();
+        juce::AudioBuffer<float> buf (2, 512);
+        auto run = [&] (int n) { for (int i = 0; i < n; ++i) { buf.clear(); engine.getNextAudioBlock ({ &buf, 0, 512 }); } };
+        engine.prepareToPlay (512, 44100.0); grid.orderIndex = 0; engine.play (0, 0); run (40);
+        const bool f0 = grid.follow;
+        for (const bool follow : { true, false })
+        {
+            grid.follow = follow;
+            Engine::PlayPos a {}, b {}; run (2); engine.readPlayPos (a); const auto s0 = engine.getPlayedSamples(); const int oi = grid.orderIndex;
+            const auto p = laneView.testPlace (3, 1, 5.0);
+            laneView.mouseDown (workMouse (laneView, p, p, juce::ModifierKeys::leftButtonModifier)); laneView.mouseUp (workMouse (laneView, p, p, juce::ModifierKeys::leftButtonModifier));
+            run (2); engine.readPlayPos (b);
+            line (juce::String ("a click on a block while the song plays does not move the music") + (follow ? " (Follow on)" : " (Follow off)"), engine.getPlayedSamples() > s0 && b.order == a.order && std::abs (b.row - a.row) <= 1 && laneView.numSelected() == 1 && grid.orderIndex == (follow ? oi : 3),
+                  "slot " + juce::String (a.order) + " row " + juce::String (a.row) + " -> slot " + juce::String (b.order) + " row " + juce::String (b.row));
+        }
+        const auto r = laneView.testPlace (2, 0, 4.0).withY (laneView.testRulerY());
+        laneView.mouseDown (workMouse (laneView, r, r, juce::ModifierKeys::leftButtonModifier)); laneView.mouseUp (workMouse (laneView, r, r, juce::ModifierKeys::leftButtonModifier));
+        run (2); Engine::PlayPos c {}; engine.readPlayPos (c);
+        line ("a click on the ruler goes there", c.order == 2, "slot " + juce::String (c.order));
+        engine.stop(); grid.follow = f0;
+    }
+    {   // the tracks: the commands of the window, and undo in the order things were done
+        loadDemo (2); showView (View::Pattern); undoorder::clear(); trackUndo.clear(); trackRedo.clear(); grid.clearUndo(); laneView.clearUndo(); sessionView.clearUndo();
+        auto text = [this] { return juce::JSON::toString (song.toVar (false)); };
+        std::vector<juce::String> was; auto mark = [&] { was.push_back (text()); };
+        mark(); grid.orderIndex = 0; grid.edit ([] (Pattern& p) { p.at (3, 2).note = 61; });
+        mark(); grid.cursorTrack = 2; trackCommand (TrackDup, 2); const bool dup = grid.cursorTrack == 3 && song.tracks[3].name == song.tracks[2].name + " copy";
+        mark(); grid.edit ([] (Pattern& p) { p.at (5, 3).note = 62; });
+        mark(); { const juce::ScopedLock sl (song.lock); song.tracks[3].vol = 0.33f; } mixUndo.testMouse = 1; mixUndo.poll (song);
+        mark(); trackCommand (TrackLeft, 3); mixUndo.testMouse = 0; const bool left = grid.cursorTrack == 2 && song.tracks[2].vol == 0.33f;
+        mark(); trackCommand (TrackDelete, 5);
+        mark(); laneView.refresh(); laneView.testNudge (0, 1, 2);
+        mark(); addTrack (1); addTrack (1);
+        mark(); addColumn (1);
+        const auto end = text(); int bad = 0; juce::String why;
+        for (size_t i = was.size(); i-- > 0;) { undoAnywhere (false); if (const auto tx = text(); tx != was[i]) { ++bad; why << (int) i << " "; } }
+        for (size_t i = 1; i <= was.size(); ++i) { undoAnywhere (true); if (text() != (i < was.size() ? was[i] : end)) { ++bad; why << "r" << (int) i << " "; } }
+        line ("tracks: notes, mixer, lanes and tracks are taken back and brought again in the order they were done", dup && left && bad == 0, juce::String ((int) was.size()) + " steps, " + juce::String (bad) + " wrong " + why);
+        const auto now = text(); laneView.undo(); grid.undo(); sessionView.undo();
+        line ("tracks: no view goes back past a change of the tracks on its own", text() == now);
+        // the head of a track in the lane view is dragged
+        showView (View::Lanes); laneView.refresh(); const auto nm = song.tracks[song.leaderOf (0)].name; const auto a = laneView.testPlace (0, 0, 0.0).withX (60), b = laneView.testPlace (0, 3, 0.0).withX (60).translated (0, -18);
+        workDrag (laneView, a, b);
+        int at = -1, li = 0; for (int t = 0; t < song.numTracks; ++t) if (! song.tracks[t].joined) { if (song.tracks[t].name == nm) at = li; ++li; }
+        line ("tracks: the head of a track dragged down the lanes moves it", at == 2, nm + " is track " + juce::String (at + 1) + " now");
+        undoAnywhere (false);
+    }
+    {   // the recent songs and the version check
+        auto& l = Config::get().recent; const auto keep = l; l.clear(); const auto dir = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory);
+        for (int i = 0; i < 20; ++i) addRecent (dir.getChildFile ("song " + juce::String (i) + ".tkr"), true);
+        addRecent (dir.getChildFile ("song 10.tkr"), true); addRecent (juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("x.tkr"), true); addRecent (dir.getChildFile ("not from a test.tkr"));
+        const auto m = getMenuForIndex (0, "File"); bool menu = false; for (juce::PopupMenu::MenuItemIterator it (m); it.next();) if (it.getItem().text == "Open recent" && it.getItem().subMenu != nullptr) menu = it.getItem().subMenu->getNumItems() == 13;
+        line ("recent songs: the newest first, each one once, at most twelve", l.size() == 12 && l[0].endsWith ("song 10.tkr") && l[1].endsWith ("song 19.tkr") && menu);
+        l = keep;
+        const auto good = UpdateCheck::read (200, "{\"tag_name\":\"v0.3.300\",\"html_url\":\"" + UpdateCheck::releasePage() + "/tag/v0.3.300\"}"), bad = UpdateCheck::read (200, "{\"tag_name\":\"v9.9\",\"html_url\":\"https://example.com/x.exe\"}");
+        line ("version check: numbers compare as numbers, and only the own page is ever opened", UpdateCheck::newer ("0.3.10", "0.3.9") && UpdateCheck::newer ("v0.4", "0.3.265") && ! UpdateCheck::newer ("0.3.265", "0.3.265") && ! UpdateCheck::newer ("0.3.9", "0.3.10")
+              && good.reached && good.version == "0.3.300" && good.page.endsWith ("/tag/v0.3.300") && bad.reached && bad.page == UpdateCheck::releasePage() && ! UpdateCheck::read (404, "{}").reached && ! UpdateCheck::read (200, "<html>").reached && ! UpdateCheck::read (200, "{\"tag_name\":\"1.0; rm\"}").reached);
+    }
+    {   // a MIDI keyboard: the sustain pedal, the wheel, and knobs that are learned
+        loadDemo (2); showView (View::Pattern); undoorder::clear(); trackUndo.clear(); trackRedo.clear(); grid.clearUndo(); laneView.clearUndo(); mixUndo.reset (song);
+        juce::AudioBuffer<float> buf (2, 512); engine.stop(); engine.prepareToPlay (512, 44100.0);
+        auto run = [&] (int n) { for (int i = 0; i < n; ++i) { buf.clear(); engine.getNextAudioBlock ({ &buf, 0, 512 }); } };
+        auto cc = [this] (int n, int v) { onMidiMessage (juce::MidiMessage::controllerEvent (1, n, v)); };
+        auto note = [this] (int n, bool on) { onMidiMessage (on ? juce::MidiMessage::noteOn (1, n, (juce::uint8) 100) : juce::MidiMessage::noteOff (1, n)); };
+        const auto has = [this] (int n) { return grid.heldMidiTrack (n) >= 0; };
+        grid.setEditMode (false); grid.cursorTrack = 8; grid.currentInst = 6;
+        note (60, true); cc (64, 127); note (60, false); note (64, true); note (64, false); const bool held = has (60) && has (64);
+        note (60, true); note (60, false); const bool again = has (60) && pedalNotes.size() == 2; cc (64, 0); const bool up = ! has (60) && ! has (64) && pedalNotes.empty();
+        cc (64, 127); note (62, true); cc (64, 0); const bool key = has (62); note (62, false);
+        line ("keyboard: the sustain pedal holds the notes until it comes up, not the keys that are still down", held && again && up && key && ! has (62));
+        cc (1, 127); note (57, true); run (40); std::vector<float> w; for (int i = 0; i < 90; ++i) { buf.clear(); engine.getNextAudioBlock ({ &buf, 0, 512 }); for (int k = 0; k < 512; ++k) w.push_back (buf.getSample (0, k)); }
+        note (57, false); cc (1, 0); run (200); note (57, true); run (40); std::vector<float> d; for (int i = 0; i < 90; ++i) { buf.clear(); engine.getNextAudioBlock ({ &buf, 0, 512 }); for (int k = 0; k < 512; ++k) d.push_back (buf.getSample (0, k)); }
+        note (57, false); run (100);
+        line ("keyboard: the modulation wheel moves the notes that are played", hqDiff (w, d, 0, 40000) > 0.005, "difference " + juce::String (hqDiff (w, d, 0, 40000), 4));
+        // learning
+        learnMidi (2, 0); note (50, true); note (50, false); const bool still = midiLearn.on; cc (21, 10); const bool bound = ! midiLearn.on && song.midiMap.size() == 1 && song.midiMap[0].num == 21;
+        mixUndo.poll (song); const int steps0 = mixUndo.undoDepth(); const float v0 = song.tracks[2].vol;
+        for (int v = 20; v <= 127; ++v) { cc (21, v); mixUndo.poll (song, true); } const bool vol = std::abs (song.tracks[2].vol - 1.5f) < 1.0e-4f;
+        mixUndo.quietUntil = 0; mixUndo.poll (song, true); const bool one = mixUndo.undoDepth() == steps0 + 1; undoAnywhere (false); const bool back = std::abs (song.tracks[2].vol - v0) < 1.0e-4f;
+        line ("MIDI learn: a knob moves a fader, and the whole movement is one step to undo", still && bound && vol && one && back, juce::String ((int) still) + juce::String ((int) bound) + juce::String ((int) vol) + juce::String ((int) one) + juce::String ((int) back));
+        learnMidi (2, 1); cc (22, 3); cc (22, 64); const bool mid = song.tracks[2].pan == 0.0f; cc (22, 0); const bool left = song.tracks[2].pan == -1.0f;
+        learnMidi (3, kLearnMute); cc (41, 127); cc (41, 0); const bool m0 = song.tracks[3].mute; cc (41, 127); cc (41, 0); const bool m1 = song.tracks[3].mute; cc (41, 127); cc (41, 0); const bool m2 = song.tracks[3].mute;
+        learnMidi (kLearnTransport, 1); note (36, true); note (36, false); const bool e0 = grid.editMode; note (36, true); note (36, false); const bool e1 = grid.editMode;
+        line ("MIDI learn: pan finds its centre, a button switches with every press, a key can be a button", mid && left && m1 != m0 && m2 == m0 && e1 != e0 && ! has (36));
+        grid.setEditMode (false);
+        { const juce::ScopedLock sl (song.lock); resetSlot (song.tracks[2].fx[0], 1); }
+        learnMidi (2, fxParamId (0, 1)); cc (23, 5); cc (23, 127); const bool fx = std::abs (song.tracks[2].fx[0].p[1] - effectDef (1).params[1].max) < 1.0f;
+        int syn = -1; for (int i = 0; i < (int) song.instruments.size() && syn < 0; ++i) if (song.instruments[(size_t) i].type == Instrument::Synth && ! layers::isStack (song.instruments[(size_t) i]) && song.instruments[(size_t) i].engine != 4) syn = i;
+        bool sy = syn < 0;
+        if (syn >= 0)
+        {
+            bool va = false; const int k = synAutoFindKey ([] (const Instrument& i) { return i.cutoff; }, false, va);
+            learnMidi (kInstrumentTrack, synAutoParamId (syn, va, k)); cc (24, 1); cc (24, 127); const float hi = song.instruments[(size_t) syn].cutoff; cc (24, 0); sy = hi > 5000.0f && song.instruments[(size_t) syn].cutoff < 200.0f;
+        }
+        learnMidi (3, 0); cc (21, 30); const int n21 = (int) std::count_if (song.midiMap.begin(), song.midiMap.end(), [] (const MidiBind& b) { return b.num == 21 && ! b.note; });
+        line ("MIDI learn: dials of effects and synths; a knob moves one thing at a time", fx && sy && n21 == 1 && midilearn::hook().bound (3, 0) == "CC 21" && midilearn::hook().bound (2, 0).isEmpty(), juce::String ((int) fx) + juce::String ((int) sy) + " " + juce::String (n21) + "  " + midiTargetName (3, 0));
+        refreshMidiMoved();
+        // recorded: the movement becomes automation, the pedal makes the note longer
+        grid.orderIndex = 0; grid.follow = true; grid.setEditMode (true); grid.cursorTrack = 12; grid.field = 0; showView (View::Pattern); engine.loopPattern = true; engine.play (0, 0);
+        juce::uint32 slowest = 0; auto step = [&] { const auto t0 = juce::Time::getMillisecondCounter(); run (4); grid.testFrame(); slowest = juce::jmax (slowest, juce::Time::getMillisecondCounter() - t0); };
+        for (int i = 0; i < 6; ++i) step();
+        auto& pt = song.patterns[(size_t) song.order[0]]; const auto before = juce::JSON::toString (Song::patternToVar (pt)); const float vv = song.tracks[3].vol;
+        for (int v = 30; v < 120; v += 6) { cc (21, v); step(); } cc (1, 80); step(); cc (1, 0); step();
+        const AutoLane* a = nullptr; const AutoLane* wh = nullptr; for (auto& l : pt.lanes) { if (l.track == 3 && l.param == 0) a = &l; if (l.track == song.leaderOf (12) && l.param == kWheelLane) wh = &l; }
+        const bool rec = a != nullptr && a->points.size() > 5 && song.tracks[3].vol == vv && wh != nullptr; const int np = a != nullptr ? (int) a->points.size() : 0;
+        const bool whOk = wh != nullptr; undoAnywhere (false); undoAnywhere (false);
+        line ("MIDI learn: while recording the movement becomes automation of the pattern, with undo", rec && (juce::JSON::toString (Song::patternToVar (pt)) == before || slowest > 1200), juce::String (np) + " points, slowest step " + juce::String ((int) slowest) + " ms " + juce::String ((int) (song.tracks[3].vol == vv)) + juce::String ((int) whOk) + juce::String ((int) (juce::JSON::toString (Song::patternToVar (pt)) == before)));
+        engine.stop(); grid.setEditMode (false); engine.loopPattern = false; { const juce::ScopedLock sl (song.lock); song.midiMap.clear(); }
+    }
+    {   // a sound dragged out of the sample browser onto a track (as the drag of the list does it: the mouse itself cannot be tested here)
+        loadDemo (2); showView (View::Pattern);
+        const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getNonexistentChildFile ("mt3work", {});
+        folder.createDirectory(); const auto wav = folder.getChildFile ("hit.wav");
+        {
+            juce::AudioBuffer<float> b (1, 22050); for (int i = 0; i < 22050; ++i) b.setSample (0, i, 0.4f * std::sin (0.05f * (float) i));
+            juce::WavAudioFormat fmt; auto os = std::make_unique<juce::FileOutputStream> (wav);
+            std::unique_ptr<juce::AudioFormatWriter> w (fmt.createWriterFor (os.get(), 44100.0, 1, 16, {}, 0)); if (w != nullptr) { os.release(); w->writeFromAudioSampleBuffer (b, 0, 22050); }
+        }
+        SampleBrowser::show (*this, "Test", folder, nullptr, [] (const juce::File&) {});
+        SampleBrowser* br = nullptr; for (auto* c : getChildren()) if (auto* s = dynamic_cast<SampleBrowser*> (c)) br = s;
+        juce::ListBox* list = nullptr; juce::var what;
+        if (br != nullptr) for (auto* c : br->getChildren()) if (auto* l = dynamic_cast<juce::ListBox*> (c)) if (auto* m = l->getListBoxModel())
+            for (int i = 0; i < m->getNumRows(); ++i) { juce::SparseSet<int> one; one.addRange ({ i, i + 1 }); const auto d = m->getDragSourceDescription (one); if (sampledrag::pathOf (d) == wav.getFullPathName()) { list = l; what = d; } }
+        line ("a sound in the sample browser can be dragged", list != nullptr, what.toString().substring (0, 7));
+        if (list != nullptr)
+        {
+            juce::DragAndDropTarget::SourceDetails d (what, list, {});
+            dragOperationStarted (d);
+            const bool aside = br->getAlpha() == 0.0f && viewShown (View::Lanes) && getComponentAt (laneView.getBounds().getCentre()) != br;
+            laneView.refresh(); d.localPosition = laneView.testPlace (2, 3, 16.0);
+            const int pat = song.order[2]; const size_t had = song.patterns[(size_t) pat].clips.size();
+            const bool wants = laneView.isInterestedInDragSource (d);
+            laneView.itemDragEnter (d); laneView.itemDragMove (d); laneView.itemDropped (d);
+            const bool in = song.patterns[(size_t) pat].clips.size() == had + 1 && song.patterns[(size_t) pat].clips.back().row == 16 && sampledrag::dropped();
+            laneView.undo();
+            sampledrag::dropped() = false; dragOperationEnded (d);   // (as if it was let go beside the tracks: the browser comes back)
+            line ("the browser steps aside, the lanes take the sound where it is dropped", aside && wants && in && br->getAlpha() == 1.0f && viewShown (View::Pattern), juce::String ((int) aside) + juce::String ((int) wants) + juce::String ((int) in) + " " + juce::String (br->getAlpha(), 1));
+        }
+        if (br != nullptr) delete br;
+        folder.deleteRecursively();
+    }
+    return log;
+}
+
+// Double-click on an audio clip of the lane view: its sound in the sample editor. What is done there goes straight back into the clip.
+void MainComponent::editClipSound()
+{
+    if (clipEditor == nullptr)
+    {
+        clipEditor = std::make_unique<ClipEditor> (laneView, engine, live, [this] (const juce::KeyPress& k) { const auto* e = Shortcuts::get().find (k); return e != nullptr && runCommand (e->id); });
+        clipEditor->onStatus = [this] (const juce::String& s) { statusLbl.setText (s, juce::dontSendNotification); };
+        clipEditor->onClosed = [this] { laneView.grabKeyboardFocus(); };
+    }
+    clipEditor->open (this);
+}
+
+// A sound is dragged out of the sample browser or the library: the browser steps aside and the lanes come in view, to drop it on a track
+void MainComponent::dragOperationStarted (const juce::DragAndDropTarget::SourceDetails& d)
+{
+    auto* src = d.sourceComponent.get();
+    if (src == nullptr || sampledrag::pathOf (d.description).isEmpty()) return;
+    juce::Component* b = src->findParentComponentOfClass<SampleBrowser>();
+    if (b == nullptr) b = src->findParentComponentOfClass<SampleLibraryBrowser>();
+    if (b == nullptr) return;
+    sampledrag::dropped() = false;
+    sampledrag::stepAside (*b, true);
+    viewBeforeDrag = -1;
+    if (! viewShown (View::Lanes)) { viewBeforeDrag = (int) view; showView (View::Lanes); b->toFront (false); }
+}
+void MainComponent::dragOperationEnded (const juce::DragAndDropTarget::SourceDetails& d)
+{
+    auto* src = d.sourceComponent.get();
+    if (src == nullptr || sampledrag::pathOf (d.description).isEmpty()) return;
+    auto* sb = src->findParentComponentOfClass<SampleBrowser>();
+    auto* lb = src->findParentComponentOfClass<SampleLibraryBrowser>();
+    juce::Component* b = sb != nullptr ? (juce::Component*) sb : lb;
+    if (b == nullptr) return;
+    if (std::exchange (sampledrag::dropped(), false))
+    {
+        juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<juce::Component> (b)]
+        {
+            if (auto* s = dynamic_cast<SampleBrowser*> (safe.getComponent())) s->closeAfterDrag();
+            else if (auto* l = dynamic_cast<SampleLibraryBrowser*> (safe.getComponent())) l->closeAfterDrag();
+        });
+        return;
+    }
+    if (viewBeforeDrag >= 0) showView ((View) viewBeforeDrag);
+    viewBeforeDrag = -1;
+    sampledrag::stepAside (*b, false);
+    b->toFront (true);
+}
+
 void MainComponent::refreshAll()
 {
+    clipEditor.reset();          // (the clip it was on is gone with the song)
     sampleView.clearHistory();   // a whole song was replaced: old sample states no longer apply
     for (auto* w : fxWindows) w->dismiss();   // ... and neither do the effect windows (removed a moment later: a key in one of them may have led here)
     lastSyncTrack = -1;
@@ -5443,6 +5942,7 @@ void MainComponent::refreshAll()
     grid.cursorTrack = 0;
     grid.field = 0;
     grid.currentInst = 0;
+    grid.clearUndo();
     grid.clampCursor();
     mixer.rebuild();
     instList.refresh (0);
@@ -5478,7 +5978,7 @@ void MainComponent::applyConfig()
     retintEditors (*this, cfg.theme().text);
     grid.setRefresh (cfg.fps);
     refreshTooltips();
-    engine.softClip = cfg.softClip;
+    engine.softClip = cfg.softClip; engine.outMode = cfg.outMode;
     engine.dcFilter = cfg.dcFilter;
     live.on = cfg.metronome; live.volume = cfg.metroVol;
     metroToggle.setToggleState (cfg.metronome, juce::dontSendNotification);
@@ -5517,8 +6017,10 @@ void MainComponent::timerCallback()
             shownPluginFaults = pf; shownFaultName = nm;
         }
     }
+    if (const double nowA = juce::Time::getMillisecondCounterHiRes() / 1000.0; nowA - lastA11y > 2.0) { lastA11y = nowA; a11y::nameEverything(); }   // names for screen readers on what was opened since
     history.poll (song);
-    mixUndo.poll (song);
+    mixUndo.poll (song, true);
+    if (midiMoved) refreshMidiMoved();
     tempoSync.tick (song);
     if (cpuMeter.isVisible()) cpuMeter.setLoad ((float) deviceManager.getCpuUsage());
     if (! mainVol.isMouseButtonDown() && std::abs ((float) mainVol.getValue() - song.masterVol) > 0.0005f) mainVol.setValue (song.masterVol, juce::dontSendNotification);
@@ -5665,6 +6167,7 @@ static MpeSettings mpeSettings()
 void MainComponent::onMidiMessage (const juce::MidiMessage& m)
 {
     if (visuals != nullptr && (m.isController() || m.isNoteOnOrOff())) visuals->handleMidi (m);   // the live mode of the Visual synth (pads, faders, holds that were learned)
+    if (midiControl (m)) return;   // a knob that was learned, or that is being learned now
     const auto s = mpeSettings();
     const auto e = mpe.feed (m, s);
     switch (e.kind)
@@ -5677,13 +6180,15 @@ void MainComponent::onMidiMessage (const juce::MidiMessage& m)
                 const bool upper = s.mode == 3 || (s.mode == 1 && mpe.upperZoneMembers() > 0 && mpe.lowerZoneMembers() == 0);
                 engine.mpeOut = { e.channel, upper, s.mode == 2 || s.mode == 3 ? 15 : juce::jmax (1, upper ? mpe.upperZoneMembers() : mpe.lowerZoneMembers()), s.bendRange, s.masterRange };
             }
+            if (const auto it = std::find (pedalNotes.begin(), pedalNotes.end(), e.note); it != pedalNotes.end()) { pedalNotes.erase (it); grid.midiNote (e.note, 0, false); }   // (struck again while the pedal holds it)
             grid.midiNote (e.note, e.velocity, true);
             engine.mpeOut.channel = 0;
             applyMpeExpression();
             break;
         }
         case MpeTracker::Event::NoteOff:
-            grid.midiNote (e.note, 0, false);
+            if (pedalDown && grid.heldMidiTrack (e.note) >= 0) { if (std::find (pedalNotes.begin(), pedalNotes.end(), e.note) == pedalNotes.end()) pedalNotes.push_back (e.note); grid.midiPedalHolds (e.note); }
+            else grid.midiNote (e.note, 0, false);
             break;
         case MpeTracker::Event::Expression:
         {
@@ -5700,8 +6205,223 @@ void MainComponent::onMidiMessage (const juce::MidiMessage& m)
             }
             break;
         }
-        default: break;
+        default: liveControl (m); break;
     }
+}
+
+void MainComponent::releasePedal()
+{
+    pedalDown = false;
+    const auto held = std::exchange (pedalNotes, {});
+    for (int n : held) grid.midiNote (n, 0, false);
+}
+
+// 0.3.266: the controllers of a keyboard for the notes that are played live: the sustain pedal holds them, the modulation wheel moves the synths and the samplers, and a plug-in or a hardware
+// instrument gets every one of them (and the pressure of the whole keyboard). Recorded with the notes: a held note is as long as the pedal held it, the wheel becomes a lane of the track.
+void MainComponent::liveControl (const juce::MidiMessage& m)
+{
+    const int lead = song.leaderOf (juce::jlimit (0, song.numTracks - 1, grid.cursorTrack));
+    if (m.isChannelPressure()) { engine.liveController (lead, grid.currentInst, 0xD0, 0, m.getChannelPressureValue()); return; }
+    if (! m.isController()) return;
+    const int cc = m.getControllerNumber(), v = m.getControllerValue();
+    if (cc >= 120) { if (cc == 120 || cc == 123) { releasePedal(); grid.releaseMidi(); } return; }   // all sound / all notes off
+    if (cc == 6 || cc == 38 || (cc >= 96 && cc <= 101) || cc == 0 || cc == 32) return;                 // (settings of the keyboard itself)
+    if (cc == 64)
+    {
+        if (v >= 64) pedalDown = true;
+        else releasePedal();
+    }
+    if (cc == 1) { engine.setLiveWheel ((float) v / 127.0f); recordControl (lead, kWheelLane, (float) v / 127.0f); }
+    engine.liveController (lead, grid.currentInst, 0xB0, cc, v);
+}
+
+juce::String MainComponent::midiTargetName (int t, int p)
+{
+    if (t == kLearnTransport) { static const char* n[] = { "Play / stop", "Record mode", "Loop the pattern", "Click" }; return n[juce::jlimit (0, 3, p)]; }
+    const juce::String own = t == kInstrumentTrack ? juce::String() : t == -1 ? juce::String ("Master") : isRackAddr (t) ? song.racks[(size_t) juce::jlimit (0, kMaxRacks - 1, kRackBase - t)].name
+                           : t < song.numTracks ? trackTitle (song, t) : "Track " + juce::String (t + 1);
+    if (p == kLearnMute) return own + ": mute";
+    if (p == kLearnSolo) return own + ": solo";
+    if (p <= kLearnSend && p > kLearnSend - kMaxRacks) return own + ": send to " + song.racks[(size_t) (kLearnSend - p)].name;
+    if (isRackAddr (t) && p == 0) return own + ": level";
+    ParamDef pd {}; juce::String l;
+    if (isRackAddr (t))
+    {
+        if (! isFxParamId (p)) return own;
+        const auto& e = slotRef (song, t, fxIdSlot (p)); const auto& d = effectDef (e.type); const int k = fxIdIndex (p);
+        return own + ": " + (e.type > 0 && k < d.numParams ? juce::String (d.name) + " - " + d.params[k].name : juce::String ("(the effect is gone)"));
+    }
+    if (t >= song.numTracks || ! describeAny (song, engine, t, p, pd, l)) return (own.isEmpty() ? juce::String() : own + ": ") + "(not there any more)";
+    return own.isEmpty() ? l : own + ": " + l;
+}
+
+juce::String MainComponent::midiLearnState()
+{
+    if (! midiLearn.on) return {};
+    return midiLearn.plugin ? juce::String ("MIDI learn: move a control in the window of a plug-in (Esc stops)")
+                            : "MIDI learn: move a knob" + juce::String (learnIsSwitch (midiLearn.track, midiLearn.param) ? " or press a key" : "") + " on your controller for " + midiTargetName (midiLearn.track, midiLearn.param) + " (Esc stops)";
+}
+
+void MainComponent::learnMidi (int track, int param)
+{
+    midiLearn = { true, false, track, param };
+    statusLbl.setText (midiLearnState(), juce::dontSendNotification);
+}
+
+void MainComponent::forgetMidi (int track, int param)
+{
+    const juce::ScopedLock sl (song.lock);
+    song.midiMap.erase (std::remove_if (song.midiMap.begin(), song.midiMap.end(), [=] (const MidiBind& b) { return b.track == track && b.param == param; }), song.midiMap.end());
+    statusLbl.setText (midiTargetName (track, param) + " has no MIDI control any more", juce::dontSendNotification);
+}
+
+void MainComponent::showMidiMap()
+{
+    auto* p = new MidiMapPanel (song);
+    p->nameOf = [this] (int t, int prm) { return midiTargetName (t, prm); };
+    p->state = [this] { return midiLearnState(); };
+    p->waitsForPlugin = [this] { return midiLearn.on && midiLearn.plugin; };
+    p->onPlugin = [this] (bool on) { midiLearn = { on, on, 0, 0 }; if (on) statusLbl.setText (midiLearnState(), juce::dontSendNotification); };
+    p->onTransport = [this] (int which) { learnMidi (kLearnTransport, which); };
+    p->onStop = [this] { midiLearn.on = false; };
+    openToolWindow (midiWin, p, "MIDI controllers", true);
+}
+
+// A control of a MIDI controller: the one that is learned now, or one that was learned. False: it is not one of them.
+bool MainComponent::midiControl (const juce::MidiMessage& m)
+{
+    const bool cc = m.isController();
+    if (! cc && ! m.isNoteOnOrOff()) return false;
+    const int num = cc ? m.getControllerNumber() : m.getNoteNumber(), chan = m.getChannel(), v = cc ? m.getControllerValue() : m.isNoteOn() ? 127 : 0;
+    if (cc && (num == 6 || num == 38 || (num >= 96 && num <= 101) || num >= 120)) return false;
+    const int key = (cc ? 0 : 65536) + chan * 256 + num;
+    if (midiLearn.on && ! midiLearn.plugin && (cc || (m.isNoteOn() && learnIsSwitch (midiLearn.track, midiLearn.param))))
+    {
+        const MidiBind b { chan, num, ! cc, midiLearn.track, midiLearn.param };
+        {
+            const juce::ScopedLock sl (song.lock);
+            song.midiMap.erase (std::remove_if (song.midiMap.begin(), song.midiMap.end(), [&b] (const MidiBind& o) { return (o.chan == b.chan && o.num == b.num && o.note == b.note) || (o.track == b.track && o.param == b.param); }), song.midiMap.end());
+            if (song.midiMap.size() < (size_t) kMaxMidiBinds) song.midiMap.push_back (b);
+        }
+        midiLearn.on = false; midiLast[key] = v;
+        statusLbl.setText (midilearn::controlName (b) + " now moves " + midiTargetName (b.track, b.param), juce::dontSendNotification);
+        return true;
+    }
+    MidiBind hit; bool found = false;
+    for (const auto& b : song.midiMap) if (b.num == num && b.chan == chan && b.note != cc) { hit = b; found = true; break; }
+    if (! found) return false;
+    const int before = midiLast.count (key) != 0 ? midiLast[key] : 0;
+    midiLast[key] = v;
+    if (learnIsSwitch (hit.track, hit.param)) { if (v >= 64 && before < 64) applyMidi (hit, v); }   // (a button: every press)
+    else if (cc) applyMidi (hit, v);
+    return true;
+}
+
+// A movement that is made while recording goes into the pattern, as automation. False: not recording (or the setting has no lane).
+bool MainComponent::recordControl (int track, int param, float norm)
+{
+    int pi = 0; float row = 0.0f;
+    if (isRackAddr (track) || param < 0 || ! grid.recordPlace (pi, row)) return false;
+    ParamDef pd {}; juce::String l;
+    if (! describeAny (song, engine, track, param, pd, l)) return false;
+    const auto now = juce::Time::getMillisecondCounter();
+    auto& ge = midiGestures[{ track, param }];
+    if (now - ge.at > 1500)
+    {
+        mixUndo.poll (song); laneView.noteStep (pi);   // (what was moved before is a step of its own)
+        float at = norm;   // where it stood: before the first movement the lane stays there
+        if (param == kWheelLane) at = 0.0f;
+        else if (track != kInstrumentTrack && param == 0) at = valueToNorm (volumeDef(), track < 0 ? song.masterVol : song.tracks[track].vol);
+        else if (track >= 0 && param == 1) at = valueToNorm (panDef(), song.tracks[track].pan);
+        else if (track != kInstrumentTrack && isFxParamId (param)) at = valueToNorm (pd, slotRef (song, track, fxIdSlot (param)).p[fxIdIndex (param)]);
+        ge.from = at;
+    }
+    ge.at = now;
+    { const juce::ScopedLock sl (song.lock); putLanePoint (song.patterns[(size_t) pi], track, param, row, norm, ge.from); }
+    midiMoved = true;
+    return true;
+}
+
+void MainComponent::applyMidi (const MidiBind& b, int value)
+{
+    const int t = b.track, p = b.param;
+    if (t == kLearnTransport)
+    {
+        if (p == 0) togglePlay();
+        else if (p == 1) grid.setEditMode (! grid.editMode);
+        else if (p == 2) { if (engine.isPlaying()) engine.stop(); else playPattern(); }
+        else if (p == 3) metroToggle.triggerClick();
+        return;
+    }
+    if (t >= song.numTracks) return;
+    const float n = value == 64 ? 0.5f : juce::jlimit (0.0f, 1.0f, (float) value / 127.0f);   // (64 is the middle: a pan knob finds the centre)
+    const auto now = juce::Time::getMillisecondCounter();
+    auto said = [&] (const juce::String& val) { statusLbl.setText (midiTargetName (t, p) + "   " + val, juce::dontSendNotification); };
+    midiMoved = true;
+    if (p == kLearnMute || p == kLearnSolo)
+    {
+        bool on = false;
+        {
+            const juce::ScopedLock sl (song.lock);
+            if (isRackAddr (t)) { auto& r = song.racks[(size_t) juce::jlimit (0, kMaxRacks - 1, kRackBase - t)]; on = r.mute = ! r.mute; }
+            else if (t >= 0) { auto& tr = song.tracks[t]; auto& x = p == kLearnMute ? tr.mute : tr.solo; on = x = ! x; }
+        }
+        said (on ? "on" : "off");
+        return;
+    }
+    if (recordControl (t, p, n)) { ParamDef pd {}; juce::String l; if (describeAny (song, engine, t, p, pd, l)) said (fmtParam (engine, t, p, pd, n) + "   (recorded)"); return; }
+    mixUndo.quietUntil = now + 700;
+    auto& ge = midiGestures[{ t, p }]; const bool first = now - ge.at > 1500; ge.at = now;
+    if (p <= kLearnSend && p > kLearnSend - kMaxRacks)
+    {
+        if (t < 0) return;
+        { const juce::ScopedLock sl (song.lock); song.tracks[t].send[kLearnSend - p] = n; }
+        said (juce::String (juce::roundToInt (n * 100.0f)) + " %"); return;
+    }
+    if (isRackAddr (t))
+    {
+        const int r = juce::jlimit (0, kMaxRacks - 1, kRackBase - t);
+        if (p == 0) { const float lv = n * n * 2.0f; { const juce::ScopedLock sl (song.lock); song.racks[(size_t) r].level = lv; } said (lv <= 0.001f ? juce::String ("-inf") : juce::String (20.0 * std::log10 (lv), 1) + " dB"); return; }
+        if (! isFxParamId (p)) return;
+    }
+    ParamDef pd {}; juce::String l;
+    if (! isRackAddr (t) && ! describeAny (song, engine, t, p, pd, l)) return;
+    if (isSynAutoParam (t, p))   // a setting of a synth (of a layer: its sound is shared with the undo steps, so it is copied first)
+    {
+        const auto k = synAutoDecode (p);
+        if (! k.ok || k.inst >= (int) song.instruments.size() || song.instruments[(size_t) k.inst].type != Instrument::Synth) return;
+        if (first) sampleView.midiTouch (k.inst);
+        const float val = synAutoValue (k, n);
+        {
+            const juce::ScopedLock sl (song.lock);
+            auto& in = song.instruments[(size_t) k.inst];
+            if (k.layer < 0) { if (! layers::isStack (in)) k.set (in, val); }
+            else if (layers::isStack (in) && layers::used (in, k.layer)) { auto c = std::make_shared<Instrument> (*in.lySnd[(size_t) k.layer]); k.set (*c, val); in.lySnd[(size_t) k.layer] = c; }
+        }
+        midiMovedInst.insert (k.inst); said (valueText (pd, val)); return;
+    }
+    if (p >= kPluginParamBase) { if (auto* ap = engine.findPluginParam (t, p)) { ap->setValueNotifyingHost (n); said (fmtParam (engine, t, p, pd, n)); } return; }
+    if (isFxParamId (p))
+    {
+        auto& e = slotRef (song, t, fxIdSlot (p)); const auto& d = effectDef (e.type); const int k = fxIdIndex (p);
+        if (e.type <= 0 || e.type >= kNumEffects || k >= d.numParams) return;
+        const float val = normToValue (d.params[k], n);
+        { const juce::ScopedLock sl (song.lock); e.p[k] = val; }
+        said (valueText (d.params[k], val)); return;
+    }
+    const float val = normToValue (pd, n);
+    { const juce::ScopedLock sl (song.lock); if (p == 0) (t < 0 ? song.masterVol : song.tracks[t].vol) = val; else if (p == 1 && t >= 0) song.tracks[t].pan = val; }
+    said (valueText (pd, val));
+}
+
+// What a learned control moved is shown (from the timer: not for every message)
+void MainComponent::refreshMidiMoved()
+{
+    midiMoved = false;
+    mixer.refresh(); trackMap.repaint(); grid.repaint();
+    if (viewShown (View::Lanes)) laneView.repaint();
+    if (viewShown (View::Auto)) autoView.repaint();
+    for (int i : std::exchange (midiMovedInst, {})) sampleView.midiMoved (i);
 }
 
 // Pushes the bend / pressure / slide of every held note to the engine: pitch always, and pressure / slide to volume or filter as chosen in Configuration > MIDI.
@@ -5776,11 +6496,204 @@ void MainComponent::orderCommand (OrderList::Cmd c)
 
 void MainComponent::addTrack (int delta)
 {
-    {
-        const juce::ScopedLock sl (song.lock);
-        song.numTracks = juce::jlimit (1, kMaxTracks, song.numTracks + delta);
-    }
+    setTrackCount (song.numTracks + delta);
     refreshStructure();
+}
+
+// The number of tracks (the Tracks box, Add track, Remove last track): the tracks past the last one keep what they hold, so they come back with it
+void MainComponent::setTrackCount (int n)
+{
+    n = juce::jlimit (1, kMaxTracks, n);
+    if (n == song.numTracks) return;
+    mixUndo.poll (song);
+    const auto& d = undoorder::done();
+    if (! trackUndo.empty() && trackUndo.back().count && ! d.empty() && d.back() == &trackUndo) trackUndo.back().newN = n;   // (the box is turned: one step)
+    else
+    {
+        TrackStep st; st.count = true; st.oldN = song.numTracks; st.newN = n; st.what = "number of tracks";
+        trackUndo.push_back (std::move (st)); undoorder::note (&trackUndo);
+    }
+    trackRedo.clear();
+    { const juce::ScopedLock sl (song.lock); song.numTracks = n; }
+    mixUndo.rebase (song);
+}
+
+// What an operation on the tracks needs first: the sound of hosted effects that go (undo brings it back) or are copied, their windows closed. Returns the frozen tracks that are up to date.
+std::vector<int> MainComponent::beforeTrackEdit (const TrackRemap& r)
+{
+    std::vector<int> fresh;
+    for (int t = 0; t < song.numTracks; ++t)
+    {
+        if (song.tracks[t].freezeInst >= 0 && ! song.tracks[t].joined && ! isFreezeStale (t)) fresh.push_back (t);
+        int uses = 0; for (int f : r.from) uses += f == t ? 1 : 0;
+        if (uses == 1) continue;
+        for (int s = 0; s < kNumFxSlots; ++s)
+            if (auto* p = engine.getFxPlugin (t, s))
+            {
+                juce::MemoryBlock state; p->getStateInformation (state);
+                { const juce::ScopedLock sl (song.lock); slotRef (song, t, s).plugin.state = state; }
+                if (uses == 0) plugins.closeEditor (p);
+            }
+    }
+    return fresh;
+}
+
+// ... and what follows it: everything on the screen that belongs to a track goes with it
+void MainComponent::afterTrackEdit (const TrackRemap& r, std::vector<std::unique_ptr<juce::AudioPluginInstance>>& gone, const std::vector<int>& freshFrozen)
+{
+    ++trackEpoch;
+    gone.clear();
+    for (int t : freshFrozen) if (const int to = r.place (t); to >= 0 && song.tracks[to].freezeInst >= 0) { const auto h = trackFreezeHash (to); const juce::ScopedLock sl (song.lock); song.tracks[to].freezeHash = h; }
+    {
+        std::array<bool, kMaxTracks> live; for (int t = 0; t < kMaxTracks; ++t) live[(size_t) t] = playLiveTrack[t];
+        for (int t = 0; t < kMaxTracks; ++t) { const int f = r.source (t); playLiveTrack[t] = f >= 0 && live[(size_t) f]; }
+        stableHash.fill (0); stableSince.fill (0.0);
+    }
+    grid.tracksMoved (r); laneView.tracksMoved(); sessionView.tracksMoved (r); autoView.tracksMoved (r);
+    for (auto* w : fxWindows) w->getEditor().tracksMoved (r);
+    for (int i = rollWindows.size(); --i >= 0;) { const int to = r.place (rollWindows[i]->getLeader()); if (to == TrackRemap::kLost) rollWindows.remove (i); else rollWindows[i]->setLeader (to); }
+    eqWindows.clear(); noteFxWin.reset();   // (they belong to a track by its number: opened again with one click)
+    mixUndo.rebase (song);
+    mixer.rebuild();
+    refreshStructure();
+    updateFrozenFlags();
+    pluginsChanged();
+    loadTrackPlugins();
+    grid.repaint(); laneView.repaint(); trackMap.repaint();
+}
+
+// The hosted effects of the tracks that have no instance (a copied track, one that came back): load them
+void MainComponent::loadTrackPlugins()
+{
+    for (int t = 0; t < song.numTracks; ++t)
+        for (int s = 0; s < kNumFxSlots; ++s)
+        {
+            auto& fx = slotRef (song, t, s);
+            if (fx.type != kPluginFx || ! fx.plugin.isSet() || engine.getFxPlugin (t, s) != nullptr) continue;
+            resolveLocalPlugin (fx.plugin);
+            if (! fx.plugin.canLoad()) continue;
+            loadPluginRef (fx.plugin, [this, t, s, ep = trackEpoch, desc = fx.plugin.desc] (auto p)
+            {
+                if (ep == trackEpoch && slotRef (song, t, s).type == kPluginFx && slotRef (song, t, s).plugin.desc == desc) engine.setFxPlugin (t, s, std::move (p));
+                else loadTrackPlugins();
+                pluginsChanged();
+            });
+        }
+}
+
+void MainComponent::editTracks (const std::vector<int>& from, const juce::String& what, int cursorTo)
+{
+    const TrackRemap r (from, song.numTracks);
+    if (! r.ok()) { statusLbl.setText (r.newN > kMaxTracks ? "No more than " + juce::String (kMaxTracks) + " tracks (note columns count too)" : juce::String ("A song has at least one track"), juce::dontSendNotification); return; }
+    if (r.same()) return;
+    mixUndo.poll (song);   // (a change of a moment ago is a step of its own)
+    const auto fresh = beforeTrackEdit (r);
+    std::vector<std::unique_ptr<juce::AudioPluginInstance>> gone;
+    auto st = trackedit::run (song, from, [&] (const TrackRemap& m) { engine.remapTracks (m, gone); });
+    st.what = what;
+    trackUndo.push_back (std::move (st)); undoorder::note (&trackUndo);
+    if (trackUndo.size() > 60) trackUndo.erase (trackUndo.begin());
+    trackRedo.clear();
+    coop.trackOp (from);
+    afterTrackEdit (r, gone, fresh);
+    if (cursorTo >= 0) { grid.cursorTrack = juce::jlimit (0, song.numTracks - 1, cursorTo); grid.clampCursor(); refreshView(); }
+}
+
+bool MainComponent::stepTracks (bool redo)
+{
+    auto& fromStack = redo ? trackRedo : trackUndo; auto& toStack = redo ? trackUndo : trackRedo;
+    if (fromStack.empty()) return false;
+    auto st = std::move (fromStack.back()); fromStack.pop_back();
+    redo ? undoorder::redone (&trackUndo) : undoorder::undone (&trackUndo);
+    if (song.numTracks != st.newN) { statusLbl.setText ("The number of tracks was changed since: that step cannot be taken back", juce::dontSendNotification); return false; }
+    if (st.count)
+    {
+        { const juce::ScopedLock sl (song.lock); song.numTracks = st.oldN; }
+        std::swap (st.oldN, st.newN); toStack.push_back (std::move (st));
+        mixUndo.rebase (song); refreshStructure(); mixer.rebuild();
+        return true;
+    }
+    const TrackRemap fwd (st.from, st.oldN);
+    std::vector<int> back ((size_t) st.oldN); for (int i = 0; i < st.oldN; ++i) back[(size_t) i] = fwd.to[(size_t) i] == TrackRemap::kLost ? kNewTrack : fwd.to[(size_t) i];
+    const TrackRemap r (back, st.newN);
+    const auto fresh = beforeTrackEdit (r);
+    std::vector<std::unique_ptr<juce::AudioPluginInstance>> gone;
+    auto again = trackedit::reverse (song, st, [&] (const TrackRemap& m) { engine.remapTracks (m, gone); });
+    toStack.push_back (std::move (again));
+    coop.trackOp (back);
+    afterTrackEdit (r, gone, fresh);
+    return true;
+}
+
+void MainComponent::trackCommand (int cmd, int t)
+{
+    t = song.leaderOf (juce::jlimit (0, song.numTracks - 1, t));
+    const int cols = song.columnsOf (t);
+    const auto name = trackTitle (song, t);
+    auto said = [this] (const juce::String& s) { statusLbl.setText (s + "   (Ctrl+Z takes it back)", juce::dontSendNotification); };
+    const int n = song.numTracks;
+    if (cmd == TrackInsBefore) { editTracks (trackedit::insertAt (song, t), "insert track", t); if (song.numTracks > n) said ("An empty track before " + name); }
+    else if (cmd == TrackInsAfter) { editTracks (trackedit::insertAt (song, t + cols), "insert track", t + cols); if (song.numTracks > n) said ("An empty track after " + name); }
+    else if (cmd == TrackDup) { editTracks (trackedit::duplicate (song, t), "duplicate track", t + cols); if (song.numTracks > n) said ("Duplicated " + name); }
+    else if (cmd == TrackLeft || cmd == TrackRight)
+    {
+        const auto from = trackedit::moveBy (song, t, cmd == TrackLeft ? -1 : 1); const TrackRemap r (from, n);
+        if (r.same()) return;
+        editTracks (from, "move track", r.place (t));
+        if (cmd == TrackLeft) said ("Moved " + name + " to the left"); else said ("Moved " + name + " to the right");
+    }
+    else if (cmd == TrackDelete)
+    {
+        if (song.numLeaders() <= 1) { statusLbl.setText ("A song has at least one track", juce::dontSendNotification); return; }
+        const auto from = trackedit::remove (song, t);
+        editTracks (from, "delete track", juce::jmin (t, (int) from.size() - 1));
+        said ("Deleted " + name + " with its notes, clips, automation and effects");
+    }
+}
+
+void MainComponent::addTrackItems (juce::PopupMenu& m, int t)
+{
+    t = song.leaderOf (juce::jlimit (0, song.numTracks - 1, t));
+    const int cols = song.columnsOf (t); const bool room = song.numTracks < kMaxTracks;
+    auto add = [&] (int cmd, const juce::String& text, bool on)
+    {
+        juce::PopupMenu::Item i (text); i.itemID = cmd; i.isEnabled = on;
+        if (auto* id = shortcutIdFor (cmd)) i.shortcutKeyDescription = Shortcuts::get().text (id);
+        m.addItem (i);
+    };
+    juce::PopupMenu sub; std::swap (sub, m);   // (the items go into a menu of their own)
+    add (TrackInsBefore, "Insert a track before it", room); add (TrackInsAfter, "Insert a track after it", room);
+    add (TrackDup, "Duplicate track (notes, clips, effects, automation)", song.numTracks + cols <= kMaxTracks);
+    add (TrackLeft, "Move track to the left (up in the lane view)", t > 0); add (TrackRight, "Move track to the right (down in the lane view)", t + cols < song.numTracks);
+    m.addSeparator(); add (TrackDelete, "Delete track", song.numLeaders() > 1);
+    std::swap (sub, m);
+    m.addSubMenu (trackTitle (song, t) + ": insert, duplicate, move, delete", sub);
+}
+
+// Right-click on the head of a track in the lane view
+void MainComponent::showTrackEditMenu (int t)
+{
+    t = song.leaderOf (juce::jlimit (0, song.numTracks - 1, t));
+    juce::PopupMenu m, all;
+    m.addSectionHeader (trackTitle (song, t));
+    const int cols = song.columnsOf (t); const bool room = song.numTracks < kMaxTracks;
+    auto add = [&] (int cmd, const juce::String& text, bool on)
+    { juce::PopupMenu::Item i (text); i.itemID = cmd; i.isEnabled = on; if (auto* id = shortcutIdFor (cmd)) i.shortcutKeyDescription = Shortcuts::get().text (id); m.addItem (i); };
+    add (TrackInsBefore, "Insert a track above it", room); add (TrackInsAfter, "Insert a track below it", room);
+    add (TrackDup, "Duplicate track (notes, clips, effects, automation)", song.numTracks + cols <= kMaxTracks);
+    add (TrackLeft, "Move track up   (or drag its head)", t > 0); add (TrackRight, "Move track down", t + cols < song.numTracks);
+    m.addSeparator(); add (TrackDelete, "Delete track", song.numLeaders() > 1);
+    m.addSeparator();
+    m.addItem (20001, "Instrument, freeze and more..."); m.addItem (20002, "Play through another mixer channel...");
+    const int inst = song.tracks[t].inst;
+    if (inst >= 0 && inst < (int) song.instruments.size()) m.addItem (20003, "Edit " + song.instruments[(size_t) inst].name + "...");
+    m.showMenuAsync (juce::PopupMenu::Options(), [this, t, inst] (int r)
+    {
+        if (r == 20001) showTrackMenu (t);
+        else if (r == 20002) showMixRouteMenu (t);
+        else if (r == 20003) openInstrumentEditor (inst);
+        else if (r != 0) trackCommand (r, t);
+    });
 }
 
 void MainComponent::rememberDir (juce::String& slot, const juce::File& f)
@@ -5982,6 +6895,13 @@ void MainComponent::removeInstrumentNow (int row)
                     else if (unit > row) l.param -= kPluginParamStride;
                 }
             }
+            for (size_t k = song.midiMap.size(); k-- > 0;)   // the learned MIDI controls of its settings go with it, those of the later ones follow
+            {
+                auto& b = song.midiMap[k];
+                if (b.track != kInstrumentTrack || b.param < kPluginParamBase) continue;
+                const int unit = (b.param - kPluginParamBase) / kPluginParamStride;
+                if (unit == row) song.midiMap.erase (song.midiMap.begin() + (long long) k); else if (unit > row) b.param -= kPluginParamStride;
+            }
             for (auto& fi : song.instruments)      // frozen tracks remember which instrument each note was recorded with
                 for (auto& m : fi.freezeMap) { if (m.inst == row) m.inst = -1; else if (m.inst > row) --m.inst; }
             for (auto& t : song.tracks)
@@ -5992,7 +6912,8 @@ void MainComponent::removeInstrumentNow (int row)
         }
         engine.removeInstrumentSlot (row);
         const int sel = juce::jlimit (0, (int) song.instruments.size() - 1, row);
-        grid.clampCursor();                                   // also drops the pattern undo history (it refers to the old numbers)
+        grid.clampCursor(); grid.clearUndo();                 // (the pattern undo history refers to the old numbers)
+        if (! trackUndo.empty() || ! trackRedo.empty()) { trackUndo.clear(); trackRedo.clear(); laneView.clearUndo(); sessionView.clearUndo(); mixUndo.reset (song); undoorder::clear(); }   // (so do the tracks that were deleted)
         selectInstrument (sel);
         instList.refresh (sel);
         sampleView.clearHistory();
@@ -6046,6 +6967,60 @@ void MainComponent::showNotes()
     auto* p = new NotesPanel (song);
     openToolWindow (notesWin, p, "Song notes", true);
     p->focusNow();
+}
+
+// The takes of the recording window go onto a track: the chosen one plays, the others go along to choose from (0.3.266)
+void MainComponent::putTakes (const std::vector<RecTake>& takes, int chosen, int track, int slot, int row, float bpm)
+{
+    if (slot >= (int) song.order.size() || chosen < 0 || chosen >= (int) takes.size() || track >= song.numTracks) return;
+    const int at = takes[(size_t) chosen].row >= 0 ? takes[(size_t) chosen].row : row;
+    const double spr = song.secondsPerRow();
+    std::vector<ClipTake> ct; int pick = -1;
+    for (size_t i = 0; i < takes.size(); ++i)
+    {
+        const auto& t = takes[i];
+        auto a = ClipAudio::make (t.name, RecordPanel::bufferOf (t), t.rate);
+        if (a == nullptr) continue;
+        if ((int) i == chosen) pick = (int) ct.size();
+        ct.push_back ({ a, t.lead + (t.row >= 0 ? (at - t.row) * spr : 0.0) });   // (a take that was recorded from another row: the second where this row is)
+    }
+    if (pick < 0) return;
+    const auto name = ct[(size_t) pick].src->name; const int n = (int) ct.size();
+    laneView.addTakes (std::move (ct), pick, takes[(size_t) chosen].length, track, slot, at, takes[(size_t) chosen].row >= 0 ? bpm : 0.0f);
+    statusLbl.setText ("Put " + name + " on " + trackTitle (song, track) + (n > 1 ? ", with " + juce::String (n - 1) + (n == 2 ? " other take" : " other takes") + " to choose from (right-click the clip)." : juce::String (". It is kept in the song.")), juce::dontSendNotification);
+}
+
+// (0.3.264) Records onto a track: the song plays from that place, the take becomes an audio clip there
+void MainComponent::recordOntoTrack (int track, int slot, int row)
+{
+    if (recWin != nullptr) { recWin->toFront (true); return; }
+    track = song.leaderOf (track);
+    RecordPanel::WithSong ws;
+    auto bpm = std::make_shared<float> (0.0f);   // the tempo the takes were played to (0: it moves during the song, so they keep their own speed)
+    ws.play = [this, track, slot, row, bpm] (int bars, bool repeat)
+    {
+        bool moves = false;
+        for (const auto& pt : song.patterns) for (const auto& l : pt.lanes) moves = moves || (l.track == -1 && l.param == kTempoParam);
+        for (const auto& r : song.mods) moves = moves || (r.dstTrack == -1 && r.param == kTempoParam);
+        *bpm = moves ? 0.0f : song.bpm;
+        engine.stop(); engine.muteClips = track; engine.loopPattern = repeat;
+        engine.playCounted (slot, repeat ? 0 : row, bars);
+    };
+    ws.stop = [this] { engine.stop(); engine.loopPattern = false; engine.muteClips = -1; };
+    ws.played = [this] { return engine.isPlaying() ? engine.samplesPlayed() : (juce::int64) 0; };
+    ws.late = [this] { return engine.pdcLatency(); };
+    ws.rounds = [this] { return engine.roundStarts(); };
+    ws.row = [row] (bool repeat) { return repeat ? 0 : row; };
+    for (const auto& pt : song.patterns) for (const auto& k : pt.clips) k.eachSound ([&] (const std::shared_ptr<const ClipAudio>& s) { if (s->name.startsWith ("Take ")) ws.firstNumber = juce::jmax (ws.firstNumber, s->name.substring (5).getIntValue() + 1); });
+    auto* p = new RecordPanel (deviceManager, ws);
+    auto closeWin = [this] { juce::MessageManager::callAsync ([this] { recWin.reset(); }); };
+    p->onClose = closeWin;
+    p->onUse = [this, p, track, slot, row, bpm, closeWin] (juce::AudioBuffer<float>&, double)
+    {
+        putTakes (p->takes(), p->chosenTake(), track, slot, row, *bpm);
+        closeWin();
+    };
+    openToolWindow (recWin, p, "Record onto " + trackTitle (song, track));
 }
 
 // Opens the recording window. created: first adds an empty sampler instrument to record into (removed again when nothing is recorded).
@@ -6133,6 +7108,7 @@ void MainComponent::loadDemo (int which)
     engine.stop();
     { const juce::ScopedLock sl (song.lock); switch (which) { case 1: song.initFunkDemo(); break; case 2: song.initHalfPastTwoDemo(); break; case 3: song.initElectroDemo(); break;
                                                          case 4: song.initTrapDemo(); break; case 5: song.initDeepHouseDemo(); break; case 6: song.initNeuroDemo(); break; case 7: song.initVictoryDemo(); break; default: song.initDemo(); break; } }
+    { const juce::ScopedLock sl (song.lock); song.hqSound = true; }
     currentFile = juce::File();
     refreshAll();
     markCleanSoon();
@@ -6143,7 +7119,7 @@ void MainComponent::newSong()
     confirmDiscard ([this]
     {
         engine.stop();
-        { const juce::ScopedLock sl (song.lock); song.initEmpty(); }
+        { const juce::ScopedLock sl (song.lock); song.initEmpty(); song.hqSound = true; }
         applyStartupTemplate();
         currentFile = juce::File();
         MixAnalyser::log().clear();
@@ -6167,7 +7143,7 @@ bool MainComponent::applyStartupTemplate()
     if (! f.existsAsFile()) return false;
     const juce::ScopedLock sl (song.lock);
     if (song.fromVar (juce::JSON::parse (f))) return true;
-    song.initEmpty(); // unreadable template: fall back to a blank song
+    song.initEmpty(); song.hqSound = true; // unreadable template: fall back to a blank song
     return false;
 }
 
@@ -6211,7 +7187,7 @@ void MainComponent::markCleanSoon() // refreshAll and plug-in loading may still 
 {
     markClean();
     history.reset (song);
-    mixUndo.reset (song);
+    mixUndo.reset (song); undoorder::clear(); trackUndo.clear(); trackRedo.clear();
     juce::Component::SafePointer<MainComponent> sp (this);
     juce::Timer::callAfterDelay (700, [sp] { if (sp != nullptr) sp->markClean(); });
 }
@@ -6329,6 +7305,7 @@ void MainComponent::saveSong (bool saveAs, std::function<void()> then)
         }
         currentFile = f;
         rememberDir (Config::get().songPath, f);
+        addRecent (f);
         markClean();
         clearRecovery();   // the saved file is now newer than the autosave
         if (then) then();
@@ -6357,6 +7334,64 @@ void MainComponent::openSong()
     });
 }
 
+void MainComponent::addRecent (const juce::File& f, bool evenInTest)
+{
+    if (! evenInTest && instance::slot() < 0) return;   // (a dev run leaves the list alone)
+    if (f == juce::File() || f.isAChildOf (juce::File::getSpecialLocation (juce::File::tempDirectory))) return;
+    auto& l = Config::get().recent;
+    const auto path = f.getFullPathName();
+    for (int i = l.size(); --i >= 0;) if (juce::File (l[i]) == f) l.remove (i);
+    l.insert (0, path);
+    while (l.size() > Config::kMaxRecent) l.remove (l.size() - 1);
+    if (! evenInTest) Config::get().save();
+}
+
+void MainComponent::openRecent (int index)
+{
+    if (index < 0 || index >= Config::get().recent.size()) return;
+    const juce::File f (Config::get().recent[index]);
+    if (! f.existsAsFile())
+    {
+        juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, "Open recent", "This song is not there any more:\n" + f.getFullPathName() + "\n\nTake it out of the list?", "Take it out", "Keep it", nullptr,
+            juce::ModalCallbackFunction::create ([path = f.getFullPathName()] (int r) { if (r == 1) { Config::get().recent.removeString (path); Config::get().save(); } }));
+        return;
+    }
+    confirmDiscard ([this, f] { rememberDir (Config::get().songPath, f); loadFile (f); });
+}
+
+// Asks GitHub for the number of the newest release (UpdateCheck.h). By itself only when the weekly check is switched on; then it keeps quiet unless there is something newer.
+void MainComponent::askVersion (bool byUser)
+{
+    auto& cfg = Config::get();
+    if (! UpdateCheck::canAsk) { if (byUser) juce::URL (UpdateCheck::releasePage()).launchInDefaultBrowser(); return; }
+    if (! byUser && (instance::slot() < 0 || ! cfg.checkVersion || juce::Time::currentTimeMillis() - cfg.versionAsked < (juce::int64) 7 * 24 * 3600 * 1000)) return;
+    if (versionCheck == nullptr) versionCheck = std::make_unique<UpdateCheck>();
+    if (versionCheck->busy()) return;
+    if (byUser) statusLbl.setText ("Asking GitHub for the newest version...", juce::dontSendNotification);
+    versionCheck->ask ([sp = juce::Component::SafePointer<MainComponent> (this), byUser] (UpdateCheck::Result r)
+    {
+        if (sp == nullptr) return;
+        auto& c = Config::get(); const juce::String mine (JUCE_APPLICATION_VERSION_STRING);
+        if (r.status != 0) { c.versionAsked = juce::Time::currentTimeMillis(); c.save(); }
+        if (byUser) sp->statusLbl.setText ("Ready", juce::dontSendNotification);
+        const bool newer = r.reached && UpdateCheck::newer (r.version, mine);
+        if (newer && (byUser || r.version != c.versionSkip))
+        {
+            auto* w = new juce::AlertWindow ("A new version", "M-Track3r " + r.version + " is there. You have " + mine + ".", juce::MessageBoxIconType::InfoIcon);
+            w->addButton ("Show the download page", 1); w->addButton ("Later", 0, juce::KeyPress (juce::KeyPress::escapeKey)); w->addButton ("Skip this version", 2);
+            w->enterModalState (true, juce::ModalCallbackFunction::create ([r] (int b)
+            {
+                if (b == 1) juce::URL (r.page).launchInDefaultBrowser();
+                else if (b == 2) { Config::get().versionSkip = r.version; Config::get().save(); }
+            }), true);
+            return;
+        }
+        if (! byUser) return;
+        if (r.reached) juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Check for a new version", "You have the newest version (" + mine + ").");
+        else juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Check for a new version", (r.status == 0 ? juce::String ("GitHub could not be reached. Is this computer online?") : juce::String ("There is no public release to compare with yet (GitHub answered ") + juce::String (r.status) + ").") + "\n\nYou have version " + mine + ".");
+    });
+}
+
 void MainComponent::loadFile (const juce::File& f)
 {
     engine.stop();
@@ -6370,6 +7405,7 @@ void MainComponent::loadFile (const juce::File& f)
         if (ext == ".xrns") ok = importRenoise (f, song, err);
         else if (ext == ".mt2") ok = importMadTracker (f, song, err);
         else ok = song.fromVar (juce::JSON::parse (f));
+        if (ok && imported) song.hqSound = true;   // (0.3.264: an imported song is a new one here)
     }
     if (! ok)
     {
@@ -6377,6 +7413,7 @@ void MainComponent::loadFile (const juce::File& f)
         return;
     }
     currentFile = imported ? juce::File() : f; // an import is saved as a new .tkr
+    addRecent (f);
     refreshAll();
     markCleanSoon();
     if (Config::get().playAfterLoad) playSong();
@@ -6423,7 +7460,7 @@ bool MainComponent::renderToFile (const juce::File& target, juce::String& msg, c
         Engine& off = *offHeap;
         off.prepareToPlay (512, sr);
         off.endOnWrap = true;
-        off.softClip = Config::get().softClip; off.dcFilter = Config::get().dcFilter;
+        off.softClip = Config::get().softClip; off.outMode = Config::get().outMode; off.dcFilter = Config::get().dcFilter;
         off.copyFrozenFrom (engine);   // what you hear (frozen tracks included) is what gets exported
         off.swapPlugins (engine);
         struct Giveback { Engine& off; Engine& live; ~Giveback() { off.swapPlugins (live); } } giveback { off, engine };
@@ -6535,7 +7572,7 @@ bool MainComponent::renderForVideo (int fromOrder, std::function<bool (int, int,
         Engine& off = *offHeap;
         off.prepareToPlay (VisExportAudio::kBlock, sr);
         off.endOnWrap = true;
-        off.softClip = Config::get().softClip; off.dcFilter = Config::get().dcFilter;
+        off.softClip = Config::get().softClip; off.outMode = Config::get().outMode; off.dcFilter = Config::get().dcFilter;
         off.copyFrozenFrom (engine);
         off.swapPlugins (engine);
         struct Giveback { Engine& off; Engine& live; ~Giveback() { off.swapPlugins (live); } } giveback { off, engine };
@@ -6685,6 +7722,18 @@ PluginTrackBarSpec MainComponent::trackBarFor (juce::AudioProcessor* p)
         { const juce::ScopedLock sl (song.lock); song.instruments[(size_t) i].outTrack = v; }
         instList.repaint();
     };
+    if (auto* pi = dynamic_cast<juce::AudioPluginInstance*> (p); pi != nullptr && (pi->getBusCount (false) > 1 || pi->getTotalNumOutputChannels() > 2))   // (0.3.264)
+    {
+        s.outsGet = [this, instOf] { const int i = instOf(); return i >= 0 && song.instruments[(size_t) i].multiOut; };
+        s.outsSet = [this, instOf] (bool on)
+        {
+            const int i = instOf();
+            if (i < 0) return;
+            { const juce::ScopedLock sl (song.lock); song.instruments[(size_t) i].multiOut = on; }
+            engine.rebusInstrument (i);
+            statusLbl.setText (on ? "The extra outputs play in the tracks after the instrument's own" : "Only the main output of the plug-in is used", juce::dontSendNotification);
+        };
+    }
     return s;
 }
 
@@ -6711,6 +7760,18 @@ PluginTrackBarSpec MainComponent::fxBarFor (juce::AudioProcessor* p)
         const int to = v == kOutMaster ? -1 : v;
         if (to != a) moveEffectTo (a, s, to);
     };
+    if (auto* pi = dynamic_cast<juce::AudioPluginInstance*> (p); pi != nullptr && pi->getBusCount (true) > 1)   // (0.3.264: a plug-in with a side-chain input)
+    {
+        bs.sideGet = [this, where] { int a = 0, s = 0; return where (a, s) ? slotRef (song, a, s).side : -1; };
+        bs.sideSet = [this, where] (int v)
+        {
+            int a = 0, s = 0;
+            if (! where (a, s)) return;
+            const bool was = slotRef (song, a, s).side >= 0;
+            { const juce::ScopedLock sl (song.lock); slotRef (song, a, s).side = v; }
+            if (was != (v >= 0)) engine.rebusFx (a, s);
+        };
+    }
     return bs;
 }
 
@@ -6719,6 +7780,7 @@ int MainComponent::moveEffectTo (int fromTrack, int slot, int toTrack)
 {
     int to = toTrack, ns = -1;
     juce::AudioProcessor* moved = nullptr;
+    if (slotRef (song, fromTrack, slot).type == kPluginFx) mixUndo.keepPlugin (song, fromTrack, slot);
     {
         const juce::ScopedLock sl (song.lock);
         if (to >= 0) to = song.leaderOf (juce::jmin (to, song.numTracks - 1));
@@ -6827,6 +7889,7 @@ void MainComponent::fxPluginAction (int track, int slot, PluginAction a)
             if (cur != nullptr) plugins.showEditor (cur, slotRef (song, track, slot).plugin.name + "  -  " + where, isRackAddr (track) ? PluginTrackBarSpec {} : fxBarFor (cur));
             else statusLbl.setText (slotRef (song, track, slot).plugin.name + " is not loaded" + (pendingPlugins > 0 ? " yet" : " - it is not installed on this computer"), juce::dontSendNotification);
             break;
+        case PluginAction::Keep: mixUndo.keepPlugin (song, track, slot); break;
         case PluginAction::Clear:
             if (cur != nullptr) plugins.closeEditor (cur);
             engine.setFxPlugin (track, slot, nullptr);
@@ -6842,7 +7905,7 @@ void MainComponent::fxPluginAction (int track, int slot, PluginAction a)
                         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Plug-in", "Could not load " + d.name + ":\n" + err);
                         return;
                     }
-                    if (auto* old = engine.getFxPlugin (track, slot)) plugins.closeEditor (old);
+                    if (auto* old = engine.getFxPlugin (track, slot)) { mixUndo.keepPlugin (song, track, slot); plugins.closeEditor (old); }
                     {
                         const juce::ScopedLock sl (song.lock);
                         auto& fx = slotRef (song, track, slot);
@@ -6918,7 +7981,7 @@ void MainComponent::restorePlugins()
             if (fx.type != kPluginFx || ! fx.plugin.isSet()) continue;
             resolveLocalPlugin (fx.plugin);
             if (fx.plugin.canLoad())
-                loadPluginRef (fx.plugin, [this, t, s] (auto p) { engine.setFxPlugin (t, s, std::move (p)); pluginsChanged(); });
+                loadPluginRef (fx.plugin, [this, t, s, ep = trackEpoch] (auto p) { if (t < 0 || ep == trackEpoch) engine.setFxPlugin (t, s, std::move (p)); else loadTrackPlugins(); pluginsChanged(); });
             else
                 missing.addIfNotAlreadyThere (fx.plugin.name + " (" + pluginFormatName (fx.plugin) + ")");
         }
@@ -7642,7 +8705,7 @@ int MainComponent::writeMidiFiles (const juce::File& target, bool onePerTrack, j
     {
         juce::MidiMessageSequence ts;
         ts.addEvent (juce::MidiMessage::tempoMetaEvent ((int) std::lround (60000000.0 / juce::jmax (20.0f, song.bpm))), 0.0);
-        ts.addEvent (juce::MidiMessage::timeSignatureMetaEvent (4, 4), 0.0);
+        ts.addEvent (juce::MidiMessage::timeSignatureMetaEvent (song.sigNum, song.sigDen), 0.0);
         mf.addTrack (ts);
     };
     juce::String info;
@@ -7771,7 +8834,8 @@ void MainComponent::dropMidiFile (const juce::File& f, int track, int orderSlot,
     }
     engine.stop();
     // first the note columns the chords need (they move the tracks to the right), then the notes as one undoable step
-    const auto pre = importMidi (song, mf, track, orderSlot, row, grid.currentInst, true, [this] (int at) { shiftTracks (at, 1); }, true);
+    const bool onePattern = song.order.size() <= 1;
+    const auto pre = importMidi (song, mf, track, orderSlot, row, grid.currentInst, true, [this] (int lead) { const int c = song.columnsOf (lead); addColumn (lead, true); return song.columnsOf (lead) > c; }, true);
     if (! pre.ok) { juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "MIDI file", pre.error); return; }
     MidiImportResult res;
     grid.edit ([&] (Pattern&) { res = importMidi (song, mf, track, orderSlot, row, grid.currentInst, false, {}, true); });
@@ -7785,6 +8849,15 @@ void MainComponent::dropMidiFile (const juce::File& f, int track, int orderSlot,
     if (res.dropped > 0) msg << ". " << res.dropped << " notes did not fit (the song ends there, or more than 8 notes at once)";
     if (res.skippedTracks > 0) msg << ". " << res.skippedTracks << " MIDI tracks had no song track left";
     statusLbl.setText (msg, juce::dontSendNotification);
+    if (onePattern)   // (0.3.264) into an empty song of one pattern: the time signature of the file too
+    {
+        juce::MidiMessageSequence sig; mf.findAllTimeSigEvents (sig);
+        if (sig.getNumEvents() > 0)
+        {
+            int n = 4, d = 4; sig.getEventPointer (0)->message.getTimeSignatureInfo (n, d);
+            if (n >= 1 && n <= 32 && (d == 2 || d == 4 || d == 8 || d == 16) && (n != song.sigNum || d != song.sigDen) && song.lpb * 4 * n % d == 0) info.setMeter (n, d);
+        }
+    }
     if (res.fileBpm > 0.0 && std::abs (res.fileBpm - (double) song.bpm) > 0.5)
     {
         const double fb = juce::jlimit (32.0, 300.0, res.fileBpm);
@@ -7805,23 +8878,11 @@ void MainComponent::importMidiDialog()
 
 void MainComponent::addColumn (int track, bool live)
 {
-    if (! live) engine.stop();   // live: a column added while recording a chord; the song keeps playing and the cursor stays
-    int at = 0;
-    bool ok;
-    {
-        const juce::ScopedLock sl (song.lock);
-        const int leader = song.leaderOf (juce::jlimit (0, song.numTracks - 1, track));
-        at = leader + song.columnsOf (leader);
-        ok = song.insertColumn (leader);
-        if (ok) shiftTracks (at, 1);
-    }
-    if (! ok) { statusLbl.setText ("No more note columns possible (8 per track, 128 in total)", juce::dontSendNotification); return; }
-    if (! live) { grid.cursorTrack = at; grid.field = 0; }
-    grid.clampCursor();
-    mixer.rebuild();
-    refreshStructure();
-    pluginsChanged();
-    grid.repaint();
+    const int leader = song.leaderOf (juce::jlimit (0, song.numTracks - 1, track)), cols = song.columnsOf (leader), at = leader + cols;
+    if (song.numTracks >= kMaxTracks || cols >= 8) { statusLbl.setText ("No more note columns possible (8 per track, 128 in total)", juce::dontSendNotification); return; }
+    auto from = trackedit::all (song); from.insert (from.begin() + at, kNewColumn);
+    editTracks (from, "note column", live ? -1 : at);   // (live: a column added while recording a chord: the cursor stays. The song plays on.)
+    if (! live) { grid.field = 0; grid.repaint(); }
 }
 
 void MainComponent::removeColumn (int track)
@@ -7833,37 +8894,22 @@ void MainComponent::removeColumn (int track)
     for (auto& p : song.patterns)
         for (int r = 0; r < p.numRows && ! hasNotes; ++r) hasNotes = p.at (r, last).note != kNone;
     if (! hasNotes) { doRemoveColumn (leader); return; }
+    juce::ignoreUnused (hasNotes);
+    doRemoveColumn (leader); statusLbl.setText ("Removed the last note column of " + trackTitle (song, leader) + " with its notes   (Ctrl+Z takes it back)", juce::dontSendNotification);
+   #if 0   // (a question before 0.3.266, when it could not be taken back)
     juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::WarningIcon, "Remove note column",
                                         "The last note column of " + trackName (leader) + " contains notes. Remove it anyway?", "Remove", "Cancel", nullptr,
                                         juce::ModalCallbackFunction::create ([this, leader] (int r) { if (r != 0) doRemoveColumn (leader); }));
+   #endif
 }
 
 void MainComponent::doRemoveColumn (int track)
 {
-    engine.stop();
-    int removed = 0;
-    bool ok;
-    {
-        const juce::ScopedLock sl (song.lock);
-        const int leader = song.leaderOf (juce::jlimit (0, song.numTracks - 1, track));
-        removed = leader + song.columnsOf (leader) - 1;
-        ok = song.removeColumn (leader);
-        if (ok) shiftTracks (removed, -1);
-    }
-    if (! ok) return;
-    grid.cursorTrack = juce::jlimit (0, song.numTracks - 1, grid.cursorTrack >= removed ? grid.cursorTrack - (grid.cursorTrack == removed ? 1 : 1) : grid.cursorTrack);
-    grid.clampCursor();
-    mixer.rebuild();
-    refreshStructure();
-    pluginsChanged();
-    grid.repaint();
-}
-
-void MainComponent::shiftTracks (int at, int delta)
-{
-    engine.shiftTracks (at, delta);
-    grid.shiftHeld (at, delta);   // (the keys / MIDI notes held while a chord adds a column stay on their columns)
-    for (auto* w : fxWindows) w->getEditor().shiftTracks (at, delta);
+    const int leader = song.leaderOf (juce::jlimit (0, song.numTracks - 1, track)), cols = song.columnsOf (leader);
+    if (cols <= 1) return;
+    const int removed = leader + cols - 1, c = grid.cursorTrack;
+    auto from = trackedit::all (song); from.erase (from.begin() + removed);
+    editTracks (from, "note column", c >= removed ? c - 1 : c);
 }
 
 bool MainComponent::openEffectWindow (int track, int slot, juce::Rectangle<int> anchor, AutomateFn automate)
@@ -8017,6 +9063,7 @@ void MainComponent::showTrackMenu (int t)
     m.addItem (9002, "Change the plug-in of this instrument...", hasInst);
     m.addItem (9003, "Show plug-in window", hasInst && engine.getInstrumentPlugin (cur) != nullptr);
     m.addSeparator();
+    addTrackItems (m, t);
     m.addItem (9200, "Play through another mixer channel...");
     m.addItem (9004, "Set all notes in this pattern to this instrument", hasInst);
     m.addItem (9005, "Set all notes on this track (every pattern) to this instrument", hasInst);
@@ -8038,6 +9085,7 @@ void MainComponent::showTrackMenu (int t)
     }
     m.showMenuAsync (juce::PopupMenu::Options(), [this, t, cur] (int r)
     {
+        if (r >= TrackInsBefore && r <= TrackDelete) { trackCommand (r, t); return; }
         if (r == 9200) { showMixRouteMenu (t); return; }
         if (r == 9100) { freezeTrack (t); return; }
         if (r == 9101) { unfreezeTrack (t); return; }
@@ -8633,7 +9681,7 @@ bool MainComponent::resampleRender (const ResampleOptions& opt, juce::AudioBuffe
         Engine& off = *offHeap;
         off.prepareToPlay (512, sr);
         off.endOnWrap = true;
-        off.softClip = Config::get().softClip; off.dcFilter = Config::get().dcFilter;
+        off.softClip = Config::get().softClip; off.outMode = Config::get().outMode; off.dcFilter = Config::get().dcFilter;
         off.copyFrozenFrom (engine);
         off.swapPlugins (engine);
         struct Giveback { Engine& off; Engine& live; ~Giveback() { off.swapPlugins (live); } } giveback { off, engine };
@@ -9130,8 +10178,11 @@ void MainComponent::showConfig (int tab)
     o.dialogBackgroundColour = Config::get().theme().window;
     o.useNativeTitleBar = true;
     o.resizable = false;
-    o.launchAsync();
+    configDlg = o.launchAsync();
 }
 #include "PromoMaker.inc"
 #include "PromoPlates.inc"
+#include "PromoFilm.inc"
+#include "LessonFilm.inc"
+#include "WorkShots.inc"
 } // namespace tk

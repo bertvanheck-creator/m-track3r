@@ -205,8 +205,7 @@ private:
 
         juce::String trackLabel (int t) const
         {
-            const auto& tr = owner.song.tracks[t];
-            return juce::String::formatted ("%02d ", t) + (tr.name.isNotEmpty() ? tr.name : juce::String ("Track"));
+            return trackTitle (owner.song, t);
         }
         void fillParams (int selectParam)
         {

@@ -7,6 +7,7 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <mutex>
 #include <vector>
 #include <array>
 #include <bitset>
@@ -136,6 +137,11 @@ inline bool isMpeLane (int param) { return param >= kMpeLaneBend && param < kMpe
 inline int mpeLaneParam (int column, int kind) { return kMpeLaneBend + 3 * column + kind; }   // kind 0 bend, 1 pressure, 2 slide
 inline int mpeLaneKind (int param) { return (param - kMpeLaneBend) % 3; }
 inline int mpeLaneColumn (int param) { return (param - kMpeLaneBend) / 3; }
+// 0.3.266: the modulation wheel of a track as a lane (0..1): vibrato in the synths and the samplers (or what the matrix of a synth does with it), CC 1 for plug-ins and hardware
+constexpr int kWheelLane = 930;
+// What a control of a MIDI controller moves (see MidiLearn.h for track / param)
+struct MidiBind { int chan = 1, num = 0; bool note = false; int track = 0, param = 0; };
+constexpr int kMaxMidiBinds = 256;
 inline int pluginParamId (int unit, int index) { return kPluginParamBase + unit * kPluginParamStride + index; }
 
 // FX racks: shared effect chains that tracks can be assigned to (see Track::send). A rack is addressed like a
@@ -193,7 +199,7 @@ struct PluginRef
     bool canLoad() const { return desc.isNotEmpty() && ! remote; }
 };
 
-// Format ("VST3" / "VST2") and file of a hosted plug-in, read from its saved description.
+// Format ("VST3" / "VST2" / "CLAP") and file of a hosted plug-in, read from its saved description.
 inline juce::String pluginFormatName (const PluginRef& r)
 {
     const auto f = r.desc.fromFirstOccurrenceOf ("format=\"", false, false).upToFirstOccurrenceOf ("\"", false, false);
@@ -227,12 +233,29 @@ inline juce::String pluginSyncDesc (const PluginRef& r)
 }
 
 // One insert effect. Parameter values are real units (Hz, ms, ...), see Effects.h for the definitions.
+// An impulse response the user loaded for a Convolver (0.3.264). It travels inside the song; no path is kept, so a song never opens a file for it.
+struct ImpulseFile
+{
+    juce::String name;
+    double rate = 44100.0;
+    juce::AudioBuffer<float> audio;
+    juce::int64 id = 1;                  // what the sound is (never 0)
+    juce::String flac;                   // the sound as the song file keeps it
+    static std::shared_ptr<const ImpulseFile> make (const juce::String& name, juce::AudioBuffer<float> audio, double rate);   // null when there is nothing in it
+    static std::shared_ptr<const ImpulseFile> fromVar (const juce::var&);
+    static std::shared_ptr<const ImpulseFile> readVar (const juce::var&);
+    juce::var toVar() const;
+};
+using ImpulseRef = std::shared_ptr<const ImpulseFile>;
+
 struct EffectSlot
 {
     int type = 0; // 0 = empty, kPluginFx = hosted plug-in (see plugin)
     bool bypass = false;
     float p[kMaxFxParams] {};
     PluginRef plugin;
+    ImpulseRef impulse;       // Convolver: the user's own impulse response
+    int side = -1;            // the side chain (0.3.264): the track a Compress, a Gate or a plug-in with a side-chain input listens to (-1: none)
 };
 
 // Automation: a breakpoint envelope over the rows of one pattern for one mixer/effect parameter.
@@ -284,6 +307,74 @@ struct Rack
 // Chord track: one mark per chord change in a pattern (see Chords.h). type indexes chordTypes(); bass < 0 = the root.
 struct ChordMark { int row = 0; int root = 0; int type = 0; int bass = -1; };
 
+// A piece of recorded or loaded sound on a track (0.3.264). It belongs to a pattern, as notes do: it starts on a row of it and plays on at its own speed, also
+// past the end of the pattern. The sound is shared by every copy of the clip and kept once in the song file.
+struct ClipAudio
+{
+    juce::String name;
+    double rate = 44100.0;
+    juce::AudioBuffer<float> audio;
+    juce::int64 id = 1;                  // what the sound is (never 0)
+    juce::String flac;                   // the sound as the song file keeps it (made when it is first saved)
+    std::vector<float> peaks;            // the loudest sample of every 256 frames, for the pictures
+    static std::shared_ptr<const ClipAudio> make (const juce::String& name, juce::AudioBuffer<float> audio, double rate);   // null when there is nothing in it
+    double seconds() const { return rate > 0.0 ? audio.getNumSamples() / rate : 0.0; }
+    // (0.3.266) where the hits are (frames), for a clip that follows the tempo; mode as AudioClip::mode. Looked up once, when it is first asked for: the message thread
+    // asks when a clip starts to follow and when a song is loaded, so the audio thread finds it ready.
+    const std::vector<int>& hits (int mode) const;
+private:
+    mutable std::once_flag hitOnce[3]; mutable std::vector<int> hitList[3];
+};
+struct ClipTake { std::shared_ptr<const ClipAudio> src; double lead = 0.0; };   // (0.3.266) one of the recordings of a place; lead: the second of the sound where that place begins
+struct AudioClip
+{
+    int track = 0, row = 0;              // the track (its leader) and the row it starts on
+    double from = 0.0, length = 0.0;     // the part of the sound that plays (seconds)
+    float gain = 1.0f, fadeIn = 0.003f, fadeOut = 0.01f;   // fades in seconds
+    bool mute = false;
+    // (0.3.266) The tempo of the sound: above 0 the clip follows the tempo of the song (it keeps its length in rows; from, length and the fades stay seconds of the
+    // sound itself). 0: it runs at its own speed. mode as Instrument::syncMode: 0 stretched, 1 faster / slower (the pitch moves with it), 2 stretched tonal, 3 drums.
+    float bpm = 0.0f; int mode = 0;
+    bool cross = false;                  // its fade in is a crossfade with the clip that plays before it on the track
+    std::shared_ptr<const ClipAudio> src;
+    std::shared_ptr<const std::vector<ClipTake>> takes; int take = 0;   // the recordings to choose from (null: only this one); take: the one that plays (its sound is src)
+    int numTakes() const { return takes == nullptr ? 1 : (int) takes->size(); }
+    // Another take in the same place. secPerRow: how much of the sound goes into a row (a take that begins too late starts the clip some rows later).
+    bool useTake (int i, double secPerRow)
+    {
+        if (takes == nullptr || i < 0 || i >= (int) takes->size() || take < 0 || take >= (int) takes->size() || (*takes)[(size_t) i].src == nullptr) return false;
+        const auto& t = (*takes)[(size_t) i];
+        const double off = from - (*takes)[(size_t) take].lead, had = src == nullptr ? length : src->seconds() - from, left = t.src->seconds();
+        double at = t.lead + off, n = length;
+        int later = 0; while (at < 0.0 && secPerRow > 0.0) { at += secPerRow; n -= secPerRow; ++later; }
+        if (at >= left - 0.01 || n < 0.01) return false;
+        if (length >= had - 0.001) n = left - at;   // (it ran to the end of its sound: so does this one)
+        row += later; from = at; length = n; src = t.src; take = i;
+        return true;
+    }
+    template <class Fn> void eachSound (Fn fn) const { if (src != nullptr) fn (src); if (takes != nullptr) for (const auto& t : *takes) if (t.src != nullptr && t.src != src) fn (t.src); }
+    bool same (const AudioClip& o) const
+    {
+        if (bpm != o.bpm || mode != o.mode || cross != o.cross || take != o.take || numTakes() != o.numTakes()) return false;
+        if (takes != o.takes && takes != nullptr && o.takes != nullptr) for (size_t i = 0; i < takes->size(); ++i) if ((*takes)[i].lead != (*o.takes)[i].lead || ((*takes)[i].src == nullptr ? 0 : (*takes)[i].src->id) != ((*o.takes)[i].src == nullptr ? 0 : (*o.takes)[i].src->id)) return false;
+        return track == o.track && row == o.row && from == o.from && length == o.length && gain == o.gain && fadeIn == o.fadeIn && fadeOut == o.fadeOut && mute == o.mute
+            && (src == nullptr ? 0 : src->id) == (o.src == nullptr ? 0 : o.src->id);
+    }
+};
+
+inline juce::uint64 clipHash (const AudioClip& k)
+{
+    juce::uint64 h = 0xA0D10C11Full;
+    auto mix = [&h] (juce::uint64 v) { h = (h ^ v) * 1099511628211ull; h ^= h >> 31; };
+    mix ((juce::uint64) (k.track * 1024 + k.row)); mix (k.src == nullptr ? 0 : (juce::uint64) k.src->id);
+    for (double v : { k.from, k.length, (double) k.gain, (double) k.fadeIn, (double) k.fadeOut }) mix ((juce::uint64) (juce::int64) std::llround (v * 1.0e6));
+    mix (k.mute ? 2 : 1);
+    if (k.bpm > 0.0f) mix (0xB0000000ull + (juce::uint64) std::llround (k.bpm * 1000.0) * 4 + (juce::uint64) k.mode);
+    if (k.cross) mix (0xC0055);
+    if (k.takes != nullptr) { mix (0x7A4E00ull + (juce::uint64) k.take); for (const auto& t : *k.takes) { mix (t.src == nullptr ? 0 : (juce::uint64) t.src->id); mix ((juce::uint64) (juce::int64) std::llround (t.lead * 1.0e6)); } }
+    return h;
+}
+
 struct Pattern
 {
     int numRows = 64;
@@ -295,6 +386,7 @@ struct Pattern
     std::vector<Cell> cells;
     std::vector<AutoLane> lanes;
     std::vector<ChordMark> chords; // sorted by row
+    std::vector<AudioClip> clips;  // the sounds that start in this pattern
 
     explicit Pattern (int rows = 64) { resize (rows); }
     void resize (int rows)
@@ -713,6 +805,7 @@ struct Instrument
     // Sampler / Synth / Plugin: the lane the audio of the instrument goes into (its fader, pan, effects, EQ and sends): kOutAuto = the track that plays the note (plug-ins: that
     // played it last; as before 0.3.131), kOutMaster = straight to the master bus, 0.. = that track (the "Track" box above the window of the instrument)
     int outTrack = kOutAuto;
+    bool multiOut = false;   // (0.3.264) a plug-in with several outputs: each extra stereo output plays into the next track after its own
 
     bool loadSource (const juce::String& src);
     // Speed factor that makes this sample's tempo the song's: song / sample, exactly (a higher sample BPM = slower playback, a lower one = faster).
@@ -833,6 +926,10 @@ struct Song
     float bpm = 125.0f;
     int lpb = 4;
     int ticks = 6;
+    int sigNum = 4, sigDen = 4;         // time signature (0.3.264): beats in a bar and the kind of note a beat is
+    // The sound of 0.3.264: samples in stereo and band-limited, saturation without aliasing, a limiter on the output, the new Reverb, delay compensation of the
+    // built-in effects. Off in songs from before it (and in a song that does not say): they sound as they did. New songs have it on.
+    bool hqSound = false;
     int numTracks = 16;
     float masterVol = 0.8f;
     VisualSettings visual;              // the Visual synth: the picture made from the master output
@@ -846,6 +943,7 @@ struct Song
     EffectSlot masterFx[kNumFxSlots];
     Rack racks[kMaxRacks];
     std::vector<ModRoute> mods;
+    std::vector<MidiBind> midiMap;   // 0.3.266: the learned MIDI controls (not sent to the others in a co-op session)
     ModLfo lfos[kNumLfos];
     // Groove pool (0.3.221): the grooves kept with the song; the selected one is laid over the tracks that have grooveOn
     std::vector<GrooveDef> grooves;
@@ -857,6 +955,14 @@ struct Song
     juce::CriticalSection lock;
 
     Song() { resetTrackNames(); resetRacks(); }
+
+    // Bars and beats: `lpb` rows are a quarter note. The beat marks start again with every bar (7/8: 4 + 3 eighths).
+    int rowsPerBar() const { return juce::jmax (1, juce::roundToInt ((double) juce::jmax (1, lpb) * 4.0 * sigNum / juce::jmax (1, sigDen))); }
+    bool isBarRow (int row) const { return row % rowsPerBar() == 0; }
+    bool isBeatRow (int row) const { return (row % rowsPerBar()) % juce::jmax (1, lpb) == 0; }
+    int rowsPerClick() const { return juce::jmax (1, sigDen >= 8 ? juce::roundToInt (lpb * 4.0 / sigDen) : lpb); }   // the metronome: eighths in 6/8 or 7/8
+    double secondsPerRow() const { return 60.0 / (juce::jmax (1.0, (double) bpm) * juce::jmax (1, lpb)); }
+    double secondsPerRow (const AudioClip& k) const { return k.bpm > 0.0f ? 60.0 / ((double) k.bpm * juce::jmax (1, lpb)) : secondsPerRow(); }   // how much of the sound of a clip goes into a row
 
     // Note columns: a lane with joined == true belongs to the nearest earlier lane that is not joined (its "leader").
     int leaderOf (int lane) const
@@ -897,11 +1003,19 @@ struct Song
     }
     void sessionColumnInserted (int at)   // a note column was put in at lane `at`: every later lane moves one place on
     {
+        for (auto& p : patterns) for (auto& k : p.clips) if (k.track >= at) ++k.track;   // (0.3.264: the audio clips and the side chains too)
+        eachSlot ([at] (EffectSlot& f) { if (f.side >= at) f.side = juce::jmin (kMaxTracks - 1, f.side + 1); });
         for (auto& s : scenes) { for (int t = kMaxTracks - 1; t > at; --t) s.clip[(size_t) t] = s.clip[(size_t) t - 1]; s.clip[(size_t) at] = -1; }
         for (auto& p : patterns) { for (int t = kMaxTracks - 1; t > at; --t) p.off[(size_t) t] = p.off[(size_t) t - 1]; p.off[(size_t) at] = false; }
     }
     void sessionColumnRemoved (int at)    // the column at lane `at` is gone: every later lane moves one place back
     {
+        for (auto& p : patterns)
+        {
+            p.clips.erase (std::remove_if (p.clips.begin(), p.clips.end(), [at] (const AudioClip& k) { return k.track == at; }), p.clips.end());
+            for (auto& k : p.clips) if (k.track > at) --k.track;
+        }
+        eachSlot ([at] (EffectSlot& f) { if (f.side == at) f.side = -1; else if (f.side > at) --f.side; });
         for (auto& s : scenes) { for (int t = at; t < kMaxTracks - 1; ++t) s.clip[(size_t) t] = s.clip[(size_t) t + 1]; s.clip[kMaxTracks - 1] = -1; }
         for (auto& p : patterns) { for (int t = at; t < kMaxTracks - 1; ++t) p.off[(size_t) t] = p.off[(size_t) t + 1]; p.off[kMaxTracks - 1] = false; }
     }
@@ -912,6 +1026,16 @@ struct Song
     // in the new chain, or -1 when nothing moved (that chain is full, or the address is no chain a effect can move to). The instance of a hosted plug-in moves with
     // Engine::moveFxPlugin; call both with `lock` held.
     EffectSlot* fxChain (int addr);
+    template <class Fn> void eachSlot (Fn fn)   // every effect slot of the tracks, the racks and the master
+    {
+        for (int k = 0; k < kNumFxSlots; ++k)
+        {
+            for (auto& t : tracks) fn (t.fx[k]);
+            for (auto& r : racks) fn (r.fx[k]);
+            fn (masterFx[k]);
+        }
+    }
+    EffectSlot* fxSlot (int addr, int slot) { auto* c = slot >= 0 && slot < kNumFxSlots ? fxChain (addr) : nullptr; return c != nullptr ? c + slot : nullptr; }
     int moveEffect (int fromAddr, int slot, int toAddr);
     void resetTrackNames();
     void resetRacks();
@@ -927,6 +1051,11 @@ struct Song
     juce::var toVar (bool withPcm = true) const;   // (withPcm false: without the audio of recorded / edited samples, see embedsPcm)
     // Does a saved song carry the audio of this instrument (a recorded, generated or edited sample)? Otherwise the file only names its source.
     static bool embedsPcm (const Instrument&, bool embedFileSamples = false);
+    static juce::String toFlac (const juce::AudioBuffer<float>&, double rate, int bits, float& scale);   // base64; the sound is divided by `scale` when it is louder than full scale
+    static bool fromFlac (const juce::String& base64, juce::AudioBuffer<float>& out, double maxSeconds = 1200.0);
+    juce::var clipAudioToVar() const;                 // the sounds of all clips (see ClipAudio)
+    static std::vector<std::shared_ptr<const ClipAudio>> clipAudioFromVar (const juce::var& list, double maxSeconds = 3600.0);   // reads them: patternFromVar finds them while the result is kept
+    static juce::var clipSoundToVar (const ClipAudio&);
     static void addPcm (juce::DynamicObject& instrumentVar, const Instrument&);   // the audio part of instrumentToVar (pcm, pcmCh, rate)
     // Zones that no file holds (rendered by an import) are saved in the song itself, as FLAC. zonesId tells two sets of zones apart.
     static bool embedsZones (const Instrument& i) { return i.zones != nullptr && ! i.zones->empty() && i.zonesSource.isEmpty(); }

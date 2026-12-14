@@ -1,6 +1,8 @@
 #pragma once
+#include "UndoOrder.h"
 #include "Look.h"
 #include "TrackColour.h"
+#include "A11y.h"
 #include "Engine.h"
 #include "Chords.h"
 #include "Shortcuts.h"
@@ -198,7 +200,7 @@ public:
     std::function<void()> onViewChanged;  // cursor / octave / order slot / edit mode changed
     std::function<void()> onStructureChanged; // pattern length changed (undo)
 
-    int orderIndex = 0, cursorRow = 0, cursorTrack = 0, field = 0;
+    int orderIndex = 0, cursorRow = 0, cursorTrack = 0, field = 0, spokenAt = -1;
     int octave = 3, editStep = 1, currentInst = 0;
     bool follow = true, editMode = false;
     bool softStep = false; // step mode: slide the last row instead of jumping (experimental, off by default)
@@ -218,13 +220,25 @@ public:
     int firstVisibleTrack() const { return firstTrack; }
     int visibleTrackCount() const { return visibleTracks(); }
 
+    // 0.3.264: what a screen reader says: the step under the cursor
+    juce::String spokenCursor()
+    {
+        const auto* p = pat();
+        if (p == nullptr || cursorRow < 0 || cursorRow >= p->numRows) return {};
+        const auto& c = p->at (cursorRow, juce::jlimit (0, kMaxTracks - 1, cursorTrack));
+        juce::String s = "row " + juce::String (cursorRow) + ", " + trackTitle (song, cursorTrack) + ": ";
+        s << (c.note == kNone ? juce::String ("empty") : noteName (c.note));
+        if (c.inst >= 0 && c.inst < (int) song.instruments.size()) s << ", " << song.instruments[(size_t) c.inst].name;
+        if (c.vol >= 0) s << ", volume " << juce::roundToInt ((float) c.vol * 100.0f / 128.0f) << " percent";
+        if (c.fx != 0) s << ", effect " << juce::String::charToString ((juce::juce_wchar) c.fx) << " " << c.fxVal;
+        return s;
+    }
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override { return std::make_unique<a11y::ReadOut> (*this, [this] { return spokenCursor(); }); }
     void clampCursor()
     {
         cursorTrack = juce::jlimit (0, song.numTracks - 1, cursorTrack);
         if (auto* p = pat()) cursorRow = juce::jlimit (0, p->numRows - 1, cursorRow);
         selActive = false;
-        undoStack.clear();
-        redoStack.clear();
         ensureVisible();
     }
 
@@ -461,6 +475,7 @@ public:
     {
         if (patIndex < 0 || patIndex >= (int) song.patterns.size()) return;
         auto& p = song.patterns[(size_t) patIndex];
+        undoorder::note (this);
         undoStack.push_back ({ patIndex, p.numRows, p.cells, mpeLanesOf (p) });
         if (undoStack.size() > 64) undoStack.erase (undoStack.begin());
         redoStack.clear();
@@ -478,8 +493,8 @@ public:
     // The selected block (rows / tracks, inclusive), or false when there is no selection.
     bool getSelection (int& r0, int& r1, int& t0, int& t1) const { if (! selActive) return false; selRect (r0, r1, t0, t1); return true; }
 
-    void undo() { swapHistory (undoStack, redoStack); }
-    void redo() { swapHistory (redoStack, undoStack); }
+    void undo() { if (! undoorder::mine (this, false)) return; if (! undoStack.empty()) undoorder::undone (this); swapHistory (undoStack, redoStack); }
+    void redo() { if (! undoorder::mine (this, true)) return; if (! redoStack.empty()) undoorder::redone (this); swapHistory (redoStack, undoStack); }
 
     // The track a note held on the MIDI keyboard sounds on (-1: not held).
     int heldMidiTrack (int note) const { for (auto& h : heldMidi) if (h.note == note) return h.track; return -1; }
@@ -507,6 +522,20 @@ public:
         }
     }
 
+    // 0.3.266: the sustain pedal holds a note whose key came up. Entered step by step, it counts no longer as a note of the chord.
+    void midiPedalHolds (int note) { for (auto& h : heldMidi) if (h.note == note) { h.pedal = true; if (! h.live) h.fill = false; } }
+    // Where a movement that is recorded now goes (record mode on, the song plays and the pattern follows it)
+    bool recordPlace (int& patIndex, float& row)
+    {
+        auto* p = pat();
+        if (p == nullptr || ! editMode || ! (engine.isPlaying() && ! engine.isLive() && follow && lastPlayFocus >= 0 && lastPlayOrder == orderIndex)) return false;
+        patIndex = song.order[(size_t) orderIndex];
+        row = (float) juce::jlimit (0.0, (double) p->numRows - 0.01, (double) lastPlayFocus + juce::jlimit (0.0, 0.99, lastPlayFrac));
+        return true;
+    }
+
+    void testFrame() { createComponentSnapshot (getLocalBounds()); }
+    void releaseMidi() { const auto h = heldMidi; for (auto& n : h) midiNote (n.note, 0, false); }
     // Mirrors a note arriving from a MIDI keyboard
     void midiNote (int note, int velocity, bool on)
     {
@@ -650,6 +679,7 @@ public:
         const double t0 = juce::Time::getMillisecondCounterHiRes();
         const int shift = followPlay ? (int) (juce::jlimit (0.0, 0.999, glideFrac) * rowH) : -(int) std::lround (stepEase * rowH);
         paintShift = shift;
+        const float part = testScale > 0.0f && followPlay ? (float) (juce::jlimit (0.0, 0.999, glideFrac) * rowH) - (float) shift : 0.0f;   // (the films, painted larger: between two pixels)
         const int above = bandTop - areaTop;
         const int below = areaTop + areaH - (bandTop + bandH) + shift;
         double t1;
@@ -657,6 +687,7 @@ public:
         juce::Graphics::ScopedSaveState glide (g);
         g.reduceClipRegion (0, areaTop, getWidth(), areaH);
         g.setOrigin (0, -shift);
+        if (part > 0.0f) g.addTransform (juce::AffineTransform::translation (0.0f, -part));
         // following playback: no row carries a highlight; the fixed band drawn below marks the play position instead
         const int rowPlay = followPlay ? -1 : playRow;
         auto drawV = [&] (int vr, int y, bool band)
@@ -718,9 +749,10 @@ public:
             // The play position is the same fixed band as the cursor row when stopped. The rows slide through it: inside the glide
             // coordinates the bar sits `shift` lower, and shows the text of the row that is leaving and the one that is arriving.
             juce::Graphics::ScopedSaveState bar (g);
-            g.reduceClipRegion (0, bandTop + shift, getWidth(), bandH);
+            if (part > 0.0f) { juce::Path clip; clip.addRectangle (0.0f, (float) (bandTop + shift) + part, (float) getWidth(), (float) bandH); g.reduceClipRegion (clip); }
+            else g.reduceClipRegion (0, bandTop + shift, getWidth(), bandH);
             g.fillAll (th.patBg); // solid base, then the band shape exactly as it looks when stopped, then the rows' text on top of it
-            paintBand (g, th, 4.0f, (float) (bandTop + shift), (float) getWidth() - 8, (float) bandH);
+            paintBand (g, th, 4.0f, (float) (bandTop + shift) + part, (float) getWidth() - 8, (float) bandH);
             for (int k = 0; k < 2; ++k)
             {
                 const auto v = resolve (focus + k);
@@ -1515,9 +1547,32 @@ public:
         const int cols = song.columnsOf (lead), c0 = cursorTrack - lead;
         int k = -1;
         for (int i = 0; i < cols && k < 0; ++i) { const int c = (c0 + i) % cols; if (! used (lead + c)) k = c; }   // a free column: right of the cursor first
+        if (k < 0 && cols >= 8)   // 8 notes sound: the oldest one that only the sustain pedal holds makes room
+            for (size_t i = 0; i < heldMidi.size(); ++i)
+                if (const auto h = heldMidi[i]; h.pedal && h.fill && song.leaderOf (h.track) == lead)
+                { engine.previewOff (h.track, h.note); recordRelease (h); heldMidi.erase (heldMidi.begin() + (long long) i); k = h.track - lead; break; }
         if (k < 0 && cols < 8 && onAddColumnLive) { onAddColumnLive (lead); if (song.columnsOf (lead) > cols) k = cols; }   // all taken: one more column
         if (! recPlaying) cursorRow = chordRow;    // step entry: a chord lands on one row (enterNote moves on afterwards)
         return k >= 0 ? lead + k : cursorTrack;    // (8 notes held: the ninth replaces the cursor's note, as before)
+    }
+
+    void clearUndo() { undoStack.clear(); redoStack.clear(); }
+    // The tracks were put in another order (0.3.266): the cursor, the held notes and the chosen automation go with their tracks
+    void tracksMoved (const TrackRemap& r)
+    {
+        for (auto* v : { &heldKeys, &heldMidi })
+            for (size_t i = v->size(); i-- > 0;) { const int t = r.place ((*v)[i].track); if (t == TrackRemap::kLost) v->erase (v->begin() + (long long) i); else (*v)[i].track = t; }
+        std::array<bool, kMaxTracks> ed; std::array<int, kMaxTracks> lt, se;
+        for (int t = 0; t < kMaxTracks; ++t) { ed[(size_t) t] = autoEdit[t]; lt[(size_t) t] = autoLaneTrack[t]; se[(size_t) t] = autoSel[t]; }
+        for (int t = 0; t < kMaxTracks; ++t)
+        {
+            const int s = r.source (t); const bool have = s >= 0 && r.place (s) == t;
+            autoEdit[t] = have && ed[(size_t) s]; autoSel[t] = have ? se[(size_t) s] : 0;
+            const int l = have ? r.place (lt[(size_t) s]) : 0; autoLaneTrack[t] = l == TrackRemap::kLost ? 0 : l;
+        }
+        const int c = r.place (cursorTrack); cursorTrack = juce::jlimit (0, juce::jmax (0, song.numTracks - 1), c == TrackRemap::kLost ? cursorTrack : c);
+        selActive = false; selDragging = false;
+        clampCursor(); repaint();
     }
 
     // Note columns were added (delta > 0) or removed at `at`: the held notes stay on their columns
@@ -1549,6 +1604,9 @@ public:
     // window, an effect plug-in) is played here with the instrument selected in the list, on the cursor track, at the octave of the toolbar. It
     // only sounds: nothing is written. Keyjazz off: only while editing, as in the pattern. The timer lets the note go with the key, as for the grid's own keys.
     static bool isNoteKey (juce::juce_wchar ch) { return noteOffset (juce::CharacterFunctions::toLowerCase (ch)) >= 0; }
+    void filmKeyUp (int code)   // dev (LessonFilm.inc): a key that was played with keyNote() is let go
+    { for (size_t i = heldKeys.size(); i-- > 0;) if (heldKeys[i].code == code) { engine.previewOff (heldKeys[i].track, heldKeys[i].note); recordRelease (heldKeys[i]); heldKeys.erase (heldKeys.begin() + (long) i); } }
+    juce::Rectangle<int> filmTrack (int t) const { return { rowNumW + (int) ((float) (t - firstTrack) * colW), headerH, (int) colW, getHeight() - headerH - scrollH }; }
     void testReleaseKeys() { for (auto& h : heldKeys) engine.previewOff (h.track, h.note); heldKeys.clear(); }   // (tests: the keys are never really down)
     bool auditionKey (int code, juce::juce_wchar ch)
     {
@@ -1657,6 +1715,11 @@ public:
             if (nowT - lastDragTickMs >= 45.0) { lastDragTickMs = nowT; dragTick(); }
         }
         pollRightModifiers();
+        if (const int at = orderIndex * 100000 + cursorRow * 100 + cursorTrack; at != spokenAt)   // (nothing happens here unless a screen reader is listening)
+        {
+            spokenAt = at;
+            if (hasKeyboardFocus (true) && ! engine.isPlaying()) if (auto* h = getAccessibilityHandler()) h->notifyAccessibilityEvent (juce::AccessibilityEvent::valueChanged);
+        }
         // Playback ended (stop button or the end of the song): the cursor and the shown pattern stay where the play bar was
         const bool playingNow = engine.isPlaying() && ! engine.isLive();
         if (wasPlaying && ! playingNow && follow && lastPlayFocus >= 0)
@@ -1790,7 +1853,7 @@ private:
     int lastEnsuredTrack = -1;
     bool selActive = false;
     int selR1 = 0, selT1 = 0, selR2 = 0, selT2 = 0;
-    struct HeldNote { int code, track, note; bool fill = false; int row = -1, ord = -1; bool live = false; }; // row / ord: where the note was recorded
+    struct HeldNote { int code, track, note; bool fill = false; int row = -1, ord = -1; bool live = false, pedal = false; }; // row / ord: where the note was recorded
     int fillRow = -1;
     double fillMs = 0.0;
     std::vector<HeldNote> heldKeys, heldMidi; // live notes currently sounding (polyphonic keyjazz)
@@ -2445,6 +2508,9 @@ private:
     // The pixel scale of the cached row and header images (0.3.219): the scale of the screen the window is on, not of the primary screen.
     // With the primary screen at 125 % and the window on a 100 % screen the rows were made at 125 % and shrunk: a line under every row.
     float testScale = 0.0f;
+public:
+    void testImageScale (float s) { testScale = s; rowCache.clear(); headerImg = {}; }   // dev: the films paint the window larger than the screen does
+private:
     float imageScale() const { return testScale > 0.0f ? testScale : juce::jmax (1.0f, juce::Component::getApproximateScaleFactorForComponent (this)); }
 public:
     // test hook (0.3.219): the cached image of one row of a pattern at a forced pixel scale
@@ -2481,7 +2547,7 @@ private:
         mix (k, (juce::uint64) th.cVol.getARGB()); mix (k, (juce::uint64) th.cFx.getARGB()); mix (k, (juce::uint64) th.rowNum.getARGB());
         mix (k, (juce::uint64) th.selection.getARGB()); mix (k, (juce::uint64) th.grid.getARGB()); mix (k, (juce::uint64) th.patDim.getARGB());
         mix (k, (juce::uint64) (cfg.hex ? 1 : 0) | (cfg.fading ? 2 : 0) | (th.dark ? 4 : 0) | (r == playRow ? 8 : 0) | (calm ? 16 : 0));
-        mix (k, (juce::uint64) song.lpb); mix (k, (juce::uint64) rowNumW); mix (k, (juce::uint64) getWidth()); mix (k, (juce::uint64) h);
+        mix (k, (juce::uint64) song.lpb + 64u * (juce::uint64) song.rowsPerBar()); mix (k, (juce::uint64) rowNumW); mix (k, (juce::uint64) getWidth()); mix (k, (juce::uint64) h);
         mix (k, (juce::uint64) firstTrack); mix (k, (juce::uint64) lastT);
         mix (k, (juce::uint64) (colW * 16.0f)); mix (k, (juce::uint64) (cellPad * 16.0f)); mix (k, (juce::uint64) (charW * 16.0f));
         for (int i = 0; i < 6; ++i) mix (k, (juce::uint64) fieldChar[i]);
@@ -2502,6 +2568,7 @@ private:
                        | ((juce::uint64) c.fx << 36) | ((juce::uint64) c.fxVal << 48));
             mix (k, (juce::uint64) (c.prob * 32 + c.cond));
         }
+        if (! p.clips.empty()) { mix (k, (juce::uint64) (song.bpm * 100.0f)); for (const auto& a : p.clips) if (a.row <= r) mix (k, clipHash (a)); }
         const float sc = imageScale();
         const int rcKey = ord * 100000 + r;
         auto& rc = rowCache[rcKey];
@@ -2545,7 +2612,7 @@ private:
     {
         if (r < 0 || r >= p.numRows) return;
         const auto& cfg = Config::get();
-        const bool bar = r % (song.lpb * 4) == 0, beat = r % song.lpb == 0;
+        const bool bar = song.isBarRow (r), beat = song.isBeatRow (r);
         // on a marked (LPB) row the text switches to a dark / light variant when the row colour gets too close to the font colour
         Theme thCopy;
         const Theme* thp = &thIn;
@@ -2597,6 +2664,39 @@ private:
                 g.fillRect (x0, (float) y, colW - 1, (float) h);
             }
             const float tx = x0 + 6 + cellPad;
+            // an audio clip of the track (0.3.264): how loud its sound is here, behind the notes, and its name where it starts
+            const AudioClip* here = nullptr;
+            for (const auto& a : p.clips) if (a.src != nullptr && a.row <= r && a.row < p.numRows && a.track == t && (here == nullptr || a.row > here->row)) here = &a;
+            if (here != nullptr)
+            {
+                const double spr = song.secondsPerRow (*here), at = (r - here->row) * spr, a0 = here->from + at;
+                if (at >= juce::jmin (here->length, here->src->seconds() - here->from)) here = nullptr;
+                else
+                {
+                    const auto tint = onBand ? th.bandText : th.accent2;
+                    g.setColour (tint.withAlpha (here->mute ? 0.15f : 0.7f)); g.fillRect (x0 + 1.0f, (float) y, 3.0f, (float) h);
+                    g.setColour (tint.withAlpha (here->mute ? 0.06f : 0.26f));
+                    const int steps = juce::jmax (1, h / 2);
+                    for (int q = 0; q < steps; ++q)
+                    {
+                        const auto b0 = (size_t) ((a0 + spr * q / steps) * here->src->rate / 256.0), b1 = juce::jmax (b0 + 1, (size_t) ((a0 + spr * (q + 1) / steps) * here->src->rate / 256.0));
+                        float pk = 0.0f;
+                        for (size_t b = b0; b < b1 && b < here->src->peaks.size(); ++b) pk = juce::jmax (pk, here->src->peaks[b]);
+                        const float w = juce::jmin (1.0f, pk * here->gain) * (colW - 8.0f);
+                        g.fillRect (x0 + 4.0f + (colW - 8.0f - w) * 0.5f, (float) y + (float) (h * q) / (float) steps, w, (float) h / (float) steps);
+                    }
+                }
+            }
+            if (here != nullptr && here->row == r && c.isEmpty() && ! (r == cursorRow && t == cursorTrack && ! otherPattern))   // (nothing in the cell: the name of the sound instead of the dots)
+            {
+                g.setFont (uiFont (juce::jmin (12.0f, (float) h * 0.75f), true));
+                g.setColour (onBand ? th.bandText : th.accent2);
+                g.drawText (here->src->name, juce::Rectangle<float> (tx, (float) y, colW - 10.0f - cellPad, (float) h), juce::Justification::centredLeft, true);
+                g.setFont (font);
+                g.setColour (th.grid.withAlpha (band ? 0.0f : 1.0f));
+                g.fillRect (x0 + colW - 1, (float) y, 1.0f, (float) h);
+                continue;
+            }
             const juce::Colour main = onBand ? th.bandText : (bright ? th.patText : th.patText.withAlpha (0.62f));
             const juce::Colour dim = onBand ? th.bandText.withAlpha (0.35f) : th.patDim;
 
@@ -2729,7 +2829,7 @@ private:
     {
         auto* p = pat();
         if (p == nullptr) return;
-        pushUndo (undoStack);
+        pushUndo (undoStack); undoorder::note (this);
         redoStack.clear();
         viewFocus = -1;   // an edit brings the active bar to the cursor (after a click it stayed where it was)
         {

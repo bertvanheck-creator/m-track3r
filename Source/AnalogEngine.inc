@@ -83,6 +83,7 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
             const int a = in.mmSrc[k], b = in.mmVia[k];
             kL1 = kL1 || a == modsys::SrcLfo1 || b == modsys::SrcLfo1; kL2 = kL2 || a == modsys::SrcLfo2 || b == modsys::SrcLfo2;
         }
+    const bool whOn = v.wheel > 0.0f && ! wheelInMatrix (in); const double whInc = kWheelVib / vsr;   // (0.3.266)
     if (kN > 0 && ! v.mmKeyRnd) { v.mmKeyRnd = true; v.mrand = rnd11 (v.rng); }
     const double lfo1Inc = in.lfoRate * kCtl / vsr, lfo2Inc = in.lfo2Rate * kCtl / vsr;
     const float fadeInc = in.lfoFade > 0.0f ? (float) (kCtl / ((double) in.lfoFade * vsr)) : 0.0f;
@@ -184,6 +185,7 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
                     case modsys::SrcVel: return juce::jlimit (0.0f, 1.0f, v.vol);
                     case modsys::SrcKey: return juce::jlimit (-1.0f, 1.0f, (float) (v.note - 60) / 60.0f);
                     case modsys::SrcRand: return v.mrand;
+                    case modsys::SrcWheel: return v.wheel;
                     case modsys::SrcMacro1: case modsys::SrcMacro2: case modsys::SrcMacro3: case modsys::SrcMacro4: return juce::jlimit (0.0f, 1.0f, in.macro[s - modsys::SrcMacro1]);
                     default: return 0.0f;
                 }
@@ -268,7 +270,8 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
             onTick (v);
         }
         if (v.slideRate != 1.0) v.pitchMul *= v.slideRate;
-        const double base = v.step * v.pitchMul * v.arpMul * v.mpeBend * v.fxMul * v.lyMul * octMul;
+        double base = v.step * v.pitchMul * v.arpMul * v.mpeBend * v.fxMul * v.lyMul * octMul;
+        if (whOn) { base *= wheelVibrato (v); v.whPh += whInc; if (v.whPh > 6.283185307179586) v.whPh -= 6.283185307179586; }
 
         // amplifier envelope: analogue-style curves (the attack charges toward 1.3 and is cut at 1, decay and release are exponential)
         switch (v.stage)
@@ -342,7 +345,7 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
         for (int c = 0; c < nCh; ++c)
         {
             float x = *ch[c];
-            if (fdOn) x = fastTanh (x * fdG) * fdN;
+            if (fdOn) x = song.hqSound ? v.shF[c].tanh ((double) x * fdG) * fdN : fastTanh (x * fdG) * fdN;
             float y = x;
             if (fType <= 1) y = S.lad[c].process (lk, x);
             else if (fType < 6)
@@ -367,7 +370,17 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
         if (in.drive > 0.0f || driveModC != 0.0f)
         {
             const float dg = 1.0f + juce::jlimit (0.0f, 1.0f, in.drive + driveModC) * 9.0f, dn = 1.0f / fastTanh (dg);
-            if (in.driveMode == 0) { sL = fastTanh (sL * dg) * dn; sR = fastTanh (sR * dg) * dn; }
+            if (song.hqSound)
+            {
+                float* ch[2] = { &sL, &sR };
+                const float b = fastTanh (0.35f);
+                for (int c = 0; c < 2; ++c)
+                {
+                    const double x = (double) *ch[c] * dg;
+                    *ch[c] = in.driveMode == 0 ? v.shD[c].tanh (x) * dn : in.driveMode == 1 ? v.shD[c].clip (x) : in.driveMode == 2 ? v.shD[c].fold (x * 1.2) : (v.shD[c].tanh (x + 0.35) - b) * dn;
+                }
+            }
+            else if (in.driveMode == 0) { sL = fastTanh (sL * dg) * dn; sR = fastTanh (sR * dg) * dn; }
             else if (in.driveMode == 1) { sL = juce::jlimit (-1.0f, 1.0f, sL * dg); sR = juce::jlimit (-1.0f, 1.0f, sR * dg); }
             else if (in.driveMode == 2) { sL = std::sin (sL * dg * 1.2f); sR = std::sin (sR * dg * 1.2f); }
             else { const float b = fastTanh (0.35f); sL = (fastTanh (sL * dg + 0.35f) - b) * dn; sR = (fastTanh (sR * dg + 0.35f) - b) * dn; }

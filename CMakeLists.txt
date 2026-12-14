@@ -94,7 +94,7 @@ target_link_libraries(TrackerDAW PRIVATE
     juce::juce_video
     juce::juce_recommended_config_flags)
 
-target_include_directories(TrackerDAW PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+target_include_directories(TrackerDAW PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party ${CMAKE_CURRENT_SOURCE_DIR}/third_party/clap/include)   # (clap: the official CLAP headers, MIT licence)
 if(WIN32)
     # ASIO: Steinberg ASIO SDK (GPLv3 / ASIO licence), headers in third_party/ASIOSDK
     target_include_directories(TrackerDAW PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ASIOSDK/common)

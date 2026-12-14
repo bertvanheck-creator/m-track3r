@@ -226,9 +226,7 @@ private:
     static juce::String pct (float v) { const int p = juce::roundToInt (v * 100.0f); return (v > 0.0005f && p == 0 ? juce::String ("<1") : juce::String (p)) + " %"; }
     juce::String label (int t) const
     {
-        int num = 0;
-        for (int k = 0; k <= t && k < song.numTracks; ++k) num += song.tracks[k].joined ? 0 : 1;
-        return juce::String (num).paddedLeft ('0', 2) + " " + song.tracks[t].name;
+        return trackTitle (song, t);
     }
     void timerCallback() override { refresh(); }
 

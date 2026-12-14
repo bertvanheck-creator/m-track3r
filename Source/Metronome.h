@@ -40,6 +40,9 @@ public:
 
     std::atomic<bool> on { false };
     std::atomic<float> volume { 0.5f };
+    // (0.3.266) the preview of the clip editor: an engine of its own next to the song (never part of an export). Null: none.
+    static constexpr int kExtraBlock = 512;
+    void setExtra (Engine* e) { const juce::SpinLock::ScopedLockType sl (extraLock); extra = e; }
     AuditionPlayer audition;   // a generator's part looping on the live output (never part of an export): see Audition.h
 
     void prepareToPlay (int samplesPerBlock, double sampleRate) override { eng.prepareToPlay (samplesPerBlock, sampleRate); }
@@ -61,15 +64,29 @@ public:
             const int at = juce::jlimit (pos, info.numSamples, eng.beatEvt[k].at);
             if (voice.active (sr)) voice.add (l + pos, r ? r + pos : nullptr, at - pos, sr, vol);
             pos = at;
-            if (enabled) voice.start (eng.beatEvt[k].accent);
+            if (enabled || eng.beatEvt[k].count) voice.start (eng.beatEvt[k].accent);
         }
         if (voice.active (sr)) voice.add (l + pos, r ? r + pos : nullptr, info.numSamples - pos, sr, vol);
         audition.add (l, r, info.numSamples);
+        if (const juce::SpinLock::ScopedTryLockType tl (extraLock); tl.isLocked() && extra != nullptr)
+            for (int at = 0; at < info.numSamples; at += kExtraBlock)
+            {
+                const int n = juce::jmin (kExtraBlock, info.numSamples - at);
+                extraBuf.clear();
+                extra->getNextAudioBlock ({ &extraBuf, 0, n });
+                for (int i = 0; i < n; ++i)
+                {
+                    l[at + i] = juce::jlimit (-1.0f, 1.0f, l[at + i] + extraBuf.getSample (0, i));
+                    if (r) r[at + i] = juce::jlimit (-1.0f, 1.0f, r[at + i] + extraBuf.getSample (1, i));
+                }
+            }
         // (a click that is still ringing when the switch is turned off just finishes)
     }
 
 private:
     Engine& eng;
+    Engine* extra = nullptr; juce::SpinLock extraLock;
+    juce::AudioBuffer<float> extraBuf { 2, kExtraBlock };
     ClickVoice voice;
 };
 }

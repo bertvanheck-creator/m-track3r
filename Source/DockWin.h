@@ -43,6 +43,26 @@ public:
     }
 };
 
+// 0.3.264: folds the order / song / instruments panels away, so the view below gets their room (and brings them back)
+class FoldButton : public juce::Button
+{
+public:
+    FoldButton() : juce::Button ("Fold the top panels") { setMouseCursor (juce::MouseCursor::PointingHandCursor); }
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        const auto th = Config::get().theme();
+        const auto r = getLocalBounds().toFloat().reduced (1.0f);
+        if (over || down) { g.setColour (th.text.withAlpha (down ? 0.16f : 0.08f)); g.fillRoundedRectangle (r, 6.0f); }
+        const float s = r.getHeight() * 0.2f, cx = r.getCentreX(), cy = r.getCentreY(), d = Config::get().topHidden ? 1.0f : -1.0f;
+        g.setColour (over ? th.text : th.textDim);
+        for (const float o : { -s * 0.55f, s * 0.55f })
+        {
+            juce::Path p; p.startNewSubPath (cx - s * 1.2f, cy + o - d * s * 0.5f); p.lineTo (cx, cy + o + d * s * 0.5f); p.lineTo (cx + s * 1.2f, cy + o - d * s * 0.5f);
+            g.strokePath (p, juce::PathStrokeType (1.6f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+    }
+};
+
 // What a view's own window holds: a bar with the name of the view and the "Dock in main window" button, the view (not owned) below it.
 class DockFrame : public juce::Component
 {

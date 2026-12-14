@@ -295,7 +295,7 @@ private:
         auto* p = pattern();
         if (p == nullptr) return;
         const int lpb = juce::jmax (1, song.lpb);
-        const int window = perBox.getSelectedId() == 1 ? lpb * 2 : perBox.getSelectedId() == 2 ? lpb * 4 : lpb * 8;
+        const int window = perBox.getSelectedId() == 1 ? lpb * 2 : perBox.getSelectedId() == 2 ? song.rowsPerBar() : song.rowsPerBar() * 2;
         const auto v = detectChords (*p, song.numTracks, window);
         showMarks (v);
         say (v.empty() ? "No clear chords found: the pattern has too few notes." : "Detected " + juce::String ((int) v.size()) + " chords (one per " + perBox.getText() + "). Check them and press Apply chords.");
@@ -306,7 +306,7 @@ private:
         auto* p = pattern();
         if (p == nullptr) return;
         const int lpb = juce::jmax (1, song.lpb);
-        const int len = perBox.getSelectedId() == 1 ? lpb * 2 : perBox.getSelectedId() == 2 ? lpb * 4 : lpb * 8;
+        const int len = perBox.getSelectedId() == 1 ? lpb * 2 : perBox.getSelectedId() == 2 ? song.rowsPerBar() : song.rowsPerBar() * 2;
         static const int scaleIdx[] = { 0, 1, 2, 5 };
         const int sc = scaleIdx[juce::jlimit (0, 3, modeBox.getSelectedId() - 1)];
         const auto& prog = melodyProgressions()[(size_t) juce::jmax (0, progBox.getSelectedId() - 1)];
@@ -354,8 +354,8 @@ private:
     {
         const int lead = song.leaderOf (juce::jlimit (0, song.numTracks - 1, grid.cursorTrack));
         { const juce::ScopedLock sl (song.lock); song.tracks[lead].chordMode = followBox.getSelectedId() - 1; }
-        say (song.tracks[lead].chordMode == 0 ? "Track " + juce::String (lead) + " plays its notes as written."
-                                              : "Track " + juce::String (lead) + " now follows the chords while playing: your notes stay as written, but they are bent to the chord that sounds.");
+        say (song.tracks[lead].chordMode == 0 ? trackTitle (song, lead) + " plays its notes as written."
+                                              : trackTitle (song, lead) + " now follows the chords while playing: your notes stay as written, but they are bent to the chord that sounds.");
     }
 
     void syncFollow()

@@ -14,7 +14,7 @@ constexpr int kMacros = 4;
 constexpr int kCurve = 32;    // points of a drawn curve
 
 enum Src { SrcNone = 0, SrcEnv1, SrcEnv2, SrcEnv3, SrcLfo1, SrcLfo2, SrcLfo3, SrcLfo4, SrcLfo5, SrcFollow, SrcVel, SrcKey, SrcRand,
-           SrcMacro1, SrcMacro2, SrcMacro3, SrcMacro4, SrcCount };
+           SrcMacro1, SrcMacro2, SrcMacro3, SrcMacro4, SrcWheel, SrcCount };   // SrcWheel (0.3.266): the modulation wheel (played live, or the Mod wheel lane of the track)
 enum Dst { DstNone = 0, DstPitch, DstLevel, DstPan, DstCut1, DstReso1, DstCut2, DstReso2, DstDrive, DstWtPos, DstWtWarp, DstGrPos, DstGrSize, DstGrDens,
            DstAdBright, DstAdMorph, DstAdPeak, DstFm, DstPulse, DstOsc2, DstSub, DstNoise, DstLy1, DstLy2, DstLy3, DstLy4, DstLy5,
            DstWtMixB, DstWtPosB, DstCount };   // (0.3.127: the mix and the position of wavetable layer B, added at the end so every saved number keeps its meaning)
@@ -28,7 +28,7 @@ enum LfoShape { ShSine = 0, ShTri, ShSawUp, ShSawDown, ShSquare, ShHold, ShSmoot
 inline const char* srcName (int i)
 {
     static const char* n[SrcCount] = { "None", "Env 1", "Env 2", "Env 3", "LFO 1", "LFO 2", "LFO 3", "LFO 4", "LFO 5", "Follower", "Velocity", "Key", "Random",
-                                       "Macro 1", "Macro 2", "Macro 3", "Macro 4" };
+                                       "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Mod wheel" };
     return n[i < 0 ? 0 : i >= SrcCount ? SrcCount - 1 : i];
 }
 inline const char* dstName (int i)

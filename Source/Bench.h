@@ -74,15 +74,16 @@ inline juce::String runEngineBench()
         log << name << ": " << juce::String (r.ms, 1) << " ms for " << juce::String (r.secs, 0) << " s of audio = " << juce::String (r.secs * 1000.0 / juce::jmax (0.001, r.ms), 1)
             << "x real time; checksum " << juce::String::toHexString ((juce::int64) r.hash) << ", sum " << juce::String (r.sumAbs, 4) << "\n";
     };
-    for (int pass = 0; pass < 2; ++pass)   // the second pass is the one to read (warm caches)
+    for (int pass = 0; pass < 3; ++pass)   // the second pass is the one to read (warm caches)
     {
-        log << "pass " << pass + 1 << "\n";
+        log << "pass " << pass + 1 << (pass == 2 ? " (HQ sound)" : "") << "\n";
         for (int which = 0; which < 4; ++which)
         {
             auto sh = std::make_unique<Song>();
             Song& s = *sh;
             switch (which) { case 0: s.initDemo(); break; case 1: s.initFunkDemo(); break; case 2: s.initHalfPastTwoDemo(); break; default: benchStressSong (s); break; }
             static const char* names[] = { "demo", "funk demo", "half past two", "stress (12 unison synth tracks + 52 silent)" };
+            if (pass == 2) s.hqSound = true;   // (0.3.264: the same songs with the new sound, to see what it costs)
             line (names[which], benchRender (s, 30.0));
         }
     }

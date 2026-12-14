@@ -34,6 +34,15 @@ inline double filterGain (const Coefs& c, double f, double sr)
     return std::abs (((double) c.b0 + (double) c.b1 * z + (double) c.b2 * z2) / (1.0 + (double) c.a1 * z + (double) c.a2 * z2));
 }
 
+// the transistor ladder as a low-pass (Model: Ladder): its feedback for a setting of Reso, and its gain
+inline float ladderK (float reso) { return 3.92f * std::pow (juce::jlimit (0.0f, 1.0f, (reso - 0.5f) / 11.5f), 0.45f); }
+inline double ladderGain (float cutoff, float reso, double f, double sr)
+{
+    const double k = ladderK (reso), w = std::tan (kPi * juce::jmin (f, sr * 0.499) / sr) / std::tan (kPi * juce::jlimit (20.0, sr * 0.45, (double) cutoff) / sr);
+    const Cx s = 1.0 + Cx (0.0, w), s2 = s * s;
+    return std::abs ((1.0 + 0.75 * k) / (s2 * s2 + k));
+}
+
 // Phaser: the coefficient of its all-pass stages when the sweep is at m (-1 .. 1), and the gain of the whole effect at a frequency
 inline double phaserSweepHz (float centre, float depth, double m, double sr) { return juce::jlimit (20.0, sr * 0.45, centre * std::pow (2.0, 2.5 * depth * m)); }
 inline float phaserCoef (double hz, double sr) { const double tn = std::tan (juce::MathConstants<double>::pi * hz / sr); return (float) ((tn - 1.0) / (tn + 1.0)); }
@@ -64,7 +73,13 @@ inline double combGain (double delaySamples, float feedback, float mix, double f
 inline float distortShape (float x, float drive) { const float k = 1.0f + drive * 40.0f; return std::tanh (x * k) / std::tanh (k); }
 
 // Compressor (also each band of the multiband): the change in dB for a level in dB, without the make-up gain
-inline float compReductionDb (float levelDb, float thresh, float ratio) { const float over = levelDb - thresh; return over > 0.0f ? -over * (1.0f - 1.0f / ratio) : 0.0f; }
+// (knee: the width in dB around the threshold over which it goes gradually from doing nothing to the full ratio, 0.3.264)
+inline float compReductionDb (float levelDb, float thresh, float ratio, float knee = 0.0f)
+{
+    const float over = levelDb - thresh;
+    if (knee > 0.0f && std::abs (over) * 2.0f < knee) { const float x = over + knee * 0.5f; return -x * x / (2.0f * knee) * (1.0f - 1.0f / ratio); }
+    return over > 0.0f ? -over * (1.0f - 1.0f / ratio) : 0.0f;
+}
 
 constexpr double kMultiLowHz = 160.0, kMultiHighHz = 2800.0;   // the crossovers of the multiband compressor
 

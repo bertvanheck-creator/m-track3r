@@ -15,6 +15,7 @@ public:
     std::function<bool()> onNeedColumn; // asks the owner for one more note column on this track; true when it was added
 
     // fixedPattern >= 0: the roll belongs to that pattern (a clip of the session view) instead of following the pattern editor
+    void setLeader (int t) { leader = t; repaint(); }   // (0.3.266: its track has another place now)
     PianoRoll (Song& s, Engine& e, TrackerGrid& g, int leaderLane, int fixedPattern = -1) : song (s), engine (e), grid (g), leader (leaderLane), fixedPat (fixedPattern)
     {
         autoBtn.setClickingTogglesState (true);
@@ -168,7 +169,7 @@ public:
             const float x = xOfRow ((float) r);
             if (x > area.getRight()) break;
             if (x < area.getX()) continue;
-            const bool bar = r % juce::jmax (1, song.lpb * 4) == 0, beat = r % juce::jmax (1, song.lpb) == 0;
+            const bool bar = song.isBarRow (r), beat = song.isBeatRow (r);
             g.setColour (bar ? th.rollGrid.brighter (0.7f) : beat ? th.rollGrid.brighter (0.35f) : th.rollGrid.withAlpha (0.6f));
             if (bar || beat || rowW >= 14.0f) g.fillRect (x, area.getY(), 1.0f, area.getHeight());
             if (beat && r < rows)
@@ -516,7 +517,7 @@ private:
               const float x = xOfRow ((float) r);
               if (x > a.getRight()) break;
               if (x < a.getX()) continue;
-              const bool bar = r % juce::jmax (1, song.lpb * 4) == 0, beat = r % juce::jmax (1, song.lpb) == 0;
+              const bool bar = song.isBarRow (r), beat = song.isBeatRow (r);
               if (! (bar || beat)) continue;
               g.setColour (bar ? th.rollGrid.brighter (0.7f) : th.rollGrid.brighter (0.35f));
               g.fillRect (x, a.getY(), 1.0f, a.getHeight());
@@ -994,6 +995,7 @@ public:
     }
 
     int getLeader() const { return roll->getLeader(); }
+    void setLeader (int t) { roll->setLeader (t); }
     int getFixedPattern() const { return roll->getFixedPattern(); }
     PianoRoll* getRoll() { return roll; }
     void closeButtonPressed() override { if (closeFn) closeFn (this); }

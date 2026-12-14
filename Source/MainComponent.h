@@ -37,7 +37,9 @@
 #include "SampleView.h"
 #include "Tempo.h"
 #include "Metronome.h"
+#include "ClipEditor.h"
 #include "Record.h"
+#include "UpdateCheck.h"
 #include "SamplePreview.h"
 #include "TrackerGrid.h"
 #include "Diag.h"
@@ -46,6 +48,7 @@
 #include "LaneView.h"
 #include "SessionView.h"
 #include "DockWin.h"
+#include "A11y.h"
 #include "Groove.h"
 #include "CpuView.h"
 #include "Palette.h"
@@ -77,7 +80,7 @@ public:
         g.setColour (th.textDim); g.setFont (monoFont (9.5f * topFontScale (*this), true));
         g.drawText ("CPU", b.reduced (9.0f, 0.0f).withTrimmedBottom (9.0f).toNearestInt(), juce::Justification::centredLeft);
         g.setColour (shown >= 85 ? th.danger : th.text); g.setFont (monoFont (11.0f * topFontScale (*this), true));
-        g.drawText (juce::String (shown) + "%", b.reduced (9.0f, 0.0f).withTrimmedBottom (9.0f).toNearestInt(), juce::Justification::centredRight);
+        g.drawText (juce::String (juce::jmax (0, shown)) + "%", b.reduced (9.0f, 0.0f).withTrimmedBottom (9.0f).toNearestInt(), juce::Justification::centredRight);
     }
 private:
     float smooth = 0.0f; int shown = -1;
@@ -85,6 +88,7 @@ private:
 
 struct PromoMusic;   // (dev, PromoMaker.inc)
 class MainComponent : public juce::Component,
+                      public juce::DragAndDropContainer,
                       public juce::MenuBarModel,
                       private juce::Timer,
                       private juce::MidiInputCallback,
@@ -116,20 +120,39 @@ private:
     {
         FileNew = 1, FileSaveTemplate, FileOpen, FileSave, FileSaveAs, FileExport, FileExportStems, FileExportMidi, FileImportMidi, FileQuit, FileDemoFunk, FileDemoHouse, FileDemoHalfTwo,
         EditUndo, EditRedo, EditCut, EditCopy, EditPaste, EditClear, EditSelectAll,
-        ModuleConfig, ModuleAddTrack, ModuleRemoveTrack,
+        TrackInsBefore, TrackInsAfter, TrackDup, TrackLeft, TrackRight, TrackDelete,
+        ModuleConfig, ModuleAddTrack, ModuleRemoveTrack, ModHqSound, WinFoldTop, ModRecordTrack,
         PatBeat, PatNew, PatDup, PatClear, PatTranspUp, PatTranspDown, PatOctUp, PatOctDown,
         InstNewSynth, InstLoadSample,
         SampReverse, SampNormalize, SampFadeIn, SampFadeOut, SampCrop, SampDelete,
         SampSilence, SampInvert, SampGainUp, SampGainDown, SampDc, SampMono, SampTrim, SampOctUp, SampOctDown, SampRepeat, SampLoopSel, SampLoopClear,
         WinPattern, WinMixer, WinSample, WinAuto, HelpKeys,
         InstPlugin, InstShowPlugin, InstPluginList, PluginScan, PluginRescan, ModuleShortcuts, HelpEffects, InstChangePlugin, InstTrackMenu, ModulePlugins, ModAddColumn, ModRemoveColumn, ModPianoRoll, ModFxRack, ModNotes, InstRecord, InstRemove, HelpLog, HelpManual, WinLanes, WinColours, InstHardware, InstLibrary, InstLoadMulti, WinSession, InstFatten, InstFattenAll, WinVisuals, FileDemoElectro, FileDemoTrap, FileDemoDeep, WinFloatMixer, WinFloatAuto, WinFloatLanes, WinFloatSession, WinPalette, WinPerformance, PatGroove, FileDemoGlitch, HelpAbout, FileDemoVictory, LastCmd,
-        TrigProbBase = 3000, TrigCondBase = 3100, PatMorph = 3200, EditHistory = 3300, ModMatrixCmd = 3400, PerformCmd = 3500, ResampleCmd = 3600, AnalyserCmd = 3700, EvolveCmd = 3800, ChordsCmd = 3900, LearnCmd = 4000, SongMapCmd = 4100, CoopCmd = 4200, NoteFxCmd = 4300, AudioToNotesCmd = 4500, TuningCmd = 4600, RiffCmd = 4700, FixRhythmBase = 4800, StartupBase = 5000, TemplateDeleteBase = 5200 };
+        TrigProbBase = 3000, TrigCondBase = 3100, PatMorph = 3200, EditHistory = 3300, ModMatrixCmd = 3400, PerformCmd = 3500, ResampleCmd = 3600, AnalyserCmd = 3700, EvolveCmd = 3800, ChordsCmd = 3900, LearnCmd = 4000, SongMapCmd = 4100, CoopCmd = 4200, NoteFxCmd = 4300, AudioToNotesCmd = 4500, TuningCmd = 4600, RiffCmd = 4700, MidiMapCmd = 4790, FixRhythmBase = 4800, StartupBase = 5000, TemplateDeleteBase = 5200, RecentBase = 5300, RecentClear = 5390, HelpVersion = 5391, HelpVersionWeekly = 5392 };
     enum class View { Pattern, Mixer, Auto, Lanes, Session };   // (the sample / synth editor is a floating window of its own since 0.3.120)
 
     void timerCallback() override;
     void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage&) override;
     void onMidiMessage (const juce::MidiMessage&);   // message thread: notes, and MPE / pitch wheel expression
     void applyMpeExpression();
+    // 0.3.266: the sustain pedal, the modulation wheel and the other controllers for what is played live, and the knobs that were learned (MidiLearn.h)
+    void liveControl (const juce::MidiMessage&);
+    void releasePedal();
+    bool midiControl (const juce::MidiMessage&);
+    void applyMidi (const MidiBind&, int value);
+    bool recordControl (int track, int param, float norm);
+    void learnMidi (int track, int param);
+    void forgetMidi (int track, int param);
+    juce::String midiTargetName (int track, int param);
+    juce::String midiLearnState();
+    void showMidiMap();
+    void refreshMidiMoved();
+    struct { bool on = false, plugin = false; int track = 0, param = 0; } midiLearn;
+    std::map<int, int> midiLast;                                      // the last value of every control (channel * 256 + number)
+    std::vector<int> pedalNotes; bool pedalDown = false;              // notes whose key came up while the pedal was down
+    struct MidiGesture { juce::uint32 at = 0; float from = 0.0f; };
+    std::map<std::pair<int, int>, MidiGesture> midiGestures;          // per setting: when it was moved last, and where it stood when the movement began
+    bool midiMoved = false; std::set<int> midiMovedInst;              // what the screen has to show again
     MpeTracker mpe;
 
     void togglePlay();
@@ -149,6 +172,8 @@ private:
     void selectInstrument (int i);
     void loadSampleDialog();
     void recordInto (int inst, bool created);
+    void putTakes (const std::vector<RecTake>& takes, int chosen, int track, int slot, int row, float bpm);
+    void recordOntoTrack (int track, int slot, int row);
     void showNotes();
     void syncNotes();
     void removeInstrument (int row);
@@ -177,6 +202,10 @@ private:
     bool renderForVideo (int fromOrder, std::function<bool (int, int, double)> keep, bool tail, VisExportAudio& out, juce::String& message);   // (the video export of the Visual synth)
     void makePromo (const juce::File& dir);   // dev (0.3.249, PromoMaker.inc): --shot-promo <dir>, a 60 s film of the app
     void makePromoFilm (const juce::File& dir, const juce::File& visuals, std::shared_ptr<PromoMusic> music, std::function<void (const juce::String&)> log);
+    void makeFilm (const juce::File& dir);     // dev (PromoFilm.inc): --shot-film <dir>, the raw material of the fourth film
+    void makeLesson (const juce::File& dir);   // dev (LessonFilm.inc): --shot-lesson <dir>, the raw material of the tutorial film
+    void lessonCutoff (int inst, float norm);
+    std::function<void (double)> lessonTurn; double lessonFrom = 0.0, lessonTo = 1.0;
     void makePlates (const juce::File& dir);   // dev (PromoPlates.inc): --shot-plates <dir>, the raw material of the second film
     std::function<void (VisExportAudio&)> promoAudioHook;
     std::shared_ptr<std::function<void (int)>> promoChain;   // (dev: the chain of exports of the promo's clips of visuals)   // dev (0.3.250): the promo film puts its own music into the sound the Visual synth's export hears
@@ -195,6 +224,18 @@ private:
     juce::File defaultDir (const juce::String& path) const;
     static void rememberDir (juce::String& slot, const juce::File& f); // remembers the folder of a chosen file (samples and songs are kept separately)
     void addTrack (int delta);
+    // 0.3.266: tracks that are moved, inserted, duplicated or deleted (TrackEdit.h), with undo
+    void setTrackCount (int n);
+    void editTracks (const std::vector<int>& from, const juce::String& what, int cursorTo = -1);
+    void trackCommand (int cmd, int track);
+    void addTrackItems (juce::PopupMenu&, int track);
+    void showTrackEditMenu (int track);
+    bool stepTracks (bool redo);
+    void afterTrackEdit (const TrackRemap&, std::vector<std::unique_ptr<juce::AudioPluginInstance>>&, const std::vector<int>& freshFrozen);
+    std::vector<int> beforeTrackEdit (const TrackRemap&);
+    void loadTrackPlugins();
+    std::vector<TrackStep> trackUndo, trackRedo;
+    int trackEpoch = 0;   // counts the changes of the order: a plug-in that was still loading then is loaded again for its new place
 
     // VST3 hosting
     void pluginsChanged();
@@ -261,7 +302,6 @@ private:
     juce::OwnedArray<EffectWindow> fxWindows;   // the editors of the built-in effects: windows that stay open
     bool openEffectWindow (int track, int slot, juce::Rectangle<int> anchor, AutomateFn automate);
     bool effectWindowKey (const juce::KeyPress&);
-    void shiftTracks (int at, int delta);       // a note column was added / removed: the engine and the open effect windows follow
     int bridgeHits = 0; // dev counter
     std::unique_ptr<juce::DialogWindow> recWin, beatWin, coloursWin;
     void showBeatGenerator();
@@ -276,7 +316,7 @@ private:
     void showSlicer (int inst);
     std::unique_ptr<juce::DialogWindow> modWin;
     void showModMatrix();
-    std::unique_ptr<juce::DialogWindow> perfWin, resampleWin, analyserWin, evolveWin, chordWin, learnWin, songMapWin, coopWin, notesWin, noteFxWin, tuningWin, riffWin, audioNotesWin;
+    std::unique_ptr<juce::DialogWindow> midiWin, perfWin, resampleWin, analyserWin, evolveWin, chordWin, learnWin, songMapWin, coopWin, notesWin, noteFxWin, tuningWin, riffWin, audioNotesWin;
     void showNoteFx();
     void showTuning();
     void showRiffs();
@@ -342,10 +382,21 @@ private:
     juce::String runRollSelectTests();    // (--test-features)
     juce::String runSecurityTests();      // (--test-features, --test-security; 0.3.262)
     AutomationView autoView { song, grid, engine };
+    std::unique_ptr<ClipEditor> clipEditor;    // the sample editor on the sound of an audio clip (made when it is first opened)
+    void editClipSound();
+    juce::String workTests();
+    void workShots (const juce::File&);
+    void dragOperationStarted (const juce::DragAndDropTarget::SourceDetails&) override;
+    void dragOperationEnded (const juce::DragAndDropTarget::SourceDetails&) override;
+    int viewBeforeDrag = -1;
     LaneView laneView { song, engine, grid };   // the song from left to right, one lane per track
     SessionView sessionView { song, engine, grid };   // clips and scenes, launched live
     // 0.3.220: the Mixer, Automation, Lanes and Session views in windows of their own (slot 0-3; null = docked in the main window)
     std::array<std::unique_ptr<DockWindow>, 4> docks;   // (declared after the views they show, so the windows are gone first)
+    double lastA11y = 0.0;
+    juce::Component::SafePointer<juce::DialogWindow> configDlg;
+    FoldButton foldBtn;       // 0.3.264: folds the panels above the view away
+    void foldTop (bool hide) { Config::get().topHidden = hide; Config::get().save(); resized(); repaint(); menuItemsChanged(); }
     UndockButton undockBtn;   // at the right end of the view tabs: the view that is showing goes into its own window
     struct TabRightClick : public juce::MouseListener
     {
@@ -364,6 +415,7 @@ public:
     void redockView (View v, bool show = true);    // back into the main window (and shown there)
 private:
     bool viewShown (View v) const { return view == v || isFloating (v); }
+    void undoAnywhere (bool redo);
     View editTarget() const;   // the view that Undo / Copy / ... act on: the one in the active window
     void syncTabs();
     void restoreDocks();
@@ -414,6 +466,10 @@ private:
     void mouseUp (const juce::MouseEvent&) override;
     juce::Rectangle<int> topCard, orderCard, centerCard, instCard, viewCard, tabStrip, posRect;
     juce::File currentFile;
+    void addRecent (const juce::File& f, bool evenInTest = false);   // (0.3.266) the list of File > Open recent
+    void openRecent (int index);
+    void askVersion (bool byUser);   // is there a newer version? byUser: also says so when there is none
+    std::unique_ptr<UpdateCheck> versionCheck;
     std::unique_ptr<juce::FileChooser> chooser;
     SampleIndex sampleIndex;                        // the indexed sample library (scans in the background, cache file in the app data folder)
     std::unique_ptr<SamplePreview> samplePreview;   // declared after deviceManager: destroyed first

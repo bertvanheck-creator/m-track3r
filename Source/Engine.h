@@ -1,6 +1,8 @@
 #pragma once
 #include "Effects.h"
+#include "ClipStretch.h"
 #include "TrackEq.h"
+#include "TrackEdit.h"
 #include "SynthTables.h"
 #include "Loudness.h"
 #include "HardwareMidi.h"
@@ -27,6 +29,7 @@ public:
     void getNextAudioBlock (const juce::AudioSourceChannelInfo&) override;
 
     void play (int fromOrder, int fromRow);
+    void clipsEdited() { clipsDirty = true; }   // audio clips were added, moved, changed or wiped: what plays now follows at the next row
     void stop();
     // Live mode (performance grid): plays one pattern in a loop; liveQueued switches to another pattern at the quantise point.
     void playLive (int pattern);
@@ -57,6 +60,11 @@ public:
     // The loop brace of the lane view: while playing the song, slots loopFrom..loopTo (order list positions) repeat. -1 = no loop.
     std::atomic<int> loopFrom { -1 }, loopTo { -1 };
     bool isPlaying() const { return playing.load(); }
+    // (0.3.266) The metronome counts `bars` bars in the tempo of that place, then the song starts there - to the sample. Nothing of the song moves or sounds before.
+    void playCounted (int order, int row, int bars);
+    bool isCounting() const { return counting.load(); }
+    std::atomic<int> muteClips { -1 };   // a track that is being recorded: its own audio clips keep quiet
+    std::vector<juce::int64> roundStarts() const { std::vector<juce::int64> v; for (int i = 0; i < roundN.load(); ++i) v.push_back (roundAt[(size_t) i]); return v; }   // where (samples played) the repeating pattern began again
     // A plug-in that threw an error while making sound: counted here (the app used to crash), the name of the last one kept.
     std::atomic<int> pluginFaults { 0 };
     int pdcLatency() const { return pdcMaxLat.load(); }              // samples the song is late at the output because of plug-in latencies
@@ -75,10 +83,15 @@ public:
             const auto s1 = posSeq.load();
             if (s1 & 1u) continue;
             pp.order = posOrder.load(); pp.row = posRow.load(); pp.frac = pubFrac.load(); pp.ms = pubBlockMs.load(); pp.rowMs = pubRowMs.load(); pp.ending = posEnding.load();
-            if (s1 == posSeq.load()) return pp.ms > 0.0;
+            if (s1 == posSeq.load())
+            {
+                if (filmClock && pp.ms > 0.0) pp.ms = juce::Time::getMillisecondCounterHiRes();
+                return pp.ms > 0.0;
+            }
         }
         return false;
     }
+    bool filmClock = false;   // dev (PromoFilm.inc): the pictures are not painted in real time, the position is the one of the last block
     double getPlayedSeconds() const { return playedSamples.load() / sr; }
     juce::int64 getVoicesStarted() const { return voicesStarted; }   // (tests) how many voices the song has started since the Engine was made
     double liveTempo() const { return tempoNow(); }   // the tempo as it plays: the song's BPM, moved by a tempo lane / modulation on the master (0.3.183)
@@ -102,6 +115,11 @@ public:
     bool previewMpeOff (int track, int note);   // the synth that plays this held keyboard note has MPE switched off
     void previewMidi (int track, int note, const juce::MidiMessage&);   // to the plug-in playing that live note
     void previewMidiAll (const juce::MidiMessage&);                      // to every plug-in with a live note (master channel messages)
+    // 0.3.266: the modulation wheel (0..1) of the notes that are played live, and any controller / channel pressure (status 0xB0 / 0xD0) for the plug-in or the hardware instrument
+    // that plays on the track and for the ones that sound live
+    void setLiveWheel (float v) { liveWheel = juce::jlimit (0.0f, 1.0f, v); }
+    void liveController (int track, int inst, int status, int num, int value);
+    float testWheel (int track) const { return effWheel[track]; }
     // The next live notes of plug-in instruments go out on this MIDI channel (1-16; 0 = the track's own channel). With an MPE zone the plug-in is told about
     // the zone (MPE Configuration Message) before its first note.
     struct MpeOut { int channel = 0; bool upper = false; int members = 15, bendRange = 48, masterRange = 2; } mpeOut;
@@ -111,6 +129,9 @@ public:
     void setInstrumentPlugin (int inst, std::unique_ptr<juce::AudioPluginInstance> p);
     void removeInstrumentSlot (int inst);  // the instrument list lost entry `inst`: hosted plug-ins of the later ones move down, live notes stop
     void shiftTracks (int at, int delta); // keeps hosted track effects with their track when a note column is added / removed
+    // 0.3.266: the tracks were put in another order (TrackEdit.h; call under song.lock, after the song): notes, plug-ins and the session clips go with their track and the
+    // song plays on. The plug-ins of the tracks that went are handed back: destroy them outside the lock.
+    void remapTracks (const TrackRemap&, std::vector<std::unique_ptr<juce::AudioPluginInstance>>& gone);
     void setFxPlugin (int track, int slot, std::unique_ptr<juce::AudioPluginInstance> p);
     void moveFxPlugin (int fromTrack, int fromSlot, int toTrack, int toSlot);   // the instance of a hosted effect goes with its effect (Song::moveEffect); call with song.lock held
     juce::AudioPluginInstance* getInstrumentPlugin (int inst) const;
@@ -258,7 +279,7 @@ public:
     // Where the beats of the block just rendered start (offset in the block, and whether it is the first beat of a bar). Only positions: the engine
     // never makes the metronome sound. The live output (Metronome.h) reads them right after getNextAudioBlock and adds the click to the device
     // buffer, so nothing that renders through an Engine of its own (export, bounce, freeze) can contain a click.
-    struct BeatEvt { int at = 0; bool accent = false; };
+    struct BeatEvt { int at = 0; bool accent = false, count = false; };   // count: of a count-in, heard also when the metronome is off
     static constexpr int kMaxBeatEvt = 64;
     BeatEvt beatEvt[kMaxBeatEvt];
     int nBeatEvt = 0;
@@ -267,6 +288,18 @@ public:
     std::atomic<bool> endOnWrap { true }; // stop (instead of looping) after the last row of the last pattern; the last row plays out first
     std::atomic<bool> songEnding { false }; // the last row is sounding, playback stops when it is over
     std::atomic<bool> softClip { false };
+    std::atomic<int> outMode { 0 };       // the last stage of songs with the new sound (0.3.264): 0 a true-peak limiter, 1 soft clipping, 2 hard clipping
+    float limiterReduction() const { return outLim.reduction.load (std::memory_order_relaxed); }   // dB the output limiter takes off now
+    void setLive (bool b)                 // this engine plays for the user now (it does not render a file): long calculations go to another thread
+    {
+        for (auto& t : fxProc) for (auto& p : t) p.setLive (b);
+        for (auto& p : masterProc) p.setLive (b);
+        for (auto& r : rackProc) for (auto& p : r) p.setLive (b);
+    }
+    void rebusInstrument (int inst);      // its extra outputs were switched on or off
+    void rebusFx (int track, int slot);   // its side chain was chosen or taken away
+    juce::int64 samplesPlayed() const { return playedSamples.load(); }
+    static constexpr int kExtraOuts = 15;
     std::atomic<bool> dcFilter { true }; // master output: remove any DC offset (5 Hz high-pass), e.g. from synths, plug-ins or off-centre samples
 
     // what the panel of a Halftime effect draws (track -1 = master, or the address of an FX rack)
@@ -316,6 +349,8 @@ private:
         // tick effects (FastTracker commands, see FxCmd.h): the command of the row the voice is in, and what it moves
         int tickLen = 0, tickLeft = 0, tickIdx = 0, retrigTicks = 0;
         NoteCmd tc;                              // the command of this row
+        hq::Shaper shF[2], shD[2], shW[2];       // (0.3.264) the filter drive, the drive and the warmth of the new sound
+        bool wrapped = false, smpWrapped = false;   // the loop of the sample has gone round
         double fxMul = 1.0;                      // pitch factor of the vibrato / glissando (changes every tick)
         double portaTarget = 0.0;                // tone portamento: the pitch it slides to (octaves from the note, as the pitch factor)
         bool portaOn = false;
@@ -333,6 +368,7 @@ private:
     float mmKey[16] {};   // 0.3.258: per row of the matrix that moves a setting by its key: what the row adds now (source x amount; read by renderVoice)
     bool mmKeyRnd = false;   // (the analog engine: the random value of the note is drawn)
     float o1Prev = 0.0f, o2Prev = 0.0f;   // FM between the oscillators (0.3.126): the last output of oscillator 1 and 2
+    float wheel = 0.0f; double whPh = 0.0;   // the modulation wheel (0.3.266): its smoothed value, the phase of its vibrato
     double mpeBend = 1.0; float mpeFilt = 0.0f, mpeAmp = 1.0f;   // live expression (MPE controller, pitch wheel): pitch factor, filter offset in octaves, volume factor
         // synth state
         double uph[16] {}, ph2 = 0.0, phSub = 0.0, lfoPh = 0.0;
@@ -414,6 +450,7 @@ private:
         return sr * tickSec * ticksNow();
     }
     double bpmNow() const { return fxTicks == 0 && fxTickSec <= 0.0 ? tempoNow() : 60.0 * sr / (samplesPerRow() * juce::jmax (1, song.lpb)); }
+    double clipTempo() const { return playing.load() && rowSpr > 0.0 && rowSpr != samplesPerRow() ? 60.0 * sr / (rowSpr * juce::jmax (1, song.lpb)) : bpmNow(); }   // the tempo the current stretch of the row is counted with (a clip has to move exactly as the rows do)
     float effTempo = 0.0f;     // tempo from the master's tempo lane / modulation (0: none, the song's BPM); set by computeEffective
     double rowSpr = 0.0;       // the row length (samples) the rest of the current row was counted with (a tempo change inside the row rescales it)
     int tickLenNow() const { return juce::jmax (1, (int) (samplesPerRow() / ticksNow())); }
@@ -491,12 +528,15 @@ private:
     void applyMods();
     void renderSidechains (int n);
     void applyPluginParam (int track, int param, float norm);
-    void preparePlugin (juce::AudioPluginInstance&);
+    void preparePlugin (juce::AudioPluginInstance&, bool side, bool multi);
     void startPluginNote (int track, int inst, int note, float vol);
     void releasePreviewPlugins (int track, int note, bool anyNote);
     void previewOffLocked (int track, int note);
     void startPluginPreview (int track, int inst, int note, float vol);
-    void runPlugin (juce::AudioPluginInstance&, float* l, float* r, int n, juce::MidiBuffer& midi, bool effect);
+    // extraFrom: where the extra outputs go (-1: they are off, -2: into the main output, else the track whose followers get them)
+    void runPlugin (juce::AudioPluginInstance&, float* l, float* r, int n, juce::MidiBuffer& midi, bool effect, const float* sideL = nullptr, const float* sideR = nullptr, int extraFrom = -1);
+    bool wantsOuts (int inst) const;
+    void prepareAllPlugins();
 
     // ext.Hardware
     HardwareMidi* hw = nullptr;
@@ -531,6 +571,8 @@ private:
     std::atomic<int> posOrder { 0 }, posRow { 0 };
     std::atomic<double> pubFrac { 0.0 }, pubBlockMs { 0.0 }, pubRowMs { 500.0 };
     std::atomic<juce::int64> playedSamples { 0 };
+    std::atomic<bool> counting { false }; int countOrder = 0, countRow = 0, countLeft = 0, countPer = 4; double countTo = 0.0, countLen = 0.0;
+    std::array<juce::int64, 256> roundAt {}; std::atomic<int> roundN { 0 }; juce::int64 roundSeen = 0;
     std::atomic<float> levels[kMaxTracks][2] {};
     // 0.3.221: the time each track took in this block (audio thread; high-resolution ticks), then the shares the UI reads
     struct CpuScope
@@ -570,6 +612,27 @@ private:
     int pdcPos[kMaxTracks] {}, pdcHold[kMaxTracks] {}, pdcSize[kMaxTracks] {};
     std::atomic<int> pdcLatT[kMaxTracks] {};
     std::atomic<int> pdcMaxLat { 0 };
+    // 0.3.264
+    struct LineDelay { std::vector<float> buf[2]; int size = 0, pos = 0; void run (float* l, float* r, int n, int wait); };
+    LineDelay mixDelay, rackDelay[kMaxRacks];
+    hq::TruePeakLimiter outLim; bool limOn = false;
+    hq::Shaper outSh[2];
+    std::vector<float> sideBuf[kMaxTracks][2];   // what the side chains listen to: the tracks before their effects
+    int extraLat[kMaxTracks] {};                 // the latency of the plug-in whose extra output plays into a lane
+    struct ClipVoice { AudioClip clip; bool on = false; int lane = 0; double at = 0.0; float fade = 1.0f, in = 1.0f; int pat = -1;
+        float cross = 0.0f; bool straight = false; ClipStretch st; };   // cross: above 0 it fades out under the next clip, this much per sample; straight: a crossfade of a sound with itself
+    void resyncClips();           // (0.3.266) the clips were edited while the song plays: what sounds follows
+    struct NoteFrom { int pat = -1, row = 0, note = 0; };   // (0.3.266) the cell that started the note of a track: when it is wiped the note is let go
+    NoteFrom noteFrom[kMaxTracks];
+    void wipedNote (int t);
+    std::array<ClipVoice, 64> clipVoice;
+    bool clipChase = false;
+    std::atomic<bool> clipsDirty { false };
+    void startClip (const AudioClip&, double at, int pat);
+    void endClip (ClipVoice& c) const { if (! c.on) return; if (c.cross > 0.0f) c.cross = juce::jmax (c.cross, (float) (1.0 / (0.006 * sr))); else if (c.fade >= 1.0f) c.fade = 0.9999f; }   // a short fade out
+    void chaseClips (bool resync = false);
+    template <class Fader, class Meter> void renderClips (int n, Fader& routeFader, Meter& sendMeter);
+    bool hasInput[kMaxTracks] {};                // lanes something was rendered into in this chunk
     // The effects inside the synth (0.3.126): the voices of an instrument that has effects go into a bus of their track, the chain of the instrument that played
     // last on the track runs over the bus, and the result joins the lane. Made when a track first needs it; it ends again once it has rung out.
     struct SynFx
@@ -614,6 +677,11 @@ private:
     void frozenTrigger (int leader, int pat, int row, int col, int note, int inst, bool& faded);
     void renderFrozen (int n);
     float effMpe[kMaxTracks][3] {};      // recorded MPE expression of the sounding pattern per track: bend (st), pressure, slide (-1..1)
+    std::atomic<float> liveWheel { 0.0f };
+    float effWheel[kMaxTracks] {}; bool wheelOn = false;   // the Mod wheel lanes of now (by the first lane of the track)
+    int wheelSent[kMaxTracks] {};                         // what the plug-in / hardware of the track got last (CC 1)
+    std::vector<std::array<int, 3>> pedalsDown;           // plug-ins (instrument, channel, controller) that were told a pedal is down: they hear it when it comes up
+    void sendWheels();
     unsigned char effMpeOn[kMaxTracks] {};   // which of them have a lane (bit 0 bend, 1 pressure, 2 slide)
     float effVol[kMaxTracks] {}, effPan[kMaxTracks] {}, lastGL[kMaxTracks] {}, lastGR[kMaxTracks] {};
     float lastRouteGain[kMaxTracks] {};   // the fader of a routed track at the end of the last chunk (it is ramped like the others); -1 = none yet

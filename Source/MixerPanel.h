@@ -1,4 +1,5 @@
 #pragma once
+#include "MidiLearn.h"
 #include "Engine.h"
 #include "FxUi.h"
 #include "Look.h"
@@ -125,6 +126,10 @@ public:
         name.setFont (uiFont (13.0f, true));
         name.onTextChange = [this] { edit ([&] { song.tracks[track].name = name.getText(); }); };
         addAndMakeVisible (name);
+        vol.onMenu = [this] { midilearn::menu (vol, "Level of " + trackTitle (song, track), track, 0, true); };
+        pan.onMenu = [this] { midilearn::menu (pan, "Pan of " + trackTitle (song, track), track, 1, true); };
+        on.onMenu = [this] { midilearn::menu (on, "Mute " + trackTitle (song, track), track, kLearnMute, false); };
+        solo.onMenu = [this] { midilearn::menu (solo, "Solo " + trackTitle (song, track), track, kLearnSolo, false); };
 
         on.setButtonText ("Mute");
         on.setClickingTogglesState (true);
@@ -139,6 +144,7 @@ public:
         solo.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
         solo.onClick = [this] { edit ([&] { song.tracks[track].solo = solo.getToggleState(); }); repaint(); };
 
+        vol.setTitle ("Level of " + trackTitle (song, track)); pan.setTitle ("Pan of " + trackTitle (song, track));
         vol.setSliderStyle (juce::Slider::LinearVertical);
         vol.setRange (0.0, 1.5, 0.001);
         vol.setSkewFactorFromMidPoint (0.6);
@@ -286,8 +292,8 @@ private:
     Engine& engine;
     int track;
     juce::Label name;
-    juce::TextButton on, solo, dc;
-    juce::Slider vol, pan;
+    LearnButton on, solo; juce::TextButton dc;
+    LearnSlider vol, pan;
     FxRack rack;
     PeakHold peak[2], ghostPeak[2];
     Place place;
@@ -306,6 +312,8 @@ public:
         viewport.setViewedComponent (&holder, false);
         viewport.setScrollBarsShown (true, true);
 
+        masterVol.onMenu = [this] { midilearn::menu (masterVol, "Master level", -1, 0, true); };
+        masterVol.setTitle ("Master level");
         masterVol.setSliderStyle (juce::Slider::LinearVertical);
         masterVol.setRange (0.0, 1.5, 0.001);
         masterVol.setSkewFactorFromMidPoint (0.6);
@@ -576,7 +584,7 @@ private:
     std::vector<std::vector<int>> shownGroups;
     std::vector<int> shownKey;
     std::vector<std::unique_ptr<MixerStrip>> strips;
-    juce::Slider masterVol;
+    LearnSlider masterVol;
     juce::TextButton visualsBtn;
     FxRack masterRack;
     int stripW = 100, masterW = 116, masterX = 0;

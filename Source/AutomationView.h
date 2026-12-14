@@ -101,11 +101,11 @@ public:
 
         // time grid: one line per row group
         g.setFont (11.0f);
-        const int step = song.lpb;
-        for (int r = 0; r <= p->numRows; r += step)
+        for (int r = 0; r <= p->numRows; ++r)
         {
+            if (! song.isBeatRow (r)) continue;
             const float x = xOf (r, *p);
-            const bool bar = r % (song.lpb * 4) == 0;
+            const bool bar = song.isBarRow (r);
             g.setColour (bar ? th.patDim.brighter (0.4f) : th.patDim);
             g.drawVerticalLine ((int) x, area.getY(), area.getBottom());
             if (bar)
@@ -453,6 +453,7 @@ public:
         learnBtn.setTooltip ("Then touch a control in a plug-in window to automate that parameter");
         addAndMakeVisible (learnBtn);
         targetCombo.onChange = [this] { rebuildParams(); };
+        targetCombo.setTitle ("What the curve moves");
         addAndMakeVisible (targetCombo);
         paramList.setModel (this);
         paramList.setRowHeight (26);
@@ -480,7 +481,7 @@ public:
     void refresh()
     {
         pruneShown();
-        const int keep = targetCombo.getSelectedId();
+        const int keep = wantId > 0 ? std::exchange (wantId, 0) : targetCombo.getSelectedId();
         targetCombo.clear (juce::dontSendNotification);
         targetCombo.addItem ("Master", 1);
         for (int t = 0; t < song.numTracks; ++t)
@@ -494,6 +495,13 @@ public:
     }
 
     // Used by the mixer's "A" buttons: jump to a parameter and make sure it has an envelope.
+    void tracksMoved (const TrackRemap& r)
+    {
+        const int id = targetCombo.getSelectedId(), t = id - 2;   // (1 = master, then the tracks, then the instruments)
+        if (t >= 0) { const int to = t < r.oldN ? r.place (t) : t - r.oldN + r.newN; wantId = to == TrackRemap::kLost ? 1 : to + 2; }
+        if (canvas.track >= 0) { const int to = r.place (canvas.track); if (to == TrackRemap::kLost) { canvas.track = -1; canvas.hasTarget = false; } else canvas.track = to; }
+        refresh();
+    }
     void showParam (int track, int param, float initNorm = -1.0f)
     {
         auto* p = grid.pat();
@@ -622,7 +630,7 @@ private:
         }
         else
         {
-            for (int param = 0; param < 2 + kNumFxSlots * kMaxFxParams; ++param) consider (t, param);
+            for (int param = 0; param < 2 + kNumFxSlots * kMaxFxParams; ++param) { consider (t, param); if (param == 1) consider (t, kWheelLane); }
             for (int slot = 0; slot < kNumFxSlots; ++slot) addPlugin (engine.getFxPlugin (t, slot), t, slot);
             if (t >= 0) for (int col = 0; col < song.columnsOf (t); ++col) for (int kind = 0; kind < 3; ++kind) consider (t, mpeLaneParam (col, kind));   // recorded MPE expression
         }
@@ -674,5 +682,6 @@ private:
     juce::Label help;
     std::vector<Entry> entries;
     bool updating = false;
+    int wantId = 0;
 };
 } // namespace tk

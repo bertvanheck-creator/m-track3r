@@ -963,7 +963,7 @@ void MainComponent::makePromoFilm (const juce::File& dir, const juce::File& vjFi
             {
                 const float a = 1.0f - ease ((float) (t - (length - 1.2)) / 1.2f);
                 wordmark (g, { (float) W * 0.5f, (float) H * 0.5f - 90.0f }, 150.0f, accent, up * 1.6f, a, 1.0f + 0.04f * kick);
-                const char* lines[] = { "WRITE IT.", "SOUND IT.", "SEE IT." };
+                const char* lines[] = { "WRITE IT.", "HEAR IT.", "SEE IT." };
                 for (int i = 0; i < 3; ++i)
                     slam (g, lines[i], { (float) W * 0.5f + ((float) i - 1.0f) * 330.0f, (float) H * 0.5f + 60.0f }, 54.0f, accent, up - 0.4f - (float) i * (float) beat, a, beatPulse);
                 g.setFont (font (26.0f, false).withExtraKerningFactor (0.08f));

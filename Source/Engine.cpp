@@ -69,21 +69,19 @@ void Engine::prepareToPlay (int samplesPerBlock, double sampleRate)
     {
         const juce::ScopedLock sl (song.lock);
         pluginBuf.setSize (kPluginChans, maxBlock, false, true, false);
-        auto prep = [this] (std::unique_ptr<juce::AudioPluginInstance>& p) { if (p) preparePlugin (*p); };
-        for (auto& p : instPlugin) prep (p);
-        for (auto& t : fxPlugin) for (auto& p : t) prep (p);
-        for (auto& p : masterPlugin) prep (p);
-        for (auto& r : rackPlugin) for (auto& p : r) prep (p);
+        prepareAllPlugins();
     }
     for (auto& v : hwIn) v.assign ((size_t) maxBlock, 0.0f);
     for (auto& v : lyTmp) v.assign ((size_t) maxBlock, 0.0f);
+    outLim.prepare (sampleRate); limOn = false;
+    (void) hq::sincTable();   // (built here, not on the audio thread)
     synMix.assign ((size_t) maxBlock, 0.0f);
     layerDefaultSound (0);   // (builds the default sounds of the layers here, not on the audio thread)
     mixL.assign ((size_t) maxBlock, 0.0f);
     mixR.assign ((size_t) maxBlock, 0.0f);
     for (int t = 0; t < kMaxTracks; ++t)
     {
-        for (int c = 0; c < 2; ++c) { trk[t][c].assign ((size_t) maxBlock, 0.0f); frz[t][c].assign ((size_t) maxBlock, 0.0f); rtSum[t][c].assign ((size_t) maxBlock, 0.0f); }
+        for (int c = 0; c < 2; ++c) { trk[t][c].assign ((size_t) maxBlock, 0.0f); frz[t][c].assign ((size_t) maxBlock, 0.0f); rtSum[t][c].assign ((size_t) maxBlock, 0.0f); sideBuf[t][c].assign ((size_t) maxBlock, 0.0f); }
         routedLv[t][0] = 0.0f; routedLv[t][1] = 0.0f;
         for (auto& f : fxProc[t]) { f.prepare (sampleRate); f.setType (0); }
         lastGL[t] = lastGR[t] = lastRouteGain[t] = -1.0f;
@@ -106,11 +104,15 @@ void Engine::prepareToPlay (int samplesPerBlock, double sampleRate)
 void Engine::play (int fromOrder, int fromRow)
 {
     const juce::ScopedLock sl (song.lock);
+    counting = false; roundN = 0; roundSeen = 0;
     liveMode = false; liveQueued = -1; sessionMode = false;
     orderPos = juce::jmax (0, fromOrder);
     row = juce::jmax (0, fromRow);
     samplesToRow = 0.0; rowSpr = 0.0;
     playedSamples = 0;
+    for (auto& c : clipVoice) c.on = false;
+    for (auto& nf : noteFrom) nf.pat = -1;
+    clipChase = true;
     loud.requestReset();
     ppqPos = (double) row / (double) juce::jmax (1, song.lpb);
     transportSamples = 0;
@@ -128,6 +130,21 @@ void Engine::play (int fromOrder, int fromRow)
     hwNextTick = (juce::int64) std::ceil (ppqPos * 24.0 - 1.0e-9);
     hwTransport (row > 0 ? 0xFB : 0xFA);
     playing = true;
+}
+
+static float evalLane (const AutoLane& lane, float pos);
+void Engine::playCounted (int fromOrder, int fromRow, int bars)
+{
+    const juce::ScopedLock sl (song.lock);
+    if (playing.load()) stop();
+    if (bars <= 0 || song.order.empty()) { play (fromOrder, fromRow); return; }
+    countOrder = juce::jlimit (0, (int) song.order.size() - 1, fromOrder); countRow = juce::jmax (0, fromRow);
+    double bpm = song.bpm;   // the tempo of that place: of a tempo lane, when there is one
+    for (const auto& l : song.patterns[(size_t) juce::jlimit (0, (int) song.patterns.size() - 1, song.order[(size_t) countOrder])].lanes)
+        if (l.track == -1 && l.param == kTempoParam && ! l.points.empty()) bpm = normToValue (tempoDef (song.bpm), evalLane (l, (float) countRow));
+    countPer = juce::jmax (1, song.rowsPerBar() / juce::jmax (1, song.rowsPerClick())); countLeft = bars * countPer;
+    countLen = sr * 60.0 / (juce::jmax (1.0, bpm) * juce::jmax (1, song.lpb)) * song.rowsPerClick(); countTo = 0.0;
+    counting = true;
 }
 
 void Engine::playLive (int pattern)
@@ -225,8 +242,9 @@ int Engine::patternAt() const
 void Engine::stop()
 {
     const juce::ScopedLock sl (song.lock);
-    playing = false;
+    playing = false; counting = false;
     curPat = -1;
+    for (auto& c : clipVoice) endClip (c);
     if (sessionMode.load()) sessEndRow = sessGlobalRow.load();
     sessionMode = false; sessReset();
     for (auto& tv : fzv) for (auto& v : tv) if (v.on) v.fading = true;   // frozen slices stop with the transport (they only ring out when the song ends by itself)
@@ -297,6 +315,53 @@ void Engine::previewMidiAll (const juce::MidiMessage& m)
     bool done[kMaxInstruments] {};
     for (auto& pn : previewNotes)
         if (pn.inst >= 0 && ! done[pn.inst]) { done[pn.inst] = true; instMidi[(size_t) pn.inst].addEvent (m, 0); }
+}
+
+void Engine::liveController (int track, int inst, int status, int num, int value)
+{
+    const juce::ScopedLock sl (song.lock);
+    if (track < 0 || track >= kMaxTracks) return;
+    const int own = (song.leaderOf (juce::jmin (track, song.numTracks - 1)) % 16) + 1;
+    auto msg = [&] (int chan) { return status == 0xD0 ? juce::MidiMessage::channelPressureChange (chan, value) : juce::MidiMessage::controllerEvent (chan, num, value); };
+    const bool pedal = status == 0xB0 && num >= 64 && num <= 69;
+    std::vector<std::pair<int, int>> done;
+    auto plug = [&] (int i, int chan)
+    {
+        if (i < 0 || i >= kMaxInstruments || instPlugin[i] == nullptr || std::find (done.begin(), done.end(), std::make_pair (i, chan)) != done.end()) return;
+        done.push_back ({ i, chan }); instMidi[(size_t) i].addEvent (msg (chan), 0);
+        if (pedal && value >= 64 && pedalsDown.size() < 64) { const std::array<int, 3> k { i, chan, num }; if (std::find (pedalsDown.begin(), pedalsDown.end(), k) == pedalsDown.end()) pedalsDown.push_back (k); }
+    };
+    plug (inst, own);
+    for (auto& pn : previewNotes) if (pn.inst >= 0) plug (pn.inst, pn.chan);
+    if (pedal && value < 64)   // the pedal comes up: also for the plug-ins that were played when it went down
+        for (size_t k = pedalsDown.size(); k-- > 0;) if (pedalsDown[k][2] == num) { plug (pedalsDown[k][0], pedalsDown[k][1]); pedalsDown.erase (pedalsDown.begin() + (long long) k); }
+    if (hw == nullptr || status != 0xB0) return;
+    std::vector<std::pair<int, int>> sent;
+    auto hard = [&] (int i, int chan)
+    {
+        if (i < 0 || i >= (int) song.instruments.size() || song.instruments[(size_t) i].type != Instrument::Hardware || song.instruments[(size_t) i].hwPort.isEmpty()) return;
+        if (std::find (sent.begin(), sent.end(), std::make_pair (i, chan)) != sent.end()) return;
+        sent.push_back ({ i, chan }); hw->cc (song.instruments[(size_t) i].hwPort, chan, num, value, hwWall (song.instruments[(size_t) i]));
+    };
+    if (inst >= 0 && inst < (int) song.instruments.size()) { const auto& in = song.instruments[(size_t) inst]; hard (inst, in.hwChanMode == 1 ? own : juce::jlimit (1, 16, in.hwChan)); }
+    for (auto& h : hwPrev) if (h.inst >= 0) hard (h.inst, h.chan);
+}
+
+// The Mod wheel lanes for the plug-ins and the hardware that play on the tracks: CC 1 when it changed (called with the lock held, wherever the lanes were read)
+void Engine::sendWheels()
+{
+    for (int t = 0; t < song.numTracks; ++t)
+    {
+        const int v = wheelOn ? juce::roundToInt (effWheel[t] * 127.0f) : 0;
+        if (v == wheelSent[t] || song.tracks[t].joined) continue;
+        wheelSent[t] = v;
+        int inst = song.tracks[t].inst;
+        for (int c = t; c < song.numTracks && (c == t || song.tracks[c].joined); ++c) { if (pluginNote[c].inst >= 0) inst = pluginNote[c].inst; else if (hwNote[c].inst >= 0) inst = hwNote[c].inst; }
+        if (inst < 0 || inst >= kMaxInstruments || inst >= (int) song.instruments.size()) continue;
+        const int own = (t % 16) + 1; const auto& in = song.instruments[(size_t) inst];
+        if (instPlugin[inst] != nullptr) instMidi[(size_t) inst].addEvent (juce::MidiMessage::controllerEvent (own, 1, v), 0);
+        else if (hw != nullptr && in.type == Instrument::Hardware && in.hwPort.isNotEmpty()) hw->cc (in.hwPort, in.hwChanMode == 1 ? own : juce::jlimit (1, 16, in.hwChan), 1, v, hwWall (in));
+    }
 }
 
 void Engine::previewAllOff()
@@ -736,6 +801,16 @@ void Engine::onTick (Voice& v)
 // 0.3.258: the rows of the matrix that move a setting by its key (any setting that can be automated). Every kKeyChunk samples the setting is moved around its value by
 // what the rows left in v.mmKey (amount 1.0 = half of its range, on a log scale where the range is one, like a cutoff), the voice renders with it, and the value
 // is put back: the sound keeps the value of the knob, every voice moves it with its own sources. (The song is locked while voices render.)
+// The modulation wheel without a row in the matrix: vibrato of up to half a semitone at 5.6 Hz
+static constexpr double kWheelVib = 6.283185307179586 * 5.6;
+template <class V> static double wheelVibrato (const V& v) { return 1.0 + 0.0293 * (double) v.wheel * std::sin (v.whPh); }
+static bool wheelInMatrix (const Instrument& in)
+{
+    for (int k = 0; k < Instrument::kMods; ++k)
+        if (in.mmDst[k] != 0 && in.mmAmt[k] != 0.0f && (in.mmSrc[k] == modsys::SrcWheel || in.mmVia[k] == modsys::SrcWheel)) return true;
+    return false;
+}
+
 void Engine::renderVoice (Voice& v, float* l, float* r, int n)
 {
     if (v.inst < 0 || v.inst >= (int) song.instruments.size() || song.instruments[(size_t) v.inst].type != Instrument::Synth) { renderVoicePart (v, l, r, n); return; }
@@ -789,7 +864,14 @@ void Engine::renderVoicePart (Voice& v, float* l, float* r, int n)
         if (stack && v.lyIdx < 0) { v.lyIdx = 0; v.grp = v.id; }   // (the synth got a second layer while the note sounded: it goes on as the first)
         if (stack != (v.lyIdx >= 0) || (stack && ins->lySnd[(size_t) v.lyIdx] == nullptr)) { v.active = false; return; }   // (its layer was taken away)
     }
-    const int f = ins != nullptr && ins->type == Instrument::Synth && ins->overs > 0 ? 1 << juce::jmin (2, ins->overs) : 1;
+    int f = ins != nullptr && ins->type == Instrument::Synth && ins->overs > 0 ? 1 << juce::jmin (2, ins->overs) : 1;
+    if (song.hqSound && f == 1 && ins != nullptr && ins->type == Instrument::Synth)   // the new sound (0.3.264): what makes new harmonics runs at twice the rate at least
+    {
+        const auto& sd = soundOf (v);
+        const int eg = sd.engine;
+        const bool osc = eg == 0 || eg == 4 || eg == 5 || eg == 7;
+        if (osc || sd.drive > 0.0f || sd.fltDrive > 0.0f || sd.fatWarm > 0.0f || sd.fmAmount > 0.0f || (sd.filtType != Instrument::FilterOff && sd.reso > 0.5f)) f = 2;
+    }
     if (f == 1)
     {
         if (v.osTail > 0) { v.active = false; return; }   // (oversampling was switched off while the voice ran out)
@@ -851,7 +933,8 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
     const double srcRate = zn != nullptr ? zn->sampleRate : smp.sampleRate;
     const int lpS = zn != nullptr ? zn->loopStart : in.loopStart, lpE = zn != nullptr ? zn->loopEnd : in.loopEnd;
     const float zGain = zn != nullptr ? zn->gain : 1.0f;
-    const bool stereoZone = zn != nullptr && zn->stereo && zn->sample.getNumChannels() > 1;   // (a rendered stereo zone plays in stereo; other samples are folded to mono)
+    const bool hqv = song.hqSound;   // the sound of 0.3.264
+    const bool stereoZone = smpBuf.getNumChannels() > 1 && (hqv || (zn != nullptr && zn->stereo));   // (a rendered stereo zone plays in stereo, and with the new sound every stereo sample; before that they were folded to mono)
     const int len = smpBuf.getNumSamples();
     const float* s0 = len > 0 ? smpBuf.getReadPointer (0) : nullptr;
     const float* s1 = smpBuf.getNumChannels() > 1 ? smpBuf.getReadPointer (1) : nullptr;
@@ -893,6 +976,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
             if (d < ms::DstCount) mmUse[d] = true;   // (a row that moves a setting by its key: renderVoice applies what it leaves in v.mmKey)
         }
     const bool mmOn = mmN > 0;
+    const bool whOn = v.wheel > 0.0f && ! (syn && wheelInMatrix (in)); const double whInc = kWheelVib / vsr;   // (0.3.266: vibrato, unless the matrix of the synth uses the wheel)
     const bool mmFollow = (mmSrcMask & (1u << ms::SrcFollow)) != 0;
     float eAtk[3] {}, eDecC[3] {}, eRelC[3] {}, eSus[3] {};
     double lInc[3] {}; float lFadeInc[3] {};
@@ -1192,7 +1276,8 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
             onTick (v);
         }
         if (v.slideRate != 1.0) v.pitchMul *= v.slideRate;
-        const double stepNow = v.step * v.pitchMul * v.arpMul * v.mpeBend * v.fxMul * v.lyMul;
+        double stepNow = v.step * v.pitchMul * v.arpMul * v.mpeBend * v.fxMul * v.lyMul;
+        if (whOn) { stepNow *= wheelVibrato (v); v.whPh += whInc; if (v.whPh > 6.283185307179586) v.whPh -= 6.283185307179586; }
 
         switch (v.stage)
         {
@@ -1308,7 +1393,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                 sv[ms::SrcFollow] = v.mfollow;
                 sv[ms::SrcVel] = juce::jlimit (0.0f, 1.0f, v.vol);
                 sv[ms::SrcKey] = juce::jlimit (-1.0f, 1.0f, (float) (v.note - 60) / 60.0f);
-                sv[ms::SrcRand] = v.mrand;
+                sv[ms::SrcRand] = v.mrand; sv[ms::SrcWheel] = v.wheel;
                 for (int k = 0; k < ms::kMacros; ++k) sv[ms::SrcMacro1 + k] = juce::jlimit (0.0f, 1.0f, in.macro[k]);
                 for (int d = 0; d < ms::DstCount; ++d) mm[d] = 0.0f;
                 for (int r = 0; r < mmN; ++r)
@@ -1717,7 +1802,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                     const bool pts = in.loopEnd > in.loopStart && in.loopStart >= 0 && in.loopEnd <= len;
                     const double ls = pts ? (double) in.loopStart : 0.0, le = pts ? (double) in.loopEnd : (double) len;
                     const bool loopOn = in.lySmpLoop != 0 && le - ls > 2.0;
-                    if (loopOn && v.smpPos >= le) v.smpPos -= (le - ls) * std::floor ((v.smpPos - ls) / (le - ls));
+                    if (loopOn && v.smpPos >= le) { v.smpPos -= (le - ls) * std::floor ((v.smpPos - ls) / (le - ls)); v.smpWrapped = true; }
                     const int ip = (int) v.smpPos;
                     int ip1 = ip + 1;
                     if (loopOn && ip1 >= (int) le) ip1 = (int) ls + (ip1 - (int) le);   // (the last frame of the loop is interpolated towards its first: no click at the seam)
@@ -1725,8 +1810,19 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                     else
                     {
                         const float fr = (float) (v.smpPos - (double) ip);
-                        const float a = s0[ip] + (s0[ip1] - s0[ip]) * fr;
-                        const float b = s1 != nullptr ? s1[ip] + (s1[ip1] - s1[ip]) * fr : a;
+                        float a, b;
+                        if (hqv)
+                        {
+                            hq::SincRead rdr;
+                            rdr.set (v.smpPos, stS * smpK);
+                            auto read = [&] (const float* s) { return loopOn ? rdr.atLoop (s, len, (int) ls, (int) le, false, v.smpWrapped) : rdr.at (s, len); };
+                            a = read (s0); b = s1 != nullptr ? read (s1) : a;
+                        }
+                        else
+                        {
+                            a = s0[ip] + (s0[ip1] - s0[ip]) * fr;
+                            b = s1 != nullptr ? s1[ip] + (s1[ip1] - s1[ip]) * fr : a;
+                        }
                         fold (4, a, b);
                         v.smpPos += stS * smpK;
                     }
@@ -2009,7 +2105,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                 for (int c = 0; c < 2; ++c)
                 {
                     float x = *ch[c];
-                    if (fdOn) x = std::tanh (x * fdG) * fdN;
+                    if (fdOn) x = hqv ? v.shF[c].tanh ((double) x * fdG) * fdN : std::tanh (x * fdG) * fdN;
                     if (ladder) x = v.cLad[c].process (v.cLk, x);
                     else
                     {
@@ -2051,7 +2147,17 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
             {
                 float dg = driveGain, dn = driveNorm;
                 if (driveMod != 0.0f) { dg = 1.0f + juce::jlimit (0.0f, 1.0f, in.drive + driveMod) * 9.0f; dn = 1.0f / std::tanh (dg); }
-                if (in.driveMode == 0) { sL = std::tanh (sL * dg) * dn; sR = std::tanh (sR * dg) * dn; }
+                if (hqv)   // the same four curves without the tones that fold back (0.3.264)
+                {
+                    float* ch[2] = { &sL, &sR };
+                    const float b = std::tanh (0.35f);
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        const double x = (double) *ch[c] * dg;
+                        *ch[c] = in.driveMode == 0 ? v.shD[c].tanh (x) * dn : in.driveMode == 1 ? v.shD[c].clip (x) : in.driveMode == 2 ? v.shD[c].fold (x * 1.2) : (v.shD[c].tanh (x + 0.35) - b) * dn;
+                    }
+                }
+                else if (in.driveMode == 0) { sL = std::tanh (sL * dg) * dn; sR = std::tanh (sR * dg) * dn; }
                 else if (in.driveMode == 1) { sL = juce::jlimit (-1.0f, 1.0f, sL * dg); sR = juce::jlimit (-1.0f, 1.0f, sR * dg); }   // hard clip
                 else if (in.driveMode == 2) { sL = std::sin (sL * dg * 1.2f); sR = std::sin (sR * dg * 1.2f); }                       // wavefold
                 else { const float b = std::tanh (0.35f); sL = (std::tanh (sL * dg + 0.35f) - b) * dn; sR = (std::tanh (sR * dg + 0.35f) - b) * dn; }   // tube: asymmetric
@@ -2082,7 +2188,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
             if (widthOn) { const float m = 0.5f * (sL + sR), sd = 0.5f * (sL - sR) * in.width; sL = m + sd; sR = m - sd; }
             if (warmOn)   // warmth: a slightly lopsided saturation, blended in (its harmonics make a thin sound audible on small speakers)
             {
-                const float wl = (std::tanh (warmG * sL + warmB) - warmTb) * warmNorm, wr = (std::tanh (warmG * sR + warmB) - warmTb) * warmNorm;
+                const float wl = ((hqv ? v.shW[0].tanh (warmG * sL + warmB) : std::tanh (warmG * sL + warmB)) - warmTb) * warmNorm, wr = ((hqv ? v.shW[1].tanh (warmG * sR + warmB) : std::tanh (warmG * sR + warmB)) - warmTb) * warmNorm;
                 sL += warmMix * (wl - sL); sR += warmMix * (wr - sR);
             }
             if (bodyOn)   // body: the part below ~180 Hz is added once more, the whole is brought back a little
@@ -2129,6 +2235,7 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
             if (looping)
             {
                 const double L = (double) (lpE - lpS);
+                if (v.pos >= lpE) v.wrapped = true;
                 if (lMode == 0) { if (v.pos >= lpE) v.pos -= L * std::floor ((v.pos - lpS) / L); }
                 else if (v.loopDir > 0 && v.pos >= lpE) { v.pos = juce::jmax ((double) lpS, (double) lpE - 1.0 - std::fmod (v.pos - lpE, L)); v.loopDir = -1; }   // the end: turn round
                 else if (v.loopDir < 0 && v.pos <= lpS)
@@ -2238,23 +2345,34 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                     if (fire && v.burst <= 0) { v.burst = burstA + burstX; v.bPos = bp; }
                     if (idx < n) nextT = (double) ons[(size_t) idx] * sc;
                 }
-                float gs = 0.0f;
+                // the new sound: both channels, read with the band-limited kernel
+                auto rdHq = [&] (double hp, float& a, float& b)
+                {
+                    if (hp < 1.0 || hp + 2.0 >= (double) blen) { a = b = 0.0f; return; }
+                    hq::SincRead rdr;
+                    rdr.set (hp, stp);
+                    a = rdr.at (b0, blen); b = b1 != nullptr ? rdr.at (b1, blen) : a;
+                };
+                float gs = 0.0f, gsR = 0.0f;
                 const bool solo = v.burst > burstX && (burstA + burstX - v.burst) >= burstF;   // only the straight play-through is heard
                 const double u0 = (v.tau + G * 0.5) / G;
                 if (! solo)
                 {
-                    float acc = 0.0f, ws = 0.0f; bool gated = false;
+                    float acc = 0.0f, accR = 0.0f, ws = 0.0f; bool gated = false;
                     for (int k = 0; k < NG; ++k)
                     {
                         double u = u0 + (double) k / NG; u -= std::floor (u);
                         const double hp = bp - (u * G - G * 0.5) + v.kAdj[k];
                         if (hp >= nextT) { gated = true; continue; }   // would play the next hit early
                         const float w = win (u);
-                        acc += w * rd (hp); ws += w;
+                        if (hqv) { float a, b; rdHq (hp, a, b); acc += w * a; accR += w * b; }
+                        else acc += w * rd (hp);
+                        ws += w;
                     }
                     gs = gated ? acc / juce::jmax (ws, 0.4f) : acc * (2.0f / (float) NG);
+                    gsR = gated ? accR / juce::jmax (ws, 0.4f) : accR * (2.0f / (float) NG);
                 }
-                s = gs;
+                s = gs; sSide = gsR;
                 const double u1 = u0 + delta / G;
                 int restartMask = 0;
                 for (int k = 0; k < NG; ++k) if (std::floor (u1 + (double) k / NG) != std::floor (u0 + (double) k / NG)) restartMask |= 1 << k;
@@ -2265,7 +2383,8 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                     const int total = burstA + burstX, el = total - v.burst;
                     float f = el < burstF ? (float) el / (float) burstF : 1.0f;
                     if (v.burst <= burstX) f = juce::jmin (f, (float) v.burst / (float) burstX);
-                    s = rd (v.bPos) * f + gs * (1.0f - f);
+                    if (hqv) { float a, b; rdHq (v.bPos, a, b); s = a * f + gs * (1.0f - f); sSide = b * f + gsR * (1.0f - f); }
+                    else s = rd (v.bPos) * f + gs * (1.0f - f);
                     v.bPos += stp;
                     if (--v.burst == burstX)   // the cross-fade back to the grains begins: they carry on from exactly where the straight read is
                     {
@@ -2276,6 +2395,29 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
                     }
                 }
                 v.pos += base * adv;
+            }
+            else if (hqv)
+            {
+                hq::SincRead rdr;
+                rdr.set (bp, stepNow * mScale);
+                const bool xf = xfN > 0.0 && looping;
+                const int la = (int) std::lround ((double) lpS * sc), lb = juce::jmin (blen, (int) std::lround ((double) lpE * sc));
+                auto read = [&] (const float* d) { return looping && ! xf ? rdr.atLoop (d, blen, la, lb, lMode == 1 || (lMode == 2 && v.loopDir > 0), v.wrapped) : rdr.at (d, blen); };
+                s = read (b0);
+                if (b1 != nullptr) sSide = read (b1);
+                if (xf && v.pos > (double) lpE - xfN)   // the crossfade of the loop (see below)
+                {
+                    const double bq = (v.pos - (double) (lpE - lpS)) * sc;
+                    if (bq >= 0.0 && bq + 1.0 < (double) blen)
+                    {
+                        const double g = juce::jlimit (0.0, 1.0, (v.pos - ((double) lpE - xfN)) / xfN) * MathConstants<double>::halfPi;
+                        const float ga = (float) std::cos (g), gb = (float) std::sin (g);
+                        rdr.set (bq, stepNow * mScale);
+                        s = s * ga + rdr.at (b0, blen) * gb;
+                        if (b1 != nullptr) sSide = sSide * ga + rdr.at (b1, blen) * gb;
+                    }
+                }
+                v.pos += stepNow * adv * (double) v.loopDir;
             }
             else
             {
@@ -2332,7 +2474,32 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
 
 //==============================================================================
 // Plug-in hosting
-void Engine::preparePlugin (juce::AudioPluginInstance& p)
+void Engine::prepareAllPlugins()
+{
+    for (int i = 0; i < kMaxInstruments; ++i) if (instPlugin[i]) preparePlugin (*instPlugin[i], false, wantsOuts (i));
+    for (int s = 0; s < kNumFxSlots; ++s)
+    {
+        for (int t = 0; t < kMaxTracks; ++t) if (fxPlugin[t][s]) preparePlugin (*fxPlugin[t][s], song.tracks[t].fx[s].side >= 0, false);
+        if (masterPlugin[s]) preparePlugin (*masterPlugin[s], song.masterFx[s].side >= 0, false);
+        for (int r = 0; r < kMaxRacks; ++r) if (rackPlugin[r][s]) preparePlugin (*rackPlugin[r][s], song.racks[r].fx[s].side >= 0, false);
+    }
+}
+
+// A stereo delay of a fixed number of samples (a new number starts it again)
+void Engine::LineDelay::run (float* l, float* r, int n, int wait)
+{
+    if (wait <= 0) { size = 0; return; }
+    if (size != wait) { for (auto& b : buf) b.assign ((size_t) wait, 0.0f); pos = 0; size = wait; }
+    float* a = buf[0].data(); float* b = buf[1].data();
+    for (int i = 0; i < n; ++i)
+    {
+        std::swap (a[pos], l[i]); std::swap (b[pos], r[i]);
+        if (++pos >= wait) pos = 0;
+    }
+}
+
+// side: the plug-in gets a side chain on its second input. multi: its extra outputs stay on (they go to the tracks after its own).
+void Engine::preparePlugin (juce::AudioPluginInstance& p, bool side, bool multi)
 {
     p.setPlayHead (&transportPlayHead); // tempo / position for synced plug-ins
     p.releaseResources();
@@ -2341,12 +2508,17 @@ void Engine::preparePlugin (juce::AudioPluginInstance& p)
     // Only the main output is used: the extra outputs of a multi-output plug-in (Battery, Kontakt...) are switched off,
     // so the plug-in mixes everything to its main output and needs no more channels than we hand it.
     for (int i = 0; i < layout.outputBuses.size(); ++i)
-        layout.outputBuses.getReference (i) = i == 0 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
-    for (int i = 1; i < layout.inputBuses.size(); ++i) layout.inputBuses.getReference (i) = juce::AudioChannelSet::disabled();   // side chains
+        layout.outputBuses.getReference (i) = i == 0 || (multi && i <= kExtraOuts) ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();
+    for (int i = 1; i < layout.inputBuses.size(); ++i) layout.inputBuses.getReference (i) = side && i == 1 ? juce::AudioChannelSet::stereo() : juce::AudioChannelSet::disabled();   // side chains
+    if (side && layout.inputBuses.size() > 1 && ! p.checkBusesLayoutSupported (layout))   // (some have a mono side chain)
+    {
+        auto mono = layout; mono.inputBuses.getReference (1) = juce::AudioChannelSet::mono();
+        if (p.checkBusesLayoutSupported (mono)) layout = mono;
+    }
     if (! p.setBusesLayout (layout))   // not accepted as a whole: switch the extra buses off one by one, keep what the plug-in allows
     {
-        for (int i = 1; i < p.getBusCount (false); ++i) if (auto* b = p.getBus (false, i)) b->enable (false);
-        for (int i = 1; i < p.getBusCount (true); ++i)  if (auto* b = p.getBus (true, i))  b->enable (false);
+        for (int i = 1; i < p.getBusCount (false); ++i) if (auto* b = p.getBus (false, i)) b->enable (multi && i <= kExtraOuts);
+        for (int i = 1; i < p.getBusCount (true); ++i)  if (auto* b = p.getBus (true, i))  b->enable (side && i == 1);
     }
     p.setRateAndBufferSizeDetails (sr, maxBlock);
     p.prepareToPlay (sr, maxBlock);
@@ -2357,7 +2529,7 @@ void Engine::preparePlugin (juce::AudioPluginInstance& p)
 void Engine::setInstrumentPlugin (int inst, std::unique_ptr<juce::AudioPluginInstance> p)
 {
     if (inst < 0 || inst >= kMaxInstruments) return;
-    if (p) preparePlugin (*p);
+    if (p) preparePlugin (*p, false, wantsOuts (inst));
     std::unique_ptr<juce::AudioPluginInstance> old;
     {
         const juce::ScopedLock sl (song.lock);
@@ -2367,6 +2539,23 @@ void Engine::setInstrumentPlugin (int inst, std::unique_ptr<juce::AudioPluginIns
         instMidi[(size_t) inst].clear();
         for (auto& pn : pluginNote) if (pn.inst == inst) pn.inst = -1;
         for (auto& pn : previewNotes) if (pn.inst == inst) pn = PreviewNote {};
+    }
+}
+
+bool Engine::wantsOuts (int inst) const { return inst >= 0 && inst < (int) song.instruments.size() && song.instruments[(size_t) inst].multiOut; }
+
+// The inputs or outputs of a loaded plug-in changed (a side chain was chosen, the extra outputs were switched on or off): it starts again with them.
+void Engine::rebusInstrument (int inst)
+{
+    if (auto* p = getInstrumentPlugin (inst)) { const juce::ScopedLock sl (song.lock); const juce::ScopedLock pl (p->getCallbackLock()); preparePlugin (*p, false, wantsOuts (inst)); }
+}
+void Engine::rebusFx (int track, int slot)
+{
+    if (auto* p = getFxPlugin (track, slot))
+    {
+        const juce::ScopedLock sl (song.lock); const juce::ScopedLock pl (p->getCallbackLock());
+        const auto* fx = song.fxSlot (track, slot);
+        preparePlugin (*p, fx != nullptr && fx->side >= 0, false);
     }
 }
 
@@ -2433,11 +2622,60 @@ void Engine::shiftTracks (int at, int delta)
     for (auto& m : instMidi) m.clear();
 }
 
+void Engine::remapTracks (const TrackRemap& r, std::vector<std::unique_ptr<juce::AudioPluginInstance>>& gone)
+{
+    for (int t = 0; t < kMaxTracks; ++t) if (r.place (t) == TrackRemap::kLost) releaseTrack (t, true);   // (a plug-in or a hardware synth gets its note-off)
+    auto turn = [&r] (auto& arr, auto empty)   // an array with one value per track
+    {
+        auto old = std::make_unique<std::array<std::decay_t<decltype (arr[0])>, kMaxTracks>>();
+        for (int t = 0; t < kMaxTracks; ++t) (*old)[(size_t) t] = std::move (arr[t]);
+        for (int t = 0; t < kMaxTracks; ++t) { const int f = r.source (t); if (f >= 0 && r.place (f) == t) arr[t] = std::move ((*old)[(size_t) f]); else arr[t] = empty(); }
+    };
+    auto turnAtomic = [&r] (auto& arr, auto empty)
+    {
+        std::array<decltype (empty), kMaxTracks> old;
+        for (int t = 0; t < kMaxTracks; ++t) old[(size_t) t] = arr[(size_t) t].load();
+        for (int t = 0; t < kMaxTracks; ++t) { const int f = r.source (t); arr[(size_t) t].store (f >= 0 && r.place (f) == t ? old[(size_t) f] : empty); }
+    };
+    {   // the hosted effects
+        std::vector<std::unique_ptr<juce::AudioPluginInstance>> old ((size_t) (kMaxTracks * kNumFxSlots));
+        for (int t = 0; t < kMaxTracks; ++t) for (int s = 0; s < kNumFxSlots; ++s) old[(size_t) (t * kNumFxSlots + s)] = std::move (fxPlugin[t][s]);
+        for (int t = 0; t < kMaxTracks; ++t) if (const int to = r.place (t); to != TrackRemap::kLost) for (int s = 0; s < kNumFxSlots; ++s) fxPlugin[to][s] = std::move (old[(size_t) (t * kNumFxSlots + s)]);
+        for (auto& p : old) if (p != nullptr) gone.push_back (std::move (p));
+    }
+    for (auto& v : voices) if (v.active) { const int to = r.place (v.track); if (to == TrackRemap::kLost) v.active = false; else v.track = to; }
+    for (auto& c : clipVoice) if (c.on) { const int to = r.place (c.clip.track), ld = r.place (c.lane); if (to == TrackRemap::kLost || ld == TrackRemap::kLost) c.on = false; else { c.lane = ld; c.clip.track = to; } }
+    for (auto& pn : previewNotes) if (pn.track >= 0) { const int to = r.place (pn.track); if (to == TrackRemap::kLost) pn = PreviewNote {}; else pn.track = to; }
+    turn (pluginNote, [] { return PluginNote {}; }); turn (hwNote, [] { return HwHeld {}; });
+    for (auto& h : hwNote) if (h.track >= 0) h.track = juce::jmax (0, r.place (h.track));
+    for (auto& h : hwPrev) if (h.track >= 0) h.track = juce::jmax (0, r.place (h.track));
+    for (auto& s : hws->st) if (s.track >= 0) s.track = juce::jmax (-1, r.place (s.track));
+    for (auto& t : instTrack) t = juce::jmax (0, r.place (t));
+    turn (lastInst, [] { return -1; }); turn (glideStep, [] { return 0.0; }); turn (nfxHold, [] { return NfxHold {}; }); turn (mem, [] { return fxc::ChanMem {}; });
+    turn (ledOn, [] { return false; }); turn (loopRow, [] { return 0; }); turn (loopCnt, [] { return 0; }); turn (sessPass, [] { return 0; }); turn (lastFired, [] { return false; });
+    turn (noteFrom, [] { return NoteFrom {}; });
+    turnAtomic (sessPlay, -1); turnAtomic (sessQueued, -2); turnAtomic (sessRow, 0); turnAtomic (frozenUse, false);
+    // the sound processors of a place belong to the track that was there: they start clean for the one that is there now
+    for (int t = 0; t < kMaxTracks; ++t)
+    {
+        const int f = r.source (t);
+        if (f == t) continue;
+        lastGL[t] = lastGR[t] = lastRouteGain[t] = -1.0f;
+        eqState[t] = TrackEqState {}; tdcX[t][0] = tdcX[t][1] = tdcY[t][0] = tdcY[t][1] = 0.0;
+        std::fill (&ledZ[t][0][0], &ledZ[t][0][0] + 4, 0.0);
+        for (auto& p : fxProc[t]) p.setType (0);
+        for (auto& b : pdcBuf[t]) std::fill (b.begin(), b.end(), 0.0f);
+        for (auto& z : fzv[t]) z.on = false;
+        for (int k : { t, kSynFxRouted + t }) if (k < (int) std::size (synFx) && synFx[k] != nullptr) { for (auto& p : synFx[k]->proc) p.setType (0); synFx[k]->in = false; synFx[k]->on = false; synFx[k]->inst = -1; synFx[k]->quiet = 0; }
+    }
+    clipsDirty = true;
+}
+
 void Engine::setFxPlugin (int track, int slot, std::unique_ptr<juce::AudioPluginInstance> p)
 {
     auto* dstp = plugSlot (track, slot);
     if (dstp == nullptr) return;
-    if (p) preparePlugin (*p);
+    if (p) { const auto* sl = song.fxSlot (track, slot); preparePlugin (*p, sl != nullptr && sl->side >= 0, false); }
     std::unique_ptr<juce::AudioPluginInstance> old;
     {
         const juce::ScopedLock sl (song.lock);
@@ -2508,10 +2746,7 @@ void Engine::swapPlugins (Engine& other)
         for (auto& m : e->instMidi) m.clear();
         for (auto& pn : e->pluginNote) pn.inst = -1;
         for (auto& pn : e->previewNotes) pn = PreviewNote {};
-        for (auto& p : e->instPlugin) if (p) e->preparePlugin (*p);
-        for (auto& t : e->fxPlugin) for (auto& p : t) if (p) e->preparePlugin (*p);
-        for (auto& p : e->masterPlugin) if (p) e->preparePlugin (*p);
-        for (auto& r : e->rackPlugin) for (auto& p : r) if (p) e->preparePlugin (*p);
+        e->prepareAllPlugins();
     }
 }
 
@@ -2569,7 +2804,7 @@ void Engine::startPluginPreview (int t, int inst, int note, float vol)
 }
 
 // Runs one plug-in over n samples. Instruments add their output to l/r, effects process l/r in place.
-void Engine::runPlugin (juce::AudioPluginInstance& p, float* l, float* r, int n, juce::MidiBuffer& midi, bool effect)
+void Engine::runPlugin (juce::AudioPluginInstance& p, float* l, float* r, int n, juce::MidiBuffer& midi, bool effect, const float* sideL, const float* sideR, int extraFrom)
 {
     juce::ScopedNoDenormals nd;
     // Hosts must hold the plug-in's callback lock while processing: preset loads / re-prepares run on the UI thread under it.
@@ -2589,6 +2824,13 @@ void Engine::runPlugin (juce::AudioPluginInstance& p, float* l, float* r, int n,
     {
         std::copy_n (l, n, pluginBuf.getWritePointer (0));
         std::copy_n (r, n, pluginBuf.getWritePointer (1));
+        if (sideL != nullptr && p.getBusCount (true) > 1)   // the side chain is the second input
+            if (auto* b = p.getBus (true, 1); b != nullptr && b->isEnabled())
+            {
+                const int c0 = p.getChannelIndexInProcessBlockBuffer (true, 1, 0);
+                if (b->getNumberOfChannels() > 1 && c0 + 1 < chans) { std::copy_n (sideL, n, pluginBuf.getWritePointer (c0)); std::copy_n (sideR, n, pluginBuf.getWritePointer (c0 + 1)); }
+                else if (b->getNumberOfChannels() == 1 && c0 < chans) { float* d = pluginBuf.getWritePointer (c0); for (int i = 0; i < n; ++i) d[i] = 0.5f * (sideL[i] + sideR[i]); }
+            }
     }
     const float* oL = pluginBuf.getReadPointer (0);
     const float* oR = pluginBuf.getReadPointer (p.getTotalNumOutputChannels() > 1 ? 1 : 0);
@@ -2621,6 +2863,25 @@ void Engine::runPlugin (juce::AudioPluginInstance& p, float* l, float* r, int n,
     }
     else
         for (int i = 0; i < n; ++i) { l[i] += oL[i]; r[i] += oR[i]; }
+    if (effect || extraFrom == -1) return;
+    // the extra outputs (0.3.264): each to the next track after the plug-in's own (its mixer channel); when there are no more tracks, or the plug-in plays straight into the master, they join the main output
+    int lane = extraFrom;
+    auto add = [&] (int c, int nc)
+    {
+        if (lane >= 0) do ++lane; while (lane < song.numTracks && song.tracks[lane].joined);
+        const bool own = lane >= 0 && lane < song.numTracks;
+        const float* a = pluginBuf.getReadPointer (c); const float* b = nc > 1 ? pluginBuf.getReadPointer (c + 1) : a;
+        float* dl = own ? trk[lane][0].data() : l; float* dr = own ? trk[lane][1].data() : r;
+        for (int i = 0; i < n; ++i) { dl[i] += a[i]; dr[i] += b[i]; }
+        if (own) { hasInput[lane] = true; extraLat[lane] = juce::jmax (extraLat[lane], p.getLatencySamples()); }
+    };
+    if (p.getBusCount (false) > 1)
+    {
+        for (int b = 1; b < p.getBusCount (false); ++b)
+            if (auto* bus = p.getBus (false, b); bus != nullptr && bus->isEnabled() && bus->getNumberOfChannels() > 0)
+                add (p.getChannelIndexInProcessBlockBuffer (false, b, 0), bus->getNumberOfChannels());
+    }
+    else for (int c = 2; c < juce::jmin (p.getTotalNumOutputChannels(), 2 + 2 * kExtraOuts); c += 2) add (c, p.getTotalNumOutputChannels() - c);   // (VST2: plain channels)
 }
 
 //==============================================================================  ext.Hardware: MIDI out
@@ -2983,9 +3244,13 @@ void Engine::triggerRow()
     const bool anyOff = p.off.any();
     for (int t = 0; t < song.numTracks; ++t)
     {
-        if (anyOff && p.off[(size_t) song.leaderOf (t)]) { if (row == 0) releaseTrack (t, false); continue; }   // a deactivated clip: silent (what rings on from before is let go)
+        if (anyOff && p.off[(size_t) song.leaderOf (t)]) { if (row == 0 || noteFrom[t].pat == pi) { releaseTrack (t, false); noteFrom[t].pat = -1; nfxHold[t].on = false; } continue; }   // a deactivated clip: silent (what rings on from before is let go)
         triggerTrackRow (t, p, pi, row, true, faded);
     }
+    if (clipChase) { clipChase = false; clipsDirty = false; chaseClips(); }
+    else if (clipsDirty.exchange (false)) resyncClips();
+    for (const auto& k : p.clips)
+        if (k.row == row && k.track < song.numTracks && ! p.off[(size_t) song.leaderOf (k.track)]) startClip (k, juce::jlimit (0.0, 0.001, -samplesToRow / sr), pi);   // (a row may begin up to 16 samples late: the clip does not)
     pubOrder = orderPos;
     pubRow = row;
 }
@@ -2997,6 +3262,7 @@ void Engine::triggerTrackRow (int t, const Pattern& p, int pi, int row, bool all
     const auto& nf = song.tracks[ld].nfx;
     const int srow = nf.loopRows > 0 && nf.loopRows < p.numRows ? row % nf.loopRows : row;   // polyrhythm: this track runs its own shorter loop
     const auto& c = p.at (srow, t);
+    wipedNote (t);
     if (c.inst >= 0) lastInst[t] = c.inst;
     const bool frozen = allowFrozen && frozenActive (ld);     // this lane plays slices of its frozen audio instead of its instrument
     auto& hold = nfxHold[t];
@@ -3005,10 +3271,12 @@ void Engine::triggerTrackRow (int t, const Pattern& p, int pi, int row, bool all
     {
         if (! frozen) releaseTrack (t, false);  // (a frozen note's release is part of its slice)
         hold.on = false;
+        noteFrom[t].pat = -1;
     }
     else if (c.note >= 0 && (! nf.euclidActive() || euclidHit (nf.euclidK, nf.euclidN, nf.euclidRot, srow)) && passesTrigger (c, t))
     {
         int note = c.note;
+        noteFrom[t] = { pi, srow, c.note };
         if (! p.chords.empty())
             if (const int mode = song.tracks[ld].chordMode)
                 if (const auto* cm = chordAt (p, row)) note = mode == 1 ? snapToChord (note, *cm) : chordBassNear (note, *cm);
@@ -3039,14 +3307,28 @@ void Engine::triggerTrackRow (int t, const Pattern& p, int pi, int row, bool all
     if (! frozen) rowFx (t, c, started);
 }
 
+// The note that this track still holds came from a cell. When that cell was wiped or changed while the song plays, nothing would end the note before the
+// next one of the track: let it go.
+void Engine::wipedNote (int t)
+{
+    auto& f = noteFrom[t];
+    if (f.pat < 0) return;
+    if (f.pat < (int) song.patterns.size())
+        if (const auto& p = song.patterns[(size_t) f.pat]; f.row < p.numRows && p.at (f.row, t).note == f.note) return;
+    f.pat = -1;
+    nfxHold[t].on = false;
+    releaseTrack (t, false);
+}
+
 void Engine::triggerSessionRow()
 {
     if (song.patterns.empty()) { playing = false; return; }
     const int nt = song.numTracks, np = (int) song.patterns.size();
     const int lp = juce::jmax (1, song.lpb), q = juce::jlimit (0, 5, song.sessionQuant);
     const juce::int64 gr = sessGlobalRow.load();
-    const juce::int64 gridRows = q == 0 ? 1 : q == 1 ? lp : q == 2 ? lp * 4 : q == 3 ? lp * 8 : lp * 16;
+    const juce::int64 gridRows = q == 0 ? 1 : q == 1 ? lp : q == 2 ? song.rowsPerBar() : q == 3 ? song.rowsPerBar() * 2 : song.rowsPerBar() * 4;
     const bool onGrid = q != 5 && gr % gridRows == 0;
+    if (clipsDirty.exchange (false)) resyncClips();
     for (int ld = 0; ld < nt; ++ld)   // launches and stops that wait for this row
     {
         if (song.tracks[ld].joined) continue;
@@ -3056,6 +3338,7 @@ void Engine::triggerSessionRow()
         if (! go) continue;
         sessQueued[(size_t) ld] = -2;
         for (int k = ld; k < nt && (k == ld || song.tracks[k].joined); ++k) { releaseTrack (k, false); nfxHold[k].on = false; }   // what the old clip still holds rings out
+        for (auto& c : clipVoice) if (c.lane == ld) endClip (c);
         const bool start = want >= 0 && want < np;
         sessPlay[(size_t) ld] = start ? want : -1;
         sessRow[(size_t) ld] = 0; sessPass[ld] = 0;
@@ -3068,11 +3351,12 @@ void Engine::triggerSessionRow()
         const int ld = song.leaderOf (t), pi = sessPlay[(size_t) ld].load();
         if (pi < 0 || pi >= np) continue;
         const auto& p = song.patterns[(size_t) pi];
-        if (p.off[(size_t) ld]) continue;   // a deactivated clip
+        if (p.off[(size_t) ld]) { if (noteFrom[t].pat == pi) { releaseTrack (t, false); noteFrom[t].pat = -1; nfxHold[t].on = false; } continue; }   // a deactivated clip
         int r = sessRow[(size_t) ld].load();
         if (r >= p.numRows) { r = 0; sessRow[(size_t) ld] = 0; }
         passCount = sessPass[ld];
         triggerTrackRow (t, p, pi, r, false, faded);
+        if (t == ld) for (const auto& k : p.clips) if (k.row == r && k.track < nt && song.leaderOf (k.track) == ld) startClip (k, 0.0, pi);
     }
     passCount = savedPass;
     curPat = -1; curRow = (int) (gr & 0x3fffffff); curOrder = 0;
@@ -3128,14 +3412,14 @@ void Engine::advanceRow()
     if (liveMode.load())
     {
         bool wrapped = false;
-        if (++row >= song.patterns[(size_t) pi].numRows) { row = 0; ++passCount; wrapped = true; }
+        if (++row >= song.patterns[(size_t) pi].numRows) { row = 0; ++passCount; wrapped = true; clipChase = true; }
         const int q = liveQuant.load(), want = liveQueued.load();
         if (want >= 0 && want < (int) song.patterns.size())
         {
-            const bool at = q == 0 || (q == 1 && row % juce::jmax (1, song.lpb) == 0) || (q == 2 && row % juce::jmax (1, song.lpb * 4) == 0) || (q >= 3 && wrapped);
+            const bool at = q == 0 || (q == 1 && row % juce::jmax (1, song.lpb) == 0) || (q == 2 && song.isBarRow (row)) || (q >= 3 && wrapped);
             if (at)
             {
-                liveCur = want; liveQueued = -1;
+                liveCur = want; liveQueued = -1; clipChase = true;
                 if (row >= song.patterns[(size_t) want].numRows) row = 0;
             }
         }
@@ -3153,12 +3437,13 @@ void Engine::advanceRow()
         const int np = juce::jlimit (0, (int) song.patterns.size() - 1, song.order[(size_t) no]);
         if (nr >= song.patterns[(size_t) np].numRows) nr = 0;
         if (endOnWrap.load() && visit (no, nr)) songEnding = true;           // back to a row that has played: the song would go round for ever
+        clipChase = ! (no == orderPos + 1 && nr == 0) || clipChase;
         orderPos = no; row = nr; ++passCount;
         return;
     }
     if (loopJump)                                                       // E6x: back to the start of the loop
     {
-        loopJump = false;
+        loopJump = false; clipChase = true;
         row = juce::jlimit (0, song.patterns[(size_t) pi].numRows - 1, loopTarget);
         return;
     }
@@ -3170,13 +3455,15 @@ void Engine::advanceRow()
         if (! loopPattern.load())
         {
             const int lf = loopFrom.load(), lt = loopTo.load();
-            if (lf >= 0 && lt >= lf && orderPos == lt && lt < (int) song.order.size()) orderPos = lf;   // the loop brace of the lane view
+            if (lf >= 0 && lt >= lf && orderPos == lt && lt < (int) song.order.size()) { orderPos = lf; clipChase = true; }   // the loop brace of the lane view
             else
             {
                 orderPos = (orderPos + 1) % (int) song.order.size();
                 if (orderPos == 0 && endOnWrap.load()) songEnding = true; // the row that is sounding now was the last one: let it play out, then stop
+                else if (orderPos == 0) clipChase = true;
             }
         }
+        else clipChase = true;
     }
 }
 
@@ -3204,11 +3491,12 @@ void Engine::computeEffective (double rowFrac)
     {
         effVol[t] = song.tracks[t].vol;
         effPan[t] = song.tracks[t].pan;
-        effMpeOn[t] = 0;
+        effMpeOn[t] = 0; effWheel[t] = 0.0f;
         for (int s = 0; s < kNumFxSlots; ++s)
             for (int k = 0; k < kMaxFxParams; ++k) effFx[t][s][k] = song.tracks[t].fx[s].p[k];
     }
     effMasterVol = song.masterVol;
+    wheelOn = false;
     effTempo = 0.0f;   // (the song's BPM unless a tempo lane or route on the master says otherwise)
     for (int s = 0; s < kNumFxSlots; ++s)
         for (int k = 0; k < kMaxFxParams; ++k) effMFx[s][k] = song.masterFx[s].p[k];
@@ -3247,6 +3535,7 @@ void Engine::computeEffective (double rowFrac)
             return;
         }
 
+        if (param == kWheelLane) { if (lane.track >= 0) { effWheel[song.leaderOf (lane.track)] = n; wheelOn = true; } return; }
         if (param == 0) { (lane.track < 0 ? effMasterVol : effVol[lane.track]) = normToValue (volumeDef(), n); return; }
         if (param == 1 && lane.track >= 0) { effPan[lane.track] = normToValue (panDef(), n); return; }
         if (param == kTempoParam && lane.track == -1) { effTempo = normToValue (tempoDef (song.bpm), n); return; }   // the tempo lane of the master (0.3.183)
@@ -3268,14 +3557,14 @@ void Engine::computeEffective (double rowFrac)
             for (const auto& lane : song.patterns[(size_t) pi].lanes)
                 if (lane.track < 0 || lane.track >= nt || song.leaderOf (lane.track) == ld) applyLane (lane, spos);
         }
-        applyMods();
+        sendWheels(); applyMods();
         return;
     }
-    if (! playing.load() || curPat < 0 || curPat >= (int) song.patterns.size()) { applyMods(); return; }
+    if (! playing.load() || curPat < 0 || curPat >= (int) song.patterns.size()) { sendWheels(); applyMods(); return; }
     const auto& pat = song.patterns[(size_t) curPat];
     const float pos = (float) (curRow + rowFrac);
     for (const auto& lane : pat.lanes) applyLane (lane, pos);
-    applyMods();
+    sendWheels(); applyMods();
 }
 
 // Modulation matrix: track level followers and tempo-synced LFOs move mixer / effect parameters on top of the automation.
@@ -3424,7 +3713,7 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         std::fill_n (trk[t][0].data(), n, 0.0f);
         std::fill_n (trk[t][1].data(), n, 0.0f);
     }
-    bool hasInput[kMaxTracks] {};   // lanes something was rendered into in this chunk
+    std::fill (std::begin (hasInput), std::end (hasInput), false);   // lanes something was rendered into in this chunk
     bool rtIn[kMaxTracks] {};       // tracks that sent sound into another channel in this chunk
     auto sendMeter = [&] (int own, const float* l, const float* r, float gL, float gR)
     {
@@ -3455,6 +3744,16 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         for (int i = 0; i < n; ++i) { dl[i] += tl[i]; dr[i] += tr[i]; }
         sendMeter (own, tl, tr, 1.0f, 1.0f);
     };
+    {   // the modulation wheel (0.3.266): of the keyboard for the notes that are played live, the lane of the track for the others. Smoothed over some 15 ms.
+        const float live = liveWheel.load (std::memory_order_relaxed), k = 1.0f - (float) std::exp (-(double) n / (0.015 * sr));
+        for (auto& v : voices)
+        {
+            if (! v.active) continue;
+            const float to = v.preview ? live : wheelOn && v.track < nt ? effWheel[song.leaderOf (v.track)] : 0.0f;
+            if (v.wheel == to) continue;
+            v.wheel += (to - v.wheel) * k; if (std::abs (to - v.wheel) < 0.001f) v.wheel = to;
+        }
+    }
     // recorded MPE expression moves the notes the pattern plays (not the ones played live, which follow the controller)
     for (auto& v : voices)
         if (v.active && ! v.preview && v.track < nt)
@@ -3575,7 +3874,7 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
             for (int s = 0; s < Instrument::kSynFx; ++s)
             {
                 const int ft = ci != nullptr ? juce::jlimit (0, kNumEffects - 1, ci->fxType[s]) : 0;
-                if (sf.proc[s].getType() != ft) sf.proc[s].setType (ft);
+                sf.proc[s].sync (ft, song.hqSound);
                 if (ft != 0 && ci->fxBypass[s] == 0) { sf.proc[s].process (ci->fxP[s], bl, br, n, (float) bpmNow()); any = true; }
             }
             float* tl = to == kSynFxMaster ? outL : trk[to][0].data(); float* tr2 = to == kSynFxMaster ? outR : trk[to][1].data();
@@ -3631,6 +3930,7 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         }
 
     int instLat[kMaxTracks] {};   // plug-in latency of the instruments that play into each lane
+    std::fill (std::begin (extraLat), std::end (extraLat), 0);
     for (int i = 0; i < (int) song.instruments.size() && i < kMaxInstruments; ++i)
     {
         auto& mb = instMidi[(size_t) i];
@@ -3638,9 +3938,10 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         if (pl == nullptr || song.instruments[(size_t) i].type != Instrument::Plugin) { mb.clear(); continue; }
         CpuScope cpuS (cpuAcc[song.leaderOf (juce::jlimit (0, nt - 1, instTrack[i]))]);   // (0.3.221)
         const int ot = song.instruments[(size_t) i].outTrack;   // the "Track" box above the plug-in's window
+        const bool multi = song.instruments[(size_t) i].multiOut;
         if (ot == kOutMaster)   // straight to the master bus: no lane (fader, pan, effects, EQ, sends, mute / solo) in between
         {
-            runPlugin (*pl, outL, outR, n, mb, false);
+            runPlugin (*pl, outL, outR, n, mb, false, nullptr, nullptr, multi ? -2 : -1);
             mb.clear();
             continue;
         }
@@ -3650,12 +3951,12 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         {
             float* tl = lyTmp[0].data(); float* tr = lyTmp[1].data();
             std::fill_n (tl, n, 0.0f); std::fill_n (tr, n, 0.0f);
-            runPlugin (*pl, tl, tr, n, mb, false);
+            runPlugin (*pl, tl, tr, n, mb, false, nullptr, nullptr, multi ? own : -1);
             routeFader (own, tl, tr);
             for (int k = 0; k < n; ++k) { trk[tk][0][(size_t) k] += tl[k]; trk[tk][1][(size_t) k] += tr[k]; }
             sendMeter (own, tl, tr, 1.0f, 1.0f);
         }
-        else runPlugin (*pl, trk[tk][0].data(), trk[tk][1].data(), n, mb, false);
+        else runPlugin (*pl, trk[tk][0].data(), trk[tk][1].data(), n, mb, false, nullptr, nullptr, multi ? tk : -1);
         instLat[tk] += juce::jmax (0, pl->getLatencySamples());
         mb.clear();
     }
@@ -3669,8 +3970,53 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
     for (int t = 0; t < nt; ++t)   // E0x: the 3.3 kHz filter of a lane
         if (ledOn[t] && ! song.tracks[t].joined && hasInput[t]) ledFilter (t, trk[t][0].data(), trk[t][1].data(), n);
 
+    renderClips (n, routeFader, sendMeter);
     renderFrozen (n);
     renderSidechains (n);
+
+    // the side chains of Compress, Gate and plug-ins (0.3.264): the sound of the tracks they listen to, before their effects and fader
+    std::bitset<kMaxTracks> sideUsed;
+    auto wants = [&] (const EffectSlot* fx) { for (int s = 0; s < kNumFxSlots; ++s) if (fx[s].side >= 0 && fx[s].side < nt && fx[s].type != 0 && ! fx[s].bypass) sideUsed[(size_t) song.leaderOf (fx[s].side)] = true; };
+    for (int t = 0; t < nt; ++t) if (! song.tracks[t].joined) wants (song.tracks[t].fx);
+    for (auto& r : song.racks) wants (r.fx);
+    wants (song.masterFx);
+    if (sideUsed.any())
+        for (int t = 0; t < nt; ++t)
+            if (sideUsed[(size_t) t])
+                for (int c = 0; c < 2; ++c)
+                {
+                    std::copy_n (trk[t][c].data(), n, sideBuf[t][c].data());
+                    if (frzOn[t]) for (int i = 0; i < n; ++i) sideBuf[t][c][(size_t) i] += frz[t][c][(size_t) i];
+                }
+    auto sideOf = [&] (const EffectSlot& fx, const float*& l, const float*& r)
+    {
+        l = r = nullptr;
+        if (fx.side < 0 || fx.side >= nt) return;
+        const int lt = song.leaderOf (fx.side);
+        l = sideBuf[lt][0].data(); r = sideBuf[lt][1].data();
+    };
+    auto runSlot = [&] (EffectProcessor& proc, const EffectSlot& fx, juce::AudioPluginInstance* plug, const float* params, float* l, float* r)
+    {
+        const int ft = fx.type == kPluginFx ? 0 : fx.type;
+        proc.sync (ft, song.hqSound);
+        if (fx.bypass) return;
+        const float *sl = nullptr, *srr = nullptr;
+        sideOf (fx, sl, srr);
+        if (fx.type == kPluginFx) { if (plug != nullptr) { juce::MidiBuffer none; runPlugin (*plug, l, r, n, none, true, sl, srr); } }
+        else if (ft != 0) { proc.setSide (sl, srr); proc.setImpulse (&fx.impulse); proc.process (params, l, r, n, (float) bpmNow()); }
+    };
+    // how late a chain is: its plug-ins, Spectral, and with the new sound every built-in effect that looks ahead
+    auto chainLate = [&] (const EffectSlot* fx, const std::unique_ptr<juce::AudioPluginInstance>* plugs)
+    {
+        int lat = 0;
+        for (int s = 0; s < kNumFxSlots; ++s)
+        {
+            if (fx[s].bypass || fx[s].type == 0) continue;
+            if (fx[s].type == kPluginFx) { if (plugs[s]) lat += juce::jmax (0, plugs[s]->getLatencySamples()); }
+            else lat += EffectProcessor::latencyOf (fx[s].type, sr, song.hqSound);
+        }
+        return lat;
+    };
 
     bool anySolo = false;
     for (int t = 0; t < nt; ++t) anySolo |= song.tracks[t].solo;
@@ -3681,17 +4027,30 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
     int pdcComp[kMaxTracks] {}, pdcLongest = 0;
     for (int t = 0; t < nt; ++t)
     {
-        int lat = instLat[t];
+        int lat = instLat[t] > 0 ? instLat[t] : extraLat[t];
         if (! song.tracks[t].joined)
-            for (int s = 0; s < kNumFxSlots; ++s)
-            {
-                if (song.tracks[t].fx[s].type == kPluginFx && ! song.tracks[t].fx[s].bypass && fxPlugin[t][s]) lat += juce::jmax (0, fxPlugin[t][s]->getLatencySamples());
-                if (song.tracks[t].fx[s].type == kFxSpectral && ! song.tracks[t].fx[s].bypass) lat += spectral::latencyFor (sr);   // (0.3.260: a built-in effect that is late)
-            }
+        {
+            lat += chainLate (song.tracks[t].fx, fxPlugin[t]);
+            if (const int di = song.tracks[t].inst; song.hqSound && di >= 0 && di < (int) song.instruments.size() && song.instruments[(size_t) di].type == Instrument::Synth)   // the effects inside the synth of the track
+                for (int s = 0; s < Instrument::kSynFx; ++s)
+                    if (song.instruments[(size_t) di].fxBypass[s] == 0) lat += EffectProcessor::latencyOf (song.instruments[(size_t) di].fxType[s], sr, true);
+        }
         pdcLatT[t].store (lat, std::memory_order_relaxed);
         if (! song.tracks[t].joined) pdcLongest = juce::jmax (pdcLongest, lat);
     }
-    pdcMaxLat.store (pdcLongest, std::memory_order_relaxed);
+    // With the new sound the racks and the master count too: the dry mix waits for the slowest rack, a faster rack waits as well
+    int rackLate[kMaxRacks] {}, rackLongest = 0, late = pdcLongest;
+    if (song.hqSound)
+    {
+        for (int r = 0; r < kMaxRacks; ++r)
+        {
+            bool used = false;
+            for (int t = 0; t < nt && ! used; ++t) used = ! song.tracks[t].joined && song.tracks[t].send[r] > 0.0f;
+            if (used) { rackLate[r] = chainLate (song.racks[r].fx, rackPlugin[r]); rackLongest = juce::jmax (rackLongest, rackLate[r]); }
+        }
+        late += rackLongest + chainLate (song.masterFx, masterPlugin) + (outMode.load (std::memory_order_relaxed) == 0 ? outLim.latency() : 0);
+    }
+    pdcMaxLat.store (late, std::memory_order_relaxed);
     for (int t = 0; t < nt; ++t) pdcComp[t] = song.tracks[t].joined ? 0 : pdcLongest - pdcLatT[t].load (std::memory_order_relaxed);
 
     for (int t = 0; t < nt; ++t)
@@ -3741,18 +4100,8 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         for (int s = 0; s < kNumFxSlots; ++s)
         {
             if (s == eqBefore && tr.eqOn) eqState[t].process (tr, sr, l, r, n);
-            auto& proc = fxProc[t][s];
-            const int ft = tr.fx[s].type == kPluginFx ? 0 : tr.fx[s].type;
-            if (proc.getType() != ft) proc.setType (ft);
-            if (tr.fx[s].type == kPluginFx)
-            {
-                if (! tr.fx[s].bypass && fxPlugin[t][s]) { juce::MidiBuffer none; runPlugin (*fxPlugin[t][s], l, r, n, none, true); }
-            }
-            else if (ft != 0 && ! tr.fx[s].bypass)
-            {
-                if (ft == kFxSpectral) proc.setNoteHint (laneNoteHz (t));
-                proc.process (effFx[t][s], l, r, n, (float) bpmNow());
-            }
+            if (tr.fx[s].type == kFxSpectral && ! tr.fx[s].bypass) fxProc[t][s].setNoteHint (laneNoteHz (t));
+            runSlot (fxProc[t][s], tr.fx[s], fxPlugin[t][s].get(), effFx[t][s], l, r);
         }
 
         if (frzOn[t]) for (int i = 0; i < n; ++i) { l[i] += frz[t][0][(size_t) i]; r[i] += frz[t][1][(size_t) i]; } // the frozen slices of this lane
@@ -3813,6 +4162,7 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         scopeWrite[t].store (sw + (unsigned) n, std::memory_order_release);
     }
 
+    if (song.hqSound) mixDelay.run (outL, outR, n, rackLongest);
     // FX racks: run each assigned chain, add the result to the master bus
     for (int r = 0; r < kMaxRacks; ++r)
     {
@@ -3822,32 +4172,16 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
         float* rr = rk[r][1].data();
         for (int s = 0; s < kNumFxSlots; ++s)
         {
-            auto& proc = rackProc[r][s];
-            const int ft = rack.fx[s].type == kPluginFx ? 0 : rack.fx[s].type;
-            if (proc.getType() != ft) proc.setType (ft);
-            if (rack.fx[s].bypass) continue;
-            if (rack.fx[s].type == kPluginFx)
-            {
-                if (rackPlugin[r][s]) { juce::MidiBuffer none; runPlugin (*rackPlugin[r][s], l, rr, n, none, true); }
-            }
-            else if (ft != 0)
-                proc.process (rack.fx[s].p, l, rr, n, (float) bpmNow());
+            runSlot (rackProc[r][s], rack.fx[s], rackPlugin[r][s].get(), rack.fx[s].p, l, rr);
         }
+        if (song.hqSound) rackDelay[r].run (l, rr, n, rackLongest - rackLate[r]);
         const float g = rack.mute ? 0.0f : rack.level;
         for (int i = 0; i < n; ++i) { outL[i] += l[i] * g; outR[i] += rr[i] * g; }
     }
 
     for (int s = 0; s < kNumFxSlots; ++s)
     {
-        auto& proc = masterProc[s];
-        const int ft = song.masterFx[s].type == kPluginFx ? 0 : song.masterFx[s].type;
-        if (proc.getType() != ft) proc.setType (ft);
-        if (song.masterFx[s].type == kPluginFx)
-        {
-            if (! song.masterFx[s].bypass && masterPlugin[s]) { juce::MidiBuffer none; runPlugin (*masterPlugin[s], outL, outR, n, none, true); }
-        }
-        else if (ft != 0 && ! song.masterFx[s].bypass)
-            proc.process (effMFx[s], outL, outR, n, (float) bpmNow());
+        runSlot (masterProc[s], song.masterFx[s], masterPlugin[s].get(), effMFx[s], outL, outR);
     }
 
     float mpeakL = 0.0f, mpeakR = 0.0f;
@@ -3863,6 +4197,134 @@ void Engine::renderChunk (float* outL, float* outR, int n, double rowFrac)
     }
     masterScopeWrite.store (msw + (unsigned) n, std::memory_order_release);
     meterTo (masterLevel[0], mpeakL); meterTo (masterLevel[1], mpeakR);
+}
+
+// Audio clips (0.3.264): a recorded or loaded sound that starts on a row of a pattern and runs on at its own speed. A new clip on a track ends the one before it.
+void Engine::startClip (const AudioClip& k, double at, int pat)
+{
+    const int ld = song.leaderOf (juce::jlimit (0, juce::jmax (0, song.numTracks - 1), k.track));
+    bool joined = false;   // this clip goes on where the one before it on the track has just ended (the two halves of a split)
+    const double speed = k.bpm > 0.0f ? bpmNow() / k.bpm : 1.0; at *= speed;
+    bool straight = false;
+    if (k.cross && k.fadeIn > 0.0f && k.src != nullptr && ! k.mute && at < 0.01 && tapTrack != ld)   // (0.3.266) the clip before it goes on underneath, also past its end, while this one comes in
+        for (auto& c : clipVoice)
+            if (c.on && c.lane == ld && c.fade > 0.9f && c.cross <= 0.0f && (c.at < c.clip.length - c.clip.fadeOut || (c.clip.fadeOut <= 0.0f && c.at < c.clip.length + 20.0 / sr)))
+            {
+                c.cross = (float) (speed / (k.fadeIn * sr)); c.fade = 0.99999f;
+                c.straight = c.clip.src->id == k.src->id && c.clip.bpm == k.bpm && std::abs (c.clip.from + c.at - k.from - at) < 0.002;   // (the same sound going on: its two halves add up to what it was)
+                straight = straight || c.straight;
+            }
+    for (auto& c : clipVoice)
+        if (c.cross > 0.0f) continue;
+        else if (c.on && c.lane == ld && c.fade >= 1.0f) { if (c.at >= c.clip.length - 2.0 / sr) { c.on = false; joined = true; } else c.fade = 0.9999f; }   // (a short fade out, unless it was at its end)
+        else if (c.on && c.lane == ld && c.at >= c.clip.length && c.at < c.clip.length + 20.0 / sr) { c.on = false; joined = true; }
+    if (k.src == nullptr || k.mute || at >= k.length || tapTrack == ld || muteClips.load() == ld) return;               // (freezing: the clips of the track go on next to its frozen notes)
+    ClipVoice* to = nullptr;
+    for (auto& c : clipVoice) if (! c.on) { to = &c; break; }
+    if (to == nullptr) { to = &clipVoice[0]; for (auto& c : clipVoice) if (c.fade < to->fade) to = &c; }
+    to->cross = 0.0f; to->straight = straight; to->st.on = false;
+    to->clip = k; to->lane = ld; to->pat = pat; to->at = at; to->fade = 1.0f; to->in = at > 0.001 || (k.from > 0.0 && ! (k.fadeIn > 0.0f) && ! joined) ? 0.0f : 1.0f; to->on = true;
+}
+
+// Playback starts (or jumps) into the middle of the song: the clips that began earlier and still run are picked up where they would be now
+// (resync: after an edit while the song plays. A clip that plays already just goes on; one that is new here, or stands somewhere else now, takes the place of what plays.)
+void Engine::chaseClips (bool resync)
+{
+    if (! resync) for (auto& c : clipVoice) endClip (c);
+    if (song.order.empty()) return;
+    bool seen[kMaxTracks] {};
+    const double spr = 60.0 / juce::jmax (1.0, tempoNow()) / juce::jmax (1, song.lpb);
+    double back = 0.0;   // seconds from row 0 of the slot that is looked at to now
+    const bool one = liveMode.load();
+    for (int o = one ? 0 : orderPos, first = 1; o >= 0; --o, first = 0)
+    {
+        const int pi = one ? patternAt() : juce::jlimit (0, (int) song.patterns.size() - 1, song.order[(size_t) o]);
+        const auto& p = song.patterns[(size_t) pi];
+        if (first != 0) back = row * spr; else back += p.numRows * spr;
+        if (back > 3600.0) break;
+        for (int pass = 0; pass < (int) p.clips.size(); ++pass)   // the latest clip of every track first
+        {
+            const AudioClip* best = nullptr; int bl = 0;
+            for (const auto& k : p.clips)
+            {
+                const int ld = song.leaderOf (juce::jlimit (0, juce::jmax (0, song.numTracks - 1), k.track));
+                if (! seen[ld] && ! p.off[(size_t) ld] && k.row < p.numRows && (first == 0 || k.row < row) && (best == nullptr || k.row > best->row)) { best = &k; bl = ld; }
+            }
+            if (best == nullptr) break;
+            seen[bl] = true;
+            if (resync)
+            {
+                bool there = false;
+                for (const auto& c : clipVoice) if (c.on && c.lane == bl && c.fade >= 1.0f && c.pat == pi && c.clip.row == best->row && c.clip.src == best->src && c.clip.bpm == best->bpm && c.clip.mode == best->mode && std::abs (c.clip.from - best->from) < 1.0e-9) there = true;
+                if (there || best->src == nullptr || (back - best->row * spr) * (best->bpm > 0.0f ? bpmNow() / best->bpm : 1.0) >= best->length) continue;
+            }
+            startClip (*best, back - best->row * spr, pi);
+        }
+    }
+}
+
+void Engine::resyncClips()
+{
+    for (auto& c : clipVoice)   // what plays and is still in its pattern takes over its new settings; what is gone fades out
+    {
+        if (! c.on || c.fade < 1.0f) continue;
+        const AudioClip* now = nullptr;
+        if (c.pat >= 0 && c.pat < (int) song.patterns.size())
+            for (const auto& k : song.patterns[(size_t) c.pat].clips)
+                if (k.row == c.clip.row && k.src == c.clip.src && k.bpm == c.clip.bpm && k.mode == c.clip.mode && k.track < song.numTracks && song.leaderOf (k.track) == c.lane && std::abs (k.from - c.clip.from) < 1.0e-9) { now = &k; break; }
+        if (now == nullptr || now->mute || song.patterns[(size_t) c.pat].off[(size_t) c.lane]) c.fade = 0.9999f;
+        else c.clip = *now;
+    }
+    if (! sessionMode.load()) chaseClips (true);
+}
+
+template <class Fader, class Meter>
+void Engine::renderClips (int n, Fader& routeFader, Meter& sendMeter)
+{
+    const float out = (float) (1.0 / (0.006 * sr));
+    const double dt = 1.0 / sr;
+    for (auto& c : clipVoice)
+    {
+        if (! c.on) continue;
+        const auto& k = c.clip;
+        const auto& b = k.src->audio;
+        const int len = b.getNumSamples();
+        const float* a0 = b.getReadPointer (0); const float* a1 = b.getNumChannels() > 1 ? b.getReadPointer (1) : a0;
+        const double speed = k.bpm > 0.0f ? clipTempo() / k.bpm : 1.0, rate = k.src->rate, step = rate / sr * (k.mode == 1 ? speed : 1.0), go = dt * speed;
+        if (k.bpm > 0.0f && k.mode != 1 && ! c.st.on && std::abs (speed - 1.0) > 1.0e-5)   // (at its own tempo the sound plays as it is; from the moment the two differ it is stretched)
+            c.st.begin (b, rate, sr, k.mode, &k.src->hits (k.mode), (k.from + c.at) * rate);
+        const int lane = juce::jlimit (0, juce::jmax (0, song.numTracks - 1), c.lane), to = song.mixLane (lane);
+        const bool routed = to != lane;
+        float* l = routed ? lyTmp[0].data() : trk[to][0].data(); float* r = routed ? lyTmp[1].data() : trk[to][1].data();
+        if (routed) { std::fill_n (l, n, 0.0f); std::fill_n (r, n, 0.0f); }
+        hq::SincRead rd;
+        for (int i = 0; i < n; ++i)
+        {
+            if (c.at >= k.length && c.cross <= 0.0f) { if (k.fadeOut > 0.0f) { c.on = false; break; } if (c.fade >= 1.0f) c.fade = 0.99999f; }   // (cut off hard: 6 ms of what follows, fading, unless a clip goes on here)
+            const double pos = (k.from + c.at) * rate;
+            if (pos >= (double) len) { c.on = false; break; }
+            float g = k.gain * (c.cross > 0.0f && ! c.straight ? (float) std::sin (c.fade * MathConstants<float>::halfPi) : c.fade) * c.in;
+            if (c.at < k.fadeIn) g *= c.straight && c.cross <= 0.0f ? (float) (c.at / k.fadeIn) : (float) std::sin (c.at / k.fadeIn * MathConstants<double>::halfPi);
+            if (const double left = k.length - c.at; k.fadeOut > 0.0f && left < k.fadeOut && c.cross <= 0.0f) g *= (float) std::sin (left / k.fadeOut * MathConstants<double>::halfPi);
+            if (c.st.on) { float xl = 0.0f, xr = 0.0f; c.st.next (pos, xl, xr); l[i] += xl * g; r[i] += xr * g; }
+            else
+            {
+                rd.set (std::abs (pos - std::round (pos)) < 1.0e-6 ? std::round (pos) : pos, step);
+                const float x = rd.at (a0, len);
+                l[i] += x * g; r[i] += (a1 != a0 ? rd.at (a1, len) : x) * g;
+            }
+            c.at += go;
+            if (c.in < 1.0f) c.in = juce::jmin (1.0f, c.in + out);
+            if (c.fade < 1.0f && (c.fade -= c.cross > 0.0f ? c.cross : out) <= 0.0f) { c.on = false; break; }
+        }
+        hasInput[to] = true;
+        if (routed)
+        {
+            routeFader (lane, l, r);
+            for (int i = 0; i < n; ++i) { trk[to][0][(size_t) i] += l[i]; trk[to][1][(size_t) i] += r[i]; }
+            sendMeter (lane, l, r, 1.0f, 1.0f);
+        }
+    }
 }
 
 // Frozen tracks: a note of a frozen lane plays the slice that was recorded for it. The lookup, best first: the very same note in the same
@@ -3942,8 +4404,16 @@ void Engine::renderFrozen (int n)
                 if (v.pos < 0.0 || v.pos >= v.end || v.pos + 1.0 >= (double) len) { v.on = false; break; }
                 const int k = (int) v.pos;
                 const float f = (float) (v.pos - k);
-                ol[i] += (a[k] + (a[k + 1] - a[k]) * f) * v.gain;
-                orr[i] += (b[k] + (b[k + 1] - b[k]) * f) * v.gain;
+                if (song.hqSound && (f != 0.0f || v.step != 1.0))
+                {
+                    hq::SincRead rdr; rdr.set (v.pos, v.step);
+                    const float x = rdr.at (a, len); ol[i] += x * v.gain; orr[i] += (b != a ? rdr.at (b, len) : x) * v.gain;
+                }
+                else
+                {
+                    ol[i] += (a[k] + (a[k + 1] - a[k]) * f) * v.gain;
+                    orr[i] += (b[k] + (b[k + 1] - b[k]) * f) * v.gain;
+                }
                 v.pos += v.step;
                 if (v.fading) { v.gain -= fadeStep; if (v.gain <= 0.0f) { v.on = false; break; } }
             }
@@ -4103,6 +4573,7 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
     std::fill (std::begin (cpuAcc), std::end (cpuAcc), 0.0);
     hostTransport.bpm.store (bpmNow()); // tempo / position for hosted plug-ins (VST2 time info, VST3 play head)
     hostTransport.looping.store (loopPattern.load());
+    hostTransport.sigNum.store (song.sigNum); hostTransport.sigDen.store (song.sigDen);
 
     const int total = info.numSamples;
     if ((int) mixL.size() < total)
@@ -4111,6 +4582,7 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
         mixR.assign ((size_t) total, 0.0f);
         for (auto& t : trk) for (auto& c : t) c.assign ((size_t) total, 0.0f);
         for (auto& t : frz) for (auto& c : t) c.assign ((size_t) total, 0.0f);
+        for (auto& t : sideBuf) for (auto& c : t) c.assign ((size_t) total, 0.0f);
     }
     for (auto& r : rk) for (auto& c : r) if ((int) c.size() < total) c.assign ((size_t) total, 0.0f);
     if (pluginBuf.getNumSamples() < total) pluginBuf.setSize (kPluginChans, total, false, true, false);
@@ -4122,6 +4594,18 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
     {
         int chunk = total - done;
         double frac = 0.0;
+        const bool count = counting.load();
+        if (count && countTo < 1.0)
+        {
+            if (countLeft <= 0) { const double over = countTo; play (countOrder, countRow); samplesToRow = juce::jmin (0.0, over); playedSamples = (juce::int64) std::llround (-samplesToRow); }   // (the song begins at this sample; when the block did not allow that, it counts from where it should have been)
+            else { if (nBeatEvt < kMaxBeatEvt) beatEvt[nBeatEvt++] = { done, countLeft % countPer == 0, true }; --countLeft; countTo += countLen; }
+        }
+        if (counting.load())
+        {
+            chunk = juce::jmin (chunk, juce::jmax (16, (int) std::ceil (countTo)));
+            if (total - done - chunk < 16) chunk = total - done;
+            countTo -= chunk;
+        }
         hwChunkWall = hwBlockWall + (double) done * 1000.0 / sr;
         hwInOff = done;
         if (playing.load())
@@ -4139,11 +4623,12 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
             }
             else if (samplesToRow <= 0.0)
             {
+                if (passCount != roundSeen) { roundSeen = passCount; if (loopPattern.load() && roundN.load() < (int) roundAt.size()) { roundAt[(size_t) roundN.load()] = playedSamples.load(); roundN = roundN.load() + 1; } }
                 triggerRow();
                 if (playing.load())
                 {
-                    if (const int lp = juce::jmax (1, song.lpb); curRow % lp == 0 && nBeatEvt < kMaxBeatEvt)
-                        beatEvt[nBeatEvt++] = { done, curRow % (lp * 4) == 0 };   // a beat starts with this chunk (the first of every four is the accent)
+                    if (const int br = curRow % song.rowsPerBar(); br % song.rowsPerClick() == 0 && nBeatEvt < kMaxBeatEvt)
+                        beatEvt[nBeatEvt++] = { done, br == 0 };   // a beat starts with this chunk (the first of every bar is the accent)
                     rowSpr = samplesPerRow();
                     samplesToRow += rowSpr;
                     advanceRow();
@@ -4227,7 +4712,19 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
         }
     }
 
-    const bool soft = softClip.load();
+    const bool hqOut = song.hqSound;
+    const int om = outMode.load (std::memory_order_relaxed);
+    if (hqOut && om == 0)   // the new sound: a limiter that leaves everything below its ceiling alone
+    {
+        if (! limOn) { outLim.reset(); limOn = true; }
+        outLim.process (mixL.data(), mixR.data(), total);
+    }
+    else
+    {
+        limOn = false;
+        if (hqOut && om == 1) for (int i = 0; i < total; ++i) { mixL[(size_t) i] = outSh[0].tanh (mixL[(size_t) i]); mixR[(size_t) i] = outSh[1].tanh (mixR[(size_t) i]); }
+    }
+    const bool soft = softClip.load() && ! hqOut;
     auto* buf = info.buffer;
     for (int c = 0; c < buf->getNumChannels(); ++c)
     {
