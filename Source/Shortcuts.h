@@ -271,6 +271,7 @@ private:
         add ("pat.octdown", "Pattern", "Transpose -1 octave");
 
         add ("inst.newsynth", "Instrument", "New synth instrument");
+        add ("inst.newdrum", "Instrument", "New drum synth instrument");
         add ("inst.loadsample", "Instrument", "Load sample...", "ctrl + L");
         add ("inst.library", "Instrument", "Sample library (indexed)...");
         add ("inst.plugin", "Instrument", "New plug-in instrument...");

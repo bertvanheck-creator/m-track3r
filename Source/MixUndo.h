@@ -32,7 +32,7 @@ public:
     struct State
     {
         int numTracks = 0; float master = 0.8f;
-        float bpm = 125.0f; int lpb = 4, ticks = 6, sigNum = 4, sigDen = 4; bool hq = false;
+        float bpm = 125.0f; int lpb = 4, ticks = 6, sigNum = 4, sigDen = 4; bool hq = false; int trackerFx = 0;
         std::vector<TrackMix> tracks; FxLite masterFx[kNumFxSlots]; RackMix racks[kMaxRacks];
         juce::uint64 sig = 0;
     };
@@ -86,7 +86,7 @@ public:
     {
         State st;
         st.numTracks = s.numTracks; st.master = s.masterVol;
-        st.bpm = s.bpm; st.lpb = s.lpb; st.ticks = s.ticks; st.sigNum = s.sigNum; st.sigDen = s.sigDen; st.hq = s.hqSound;
+        st.bpm = s.bpm; st.lpb = s.lpb; st.ticks = s.ticks; st.sigNum = s.sigNum; st.sigDen = s.sigDen; st.hq = s.hqSound; st.trackerFx = s.trackerFx;
         auto lite = [] (const EffectSlot& e, FxLite& o)
         {
             o.type = e.type; o.bypass = e.bypass; o.side = e.side;
@@ -150,7 +150,7 @@ public:
             if (f.type != 0) for (int k = 0; k < kMaxFxParams; ++k) e.p[k] = f.p[k];
         };
         s.masterVol = st.master;
-        s.bpm = st.bpm; s.lpb = st.lpb; s.ticks = st.ticks; s.sigNum = st.sigNum; s.sigDen = st.sigDen; s.hqSound = st.hq;
+        s.bpm = st.bpm; s.lpb = st.lpb; s.ticks = st.ticks; s.sigNum = st.sigNum; s.sigDen = st.sigDen; s.hqSound = st.hq; s.trackerFx = st.trackerFx;
         for (size_t t = 0; t < st.tracks.size() && (int) t < s.numTracks && (int) t < kMaxTracks; ++t)
         {
             auto& tr = s.tracks[t]; const auto& m = st.tracks[t];

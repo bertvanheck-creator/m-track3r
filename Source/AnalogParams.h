@@ -75,6 +75,6 @@ inline bool vaSet (Instrument& in, const char* key, float v)
 inline void vaClamp (Instrument& in)
 {
     for (const auto& k : vaKeys()) if (k.ser != nullptr) k.set (in, juce::jlimit (k.lo, k.hi, k.get (in)));
-    in.engine = in.engine == 7 ? 7 : juce::jlimit (0, 4, in.engine);
+    in.engine = in.engine == 7 || in.engine == 8 ? in.engine : juce::jlimit (0, 4, in.engine);
 }
 }

@@ -18,6 +18,7 @@
 #include "ModSys.h"
 #include "VisualSettings.h"
 #include "VisualRig.h"
+#include "DrumPad.h"
 
 namespace tk
 {
@@ -570,6 +571,11 @@ struct Instrument
     float vwTip = 0.0f, vwTeeth = 0.0f;                    // the tip of the tongue 0 flat .. 1 curled up ("r"), hiss through the teeth 0 .. 1 ("s")
     float vwPalate = 0.0f, vwNasal = 0.0f, vwThroat = 0.0f; // the palate -1 flat .. 1 arched, the nose 0 closed .. 1 open, the throat -1 squeezed .. 1 wide
     float vwVib = 0.0f, vwVibRate = 5.5f;                  // vibrato depth (1 = +-1 semitone) that comes in after the start of a note, its speed Hz
+    // the drum synth (engine 8, 0.3.271): a kit of twelve pads, every one a drum voice of its own (DrumPad.h). The note in the octave picks the pad (C = pad 1);
+    // melodic: every note plays pad dkPad at the pitch of the note (an 808 bass line, a tuned tom)
+    std::array<DrumPad, 12> dPads {};
+    int dkMode = 0;                                        // 0 kit, 1 melodic
+    int dkPad = 0;                                         // the pad of the melodic mode
 
     static constexpr int kAdMax = 128;
     static constexpr int kAdShapes = 13;                   // smooth, organ, comb, random, square, triangle, vowel A E I O U, bell, drawn
@@ -743,7 +749,7 @@ struct Instrument
     // The sounds of the other synth models (0.3.127): when you choose another model the sound of the one you leave is kept here (index = engine, without the sample, which
     // stays with the instrument) and comes back when you choose it again (a layer remembers its own). Only the editor reads and writes it; the engine never does. Saved
     // with the song (only the models that were left), never inside a snapshot of this list itself.
-    std::array<std::shared_ptr<const Instrument>, 8> engStash;   // (index = engine; 6 is unused: the removed physical engine)
+    std::array<std::shared_ptr<const Instrument>, 9> engStash;   // (index = engine; 6 is unused: the removed physical engine; 8: the drum synth)
 
     // ext.Hardware (type == Hardware): the notes go out of a MIDI port to a synth, drum machine or keyboard outside the computer
     juce::String hwPort;                                   // name of the MIDI out port
@@ -797,6 +803,10 @@ struct Instrument
     float smpFine = 0.0f;           // cents of fine tuning (-100 .. 100)
     float smpVelVol = 1.0f;         // how much the velocity sets the loudness (1 = fully, 0 = every note equally loud)
     int smpMono = 0;                // 1: a new note of this sampler cuts the notes of it that still sound (on any track)
+    // Where a note of this sampler stands between left and right, and a slow vibrato of its own (0.3.267; an imported module uses them). Off by default.
+    int smpPanOn = 0;               // 1: every note starts at smpPan (with Song::trackerFx a note without it stays where the last pan command of its track put it)
+    float smpPan = 0.0f;            // -1 .. 1
+    float smpVibDepth = 0.0f, smpVibRate = 5.0f, smpVibRise = 0.0f;   // cents, Hz, the seconds it takes to reach its depth
     int chokeGroup = 0;             // 1 .. 4: a note cuts every sounding note of the samplers in the same group (an open hi-hat stops at the closed one)
     std::vector<int> slices;        // slice mode (sampler): start frame of every slice; key rootNote + i plays slice i at its original pitch
     int sliceRunOn = 0;             // (0.3.217) 1: a slice plays on past its end into the rest of the sample (until the note ends); 0: it stops where the next slice begins
@@ -930,12 +940,23 @@ struct Song
     // The sound of 0.3.264: samples in stereo and band-limited, saturation without aliasing, a limiter on the output, the new Reverb, delay compensation of the
     // built-in effects. Off in songs from before it (and in a song that does not say): they sound as they did. New songs have it on.
     bool hqSound = false;
+    // How the effect column works in detail (0.3.267). 0: as in every song before. 1: as in FastTracker 2 and ProTracker, 2: as in Impulse Tracker: the speed of vibrato and
+    // tremolo counts in 1/64 of a cycle per tick, a volume in a cell without a note changes the note that sounds, a track remembers its pan, a cut is short. Imports set it.
+    int trackerFx = 0;
+    // What the pressure lanes of the patterns do for plug-ins and hardware (0.3.269): 0 nothing (every song before), 1 aftertouch of the channel, 2 of the note. Set when pressure is recorded on one.
+    int pressOut = 0;
     int numTracks = 16;
     float masterVol = 0.8f;
     VisualSettings visual;              // the Visual synth: the picture made from the master output
     VisualRig visualRig;                // its macros, routes, looks per section, text and live decks (0.3.223)
     std::vector<Pattern> patterns;
     std::vector<int> order;
+    // Decks (0.3.267): a second arrangement to cross over to while the song plays (Decks.h, Engine::deckFade). The order list is deck A, orderB is deck B. No deck B: nothing
+    // of this is saved and the song plays as ever. An export plays deck A.
+    std::vector<int> orderB;
+    int xfadeBars = 4;                  // the bars a transition takes
+    int deckSeed = 7;                   // which cells change first
+    bool deckInTime = false;            // two patterns of different lengths: false = both are stretched to the length in between, true = each keeps its own rows and the shorter one repeats
     std::vector<Scene> scenes;          // the session view's rows (empty until the session view is first opened)
     int sessionQuant = 2;               // launch quantisation: 0 none (next row), 1 beat, 2 bar, 3 two bars, 4 four bars, 5 end of the clip
     std::vector<Instrument> instruments;

@@ -21,7 +21,7 @@ PLUG-INS
   VST3 plug-ins made for Linux: ~/.vst3, /usr/lib/vst3 and /usr/local/lib/vst3 are searched (change it in Config).
 
 NOT IN THE LINUX VERSION
-  The webcam scene, VST2 plug-ins, co-op through Steam (co-op over an address works).
+  The webcam scene, VST2 plug-ins, co-op through Steam (co-op over an address works), key pressure of a Hall-effect keyboard.
 
 MP3 AND VIDEO EXPORT
   Video export uses the program ffmpeg, MP3 export the LAME library (or ffmpeg). Many systems have them; if M-Track3r says one is missing:

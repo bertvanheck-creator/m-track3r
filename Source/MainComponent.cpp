@@ -9,6 +9,11 @@
 #include "AnalogTest.h"
 #include "HqTest.h"
 #include "WorkTest.h"
+#include "DeckTest.h"
+#include "KeyPressTest.h"
+#include "VoiceTest.h"
+#include "ModuleTest.h"
+#include "DrumTest.h"
 #include "ClapTest.h"
 #include "FilterTest.h"
 #include "SessionTest.h"
@@ -514,6 +519,7 @@ MainComponent::MainComponent()
         trackedit::run (song, from, [&] (const TrackRemap& m) { engine.remapTracks (m, gone); });
         afterTrackEdit (r, gone, fresh);
         grid.clearUndo(); laneView.clearUndo(); sessionView.clearUndo(); trackUndo.clear(); trackRedo.clear(); mixUndo.reset (song); undoorder::clear();   // (what was done here before has other tracks under it now)
+        if (visuals != nullptr) visuals->getDirector().forgetSteps();
         return true;
     };
     sessionView.onMixRoute = [this] (int t) { showMixRouteMenu (t); };
@@ -526,6 +532,7 @@ MainComponent::MainComponent()
     grid.onAutomationChanged = [this] { autoView.patternChanged(); };
     grid.onAddColumn = [this] (int t) { addColumn (t); };
     grid.onAddColumnLive = [this] (int t) { addColumn (t, true); };
+    grid.onKeyStrike = sampleView.onKeyStrike = [this] (int code) { return Config::get().keyStrike ? keyReader.strike (keySpotOfCode (code)) : -1; };   // (0.3.269)
     grid.onMidiDrop = [this] (const juce::File& f, int t, int r) { dropMidiFile (f, t, grid.orderIndex, r); };
     laneView.onMidiDrop = [this] (const juce::File& f, int t, int slot, int r) { dropMidiFile (f, t, slot, r); };
     grid.onRemoveColumn = [this] (int t) { removeColumn (t); };
@@ -1266,6 +1273,12 @@ MainComponent::MainComponent()
         }
         const bool shotGran = args.contains ("--shot-sample-gran");   // dev: the granular engine with all its groups
         if (shotGran && ! song.instruments.empty()) { song.instruments[0].type = Instrument::Synth; song.instruments[0].engine = args.contains ("--shot-sample-eng") ? argValue ("--shot-sample-eng").getIntValue() : 2; }
+        if (shotGran && ! song.instruments.empty() && song.instruments[0].engine == 8)   // dev (0.3.271): the drum synth with a kit (--shot-drum-kit N), a pad (--shot-drum-pad N) and a tab (--shot-drum-tab N)
+        {
+            const int kit = args.contains ("--shot-drum-kit") ? argValue ("--shot-drum-kit").getIntValue() : 0;
+            drum::applyKit (song.instruments[0].dPads, kit);
+            song.instruments[0].name = juce::String (drum::kits()[(size_t) juce::jlimit (0, (int) drum::kits().size() - 1, kit)].name) + " Kit";
+        }
         if (args.contains ("--shot-sample-wt") && ! song.instruments.empty())   // dev (0.3.245): "table,pos,warpMode,warp,fold" for a look at the wavetable picture
         {
             const auto v = juce::StringArray::fromTokens (argValue ("--shot-sample-wt"), ",", "");
@@ -1290,6 +1303,8 @@ MainComponent::MainComponent()
             }
         }
         if (shotGran) sampleView.showAdvancedSynth();
+        if (shotGran && sampleView.drumShown())
+            sampleView.drumPage().testShow (args.contains ("--shot-drum-pad") ? argValue ("--shot-drum-pad").getIntValue() : 0, args.contains ("--shot-drum-tab") ? argValue ("--shot-drum-tab").getIntValue() : 0);
         if (args.contains ("--shot-sample-fx") && ! song.instruments.empty())   // dev (0.3.213): reverb, delay and distortion in the effect slots of instrument 0
         {
             auto& m = song.instruments[0];
@@ -1535,7 +1550,7 @@ MainComponent::MainComponent()
         for (auto tok : juce::StringArray::fromTokens (args, true))
         {
             const juce::File f (tok.unquoted());
-            if (! tok.startsWith ("--") && f.existsAsFile() && (f.hasFileExtension ("tkr") || f.hasFileExtension ("xrns") || f.hasFileExtension ("mt2")))
+            if (! tok.startsWith ("--") && f.existsAsFile() && (f.hasFileExtension ("tkr") || f.hasFileExtension ("xrns") || isModuleFile (f) || f.hasFileExtension ("mt2")))
             {
                 loadFile (f);
                 break;
@@ -1566,6 +1581,38 @@ MainComponent::MainComponent()
         const auto out = juce::File (argValue ("--audit-grooves"));
         const bool verbose = args.contains ("--verbose");
         juce::MessageManager::callAsync ([out, verbose] { out.replaceWithText (runGrooveAudit (verbose)); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--drum-report")) // dev: every sound and kit of the drum synth rendered to WAV files in the given folder, with their measurements (0.3.271)
+    {
+        const auto dir = juce::File (argValue ("--drum-report"));
+        juce::MessageManager::callAsync ([dir] { dir.createDirectory(); dir.getChildFile ("report.txt").replaceWithText (runDrumReport (dir)); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--drum-gain-gen")) // dev: the pad level of every drum sound for its target loudness (0.3.271)
+    {
+        const auto out = juce::File (argValue ("--drum-gain-gen"));
+        juce::MessageManager::callAsync ([out] { out.replaceWithText (runDrumGainGen()); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--drum-kits-json")) // dev: every drum kit as a song instrument (JSON), to build songs with from outside (0.3.271)
+    {
+        const auto out = juce::File (argValue ("--drum-kits-json"));
+        juce::MessageManager::callAsync ([out]
+        {
+            juce::Array<juce::var> list;
+            for (int k = 0; k < (int) drum::kits().size(); ++k)
+            {
+                Instrument in = defaultSynth (8);
+                drum::applyKit (in.dPads, k);
+                in.name = drum::kits()[(size_t) k].name;
+                list.add (Song::instrumentToVar (in, false));
+            }
+            out.replaceWithText (juce::JSON::toString (juce::var (list)));
+            juce::JUCEApplication::quit();
+        });
+    }
+    if (args.contains ("--test-drums")) // dev: self-test of the drum synth (0.3.271), written to the given file
+    {
+        const auto out = juce::File (argValue ("--test-drums"));
+        juce::MessageManager::callAsync ([out] { out.replaceWithText (runDrumTests()); juce::JUCEApplication::quit(); });
     }
     if (args.contains ("--filter-report")) // dev: how the synth filters answer sine probes, resonance, loud inputs and fast sweeps (0.3.263), written to the given file
     {
@@ -1831,8 +1878,9 @@ MainComponent::MainComponent()
                 juce::Timer::callAfterDelay (2200, [w, mark] { mark (4, w->getContentComponent(), &w->getPanel().getView()); });
             });
             // 7 - 11: the other tabs of the song page, the automation, the extra layers and the camera scene (not turned on)
-            for (int n = 0; n < 5; ++n)
-                juce::Timer::callAfterDelay (liveAt + step * (n + 1), [this, mark, n]
+            // 12, 13: the morph, in the rack (also in a small window) and on the presets page
+            for (int n = 0; n < 8; ++n)
+                juce::Timer::callAfterDelay (liveAt + step * (n + 1) + (n > 5 ? 4000 : 0), [this, mark, n]
                 {
                     auto* w = visualSynth().getWindow(); if (w == nullptr) return;
                     auto& panel = w->getPanel();
@@ -1849,6 +1897,20 @@ MainComponent::MainComponent()
                         l.points = { { 0.0, 0.2f }, { 24.0, 0.25f }, { 32.0, 0.7f }, { 64.0, 0.35f } };
                     }
                     else if (n == 2) { page.showView (0); page.getBox().showTab (2); }
+                    else if (n >= 5)
+                    {
+                        auto& d = visualSynth().getDirector();
+                        if (n == 5)
+                        {
+                            { const juce::ScopedLock sl (song.lock); song.visualRig.routes.clear(); }
+                            visact::fadeTo (d, visPreset (6), 1, 0.5);
+                            d.setMorphScene (18); d.live.morphBlend = 26; d.setMorph (0.46f);
+                        }
+                        if (n == 6) w->setBounds (w->getX(), 40, 1116, 720);
+                        panel.showPage (n == 7 ? 3 : 0);
+                        panel.getRack().selectBlock (vbMorph);
+                        if (n == 7) w->setBounds (w->getX(), 40, 1500, 900);
+                    }
                     else if (n == 4)
                     {
                         { const juce::ScopedLock sl (song.lock); song.visual.set (vpLayer2, 0.0f); song.visual.set (vpLayer3, 0.0f); song.visual.set (vpScene, (float) kVisCameraScene); }
@@ -1861,10 +1923,11 @@ MainComponent::MainComponent()
                         panel.getRack().selectBlock (1);
                     }
                     juce::Timer::callAfterDelay (300, [w] { w->getContentComponent()->createComponentSnapshot (w->getContentComponent()->getLocalBounds(), true, 0.25f); });
-                    juce::Timer::callAfterDelay (2600, [w, n, mark] { mark (7 + n, w->getContentComponent(), &w->getPanel().getView()); });
+                    juce::Timer::callAfterDelay (n == 5 ? 6500 : 2600, [w, n, mark] { mark (7 + n, w->getContentComponent(), &w->getPanel().getView()); });
                 });
-            juce::Timer::callAfterDelay (liveAt + step * 6, [this, mark, dir, pump, offX]
+            juce::Timer::callAfterDelay (liveAt + step * 9 + 4000, [this, mark, dir, pump, offX]
             {
+                visualSynth().getDirector().stopMorph();
                 if (auto* w = visualSynth().getWindow()) w->getPanel().setMode (0);
                 { const juce::ScopedLock sl (song.lock); song.visual.set (vpScene, 0.0f); song.visualRig.mode = 0; }   // (not the camera: that would be a live take)
                 visualSynth().showExport (false);
@@ -1918,6 +1981,15 @@ MainComponent::MainComponent()
         versionCheck = std::make_unique<UpdateCheck>();
         versionCheck->ask ([out = juce::File (argValue ("--ask-version"))] (UpdateCheck::Result r) { out.replaceWithText ("status " + juce::String (r.status) + " reached " + juce::String ((int) r.reached) + " version " + r.version + " page " + r.page + juce::newLine); juce::JUCEApplication::quit(); });
     }
+    if (args.contains ("--shot-new")) // dev: the pictures of the manual that came with 0.3.267 only
+    {
+        juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-new"))]
+        {
+            Config::get().scheme = "Aurora"; Config::get().patternBg = 0; Config::get().chordColour = 0; applyConfig();   // (in memory only)
+            loadDemo (2); if (auto* w = getTopLevelComponent()) w->setSize (2048, 1104); setSize (2048, 1073);
+            newShots (dir); juce::JUCEApplication::quit();
+        });
+    }
     if (args.contains ("--shot-work")) // dev: the pictures of the manual that came with 0.3.266 only
     {
         juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-work"))]
@@ -1931,6 +2003,62 @@ MainComponent::MainComponent()
     {
         const auto out = juce::File (argValue ("--test-work"));
         juce::Timer::callAfterDelay (2000, [this, out] { out.replaceWithText (ftWork() + workTests()); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--test-keypress")) // dev: self-test of the pressure of a Hall-effect keyboard, without one (0.3.269; also part of --test-features)
+    {
+        const auto out = juce::File (argValue ("--test-keypress"));
+        juce::Timer::callAfterDelay (1500, [this, out] { out.replaceWithText (ftKeyPress() + keyPressureTests()); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--try-keypress")) // dev: somebody plays the real keyboard (the settings are changed in memory only)
+    {
+        juce::Timer::callAfterDelay (2000, [this, out = juce::File (argValue ("--try-keypress"))]
+        {
+            auto& cfg = Config::get(); const int k0 = cfg.keyPress; const bool s0 = cfg.keyStrike, j0 = cfg.keyjazz;
+            cfg.keyPress = 1; cfg.keyStrike = true; cfg.keyjazz = true; keyReader.testLog = true; keyReader.testLooks.reserve (400000); loadDemo (2); grid.setEditMode (false); grid.currentInst = 6; grid.cursorTrack = 8; keyReader.start(); keyTick.startTimer (5);
+            auto* t = new KeyTry(); auto* w = new juce::DialogWindow ("M-Track3r", cfg.theme().card, false, true); w->setUsingNativeTitleBar (true); w->setContentOwned (t, true); w->centreWithSize (t->getWidth(), t->getHeight());
+            w->setAlwaysOnTop (true); w->setVisible (true); w->toFront (true); t->grabKeyboardFocus();
+            auto strike = grid.onKeyStrike;
+            grid.onKeyStrike = [t, strike] (int code) { const double a = juce::Time::getMillisecondCounterHiRes(); const int v = strike (code); t->struck (code, v, juce::Time::getMillisecondCounterHiRes() - a); return v; };
+            t->onKey = [this] (const juce::KeyPress& k) { return grid.auditionKey (k.getKeyCode(), k.getTextCharacter()); };
+            struct Watch : juce::Timer { MainComponent& m; KeyTry* t; Watch (MainComponent& o, KeyTry* k) : m (o), t (k) { startTimer (5); } void timerCallback() override { for (auto& h : m.keyTouches) t->pressure (h.code, h.value); } };
+            auto watch = std::make_shared<std::unique_ptr<Watch>> (std::make_unique<Watch> (*this, t)); auto ended = std::make_shared<bool> (false);
+            auto done = [this, t, w, watch, ended, out, k0, s0, j0, strike]
+            {
+                if (*ended) return; *ended = true;
+                watch->reset(); out.replaceWithText (t->report()); grid.onKeyStrike = strike; keyTick.stopTimer(); keyReader.stop();
+                juce::String looks; for (auto& l : keyReader.testLooks) looks << juce::String (l.ms, 2) << " " << l.row << " " << l.col << " " << l.depth << "\n"; out.withFileExtension ("looks").replaceWithText (looks);
+                auto& c = Config::get(); c.keyPress = k0; c.keyStrike = s0; c.keyjazz = j0; w->setVisible (false); juce::JUCEApplication::quit();
+            };
+            t->onDone = done; juce::Timer::callAfterDelay (270000, done);
+        });
+    }
+    if (args.contains ("--shot-keypress")) // dev: the Key pressure page of the configuration, as the manual shows it
+    {
+        juce::Timer::callAfterDelay (1500, [this, f = juce::File (argValue ("--shot-keypress"))]
+        {
+            juce::PNGImageFormat png; f.deleteFile(); juce::FileOutputStream os (f); if (os.openedOk()) png.writeImageToStream (keyPressurePicture(), os);
+            juce::JUCEApplication::quit();
+        });
+    }
+    if (args.contains ("--test-keyboard")) // dev: the real keyboard, when it is on its cable
+    {
+        const auto out = juce::File (argValue ("--test-keyboard"));
+        juce::MessageManager::callAsync ([out] { keyboardReport (out); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--test-decks")) // dev: self-test of the two decks (0.3.267; also part of --test-features)
+    {
+        const auto out = juce::File (argValue ("--test-decks"));
+        juce::MessageManager::callAsync ([out] { out.replaceWithText (ftDecks()); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--test-voice")) // dev: self-test of the live voice (0.3.267; also part of --test-features)
+    {
+        const auto out = juce::File (argValue ("--test-voice"));
+        juce::MessageManager::callAsync ([out] { out.replaceWithText (ftVoice()); juce::JUCEApplication::quit(); });
+    }
+    if (args.contains ("--test-modules")) // dev: self-test of the import of .mod, .xm and .it (0.3.267; also part of --test-features)
+    {
+        const auto o = juce::File (argValue ("--test-modules"));
+        juce::MessageManager::callAsync ([o] { o.replaceWithText (ftModules()); juce::JUCEApplication::quit(); });
     }
     if (args.contains ("--test-hq")) // dev: self-test of the new sound, audio clips, the meter, side chains and undo (0.3.264; also part of --test-features)
     {
@@ -2212,8 +2340,12 @@ MainComponent::MainComponent()
             text << runRollSelectTests();
             text << ftDemoSongs();
             text << ftSpectral();
+            text << ftDecks();
+            text << ftVoice();
+            text << ftModules();
             text << ftHq();
             text << ftWork();
+            text << ftKeyPress() << keyPressureTests();
             text << ftClap();
             text << runSecurityTests();
             const int pat = song.order[0];
@@ -2923,8 +3055,9 @@ MainComponent::MainComponent()
             { BeatDialog p (song, grid); snap (p, "beat"); }
             { ColoursPanel p ([] {}); snap (p, "colours"); }
             { const juce::ScopedValueSetter<juce::String> clapDirs (Config::get().clapPaths, "C:\\Program Files\\Common Files\\CLAP");   // (a picture for everyone: no user name in a path)
-              ConfigDialog p (deviceManager, [] {}); p.setSize (juce::jmax (620, p.getWidth()), juce::jmax (520, p.getHeight()));
-              p.setCurrentTabIndex (0); snap (p, "config_general"); p.setCurrentTabIndex (3); snap (p, "config_display"); p.setCurrentTabIndex (4); snap (p, "config_shortcuts"); }
+              ConfigDialog p (deviceManager, keyReader, [] {}); p.setSize (juce::jmax (620, p.getWidth()), juce::jmax (520, p.getHeight()));
+              p.setCurrentTabIndex (0); snap (p, "config_general"); p.setCurrentTabIndex (4); snap (p, "config_display"); p.setCurrentTabIndex (5); snap (p, "config_shortcuts"); }
+            write (keyPressurePicture(), "config_keypress");
             { PluginPicker p (plugins, true, [] (const juce::PluginDescription&) {}); snap (p, "plugin_picker"); }
             { RackPanel p (song, [] (int, int, PluginAction) {}); p.setBounds (0, 0, 560, 640); snap (p, "rack"); }
             for (const auto& fxShot : { std::pair<int, const char*> { 1, "fx_filter" }, { 6, "fx_compress" }, { 2, "fx_delay" } })   // effect panels, with their example
@@ -3025,6 +3158,7 @@ MainComponent::MainComponent()
                 showView (View::Mixer); mixer.refresh(); shotMain ("mixer_groups");
                 engine.stop();
             }
+            newShots (dir); loadDemo (2);   // (0.3.267; a module is opened for one of them)
             // the Visual synth's window (drawn by the graphics card, so it comes a moment later), then the end
             visualManualShot (visualSynth(), dir.getChildFile ("visual_synth.png"), [] { juce::JUCEApplication::getInstance()->quit(); });
         });
@@ -3049,6 +3183,8 @@ MainComponent::MainComponent()
         juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-film"))] { makeFilm (dir); });
     if (args.contains ("--shot-lesson")) // dev: the raw material of the tutorial film (LessonFilm.inc), then quits
         juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-lesson"))] { makeLesson (dir); });
+    if (args.contains ("--shot-techno")) // dev: the raw material of the techno tutorial (TechnoFilm.inc), then quits
+        juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-techno")), script = juce::File (argValue ("--techno-script"))] { makeTechno (dir, script); });
     if (args.contains ("--shot-plates")) // dev: screens and looks for the second promotional film (PromoPlates.inc), then quits
         juce::Timer::callAfterDelay (1500, [this, dir = juce::File (argValue ("--shot-plates"))] { makePlates (dir); });
     if (args.contains ("--shot-promo")) // dev (0.3.249): a 60 s promotional film of the app into the given folder (PromoMaker.inc), then quits
@@ -3657,7 +3793,9 @@ MainComponent::MainComponent()
             juce::FileLogger dbg (out.withFileExtension ("dbg"), "import debug");
             juce::Logger::setCurrentLogger (&dbg);
             juce::String err, log;
-            const bool ok = in.getFileExtension().equalsIgnoreCase (".mt2") ? importMadTracker (in, *s, err) : importRenoise (in, *s, err);
+            ImportReport rep;
+            const bool ok = in.getFileExtension().equalsIgnoreCase (".mt2") ? importMadTracker (in, *s, err) : isModuleFile (in) ? importModule (in, *s, err, &rep) : importRenoise (in, *s, err);
+            if (rep.kind.isNotEmpty()) log << rep.kind << "\n" << rep.lines().joinIntoString ("\n") << "\n";
             log << "ok=" << (int) ok << " " << err << " tracks " << s->numTracks << " bpm " << s->bpm << " patterns " << (int) s->patterns.size() << "\n";
             log << "title: " << s->title << "\nsong notes:\n" << s->notes << "\n(end of the notes)\n";
             std::vector<int> uses (s->instruments.size() + 1, 0);
@@ -4311,7 +4449,7 @@ const char* MainComponent::shortcutIdFor (int menuId)
         { ModuleAddTrack, "module.addtrack" }, { ModuleRemoveTrack, "module.removetrack" },
         { PatBeat, "pat.beat" }, { PatNew, "pat.new" }, { PatDup, "pat.dup" }, { PatClear, "pat.clear" },
         { PatTranspUp, "pat.transpup" }, { PatTranspDown, "pat.transpdown" }, { PatOctUp, "pat.octup" }, { PatOctDown, "pat.octdown" },
-        { InstNewSynth, "inst.newsynth" }, { InstLoadSample, "inst.loadsample" }, { InstPlugin, "inst.plugin" }, { InstHardware, "inst.hardware" }, { InstLibrary, "inst.library" }, { InstLoadMulti, "inst.loadmulti" },
+        { InstNewSynth, "inst.newsynth" }, { InstNewDrum, "inst.newdrum" }, { InstLoadSample, "inst.loadsample" }, { InstPlugin, "inst.plugin" }, { InstHardware, "inst.hardware" }, { InstLibrary, "inst.library" }, { InstLoadMulti, "inst.loadmulti" },
         { InstShowPlugin, "inst.showplugin" }, { InstPluginList, "inst.pluginlist" }, { InstChangePlugin, "inst.changeplugin" }, { InstTrackMenu, "track.instmenu" }, { ModulePlugins, "module.plugins" }, { ModFxRack, "module.fxrack" }, { ModAddColumn, "track.addcolumn" }, { ModRemoveColumn, "track.removecolumn" }, { ModPianoRoll, "track.pianoroll" }, { PluginScan, "plugins.scan" }, { PluginRescan, "plugins.rescan" },
         { InstRecord, "inst.record" }, { ModNotes, "module.notes" }, { SampReverse, "samp.reverse" }, { SampNormalize, "samp.normalize" }, { SampFadeIn, "samp.fadein" },
         { SampFadeOut, "samp.fadeout" }, { SampCrop, "samp.crop" }, { SampDelete, "samp.delete" },
@@ -4852,6 +4990,14 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
             m.addSeparator();
             item (ModRecordTrack, "Record sound onto this track from here...");
             item (ModHqSound, "HQ sound for this song (stereo samples, clean drives, limiter, new reverb)", {}, true, song.hqSound);
+            {
+                juce::PopupMenu r;   // 0.3.267
+                r.addItem (ModFxRules, "M-Track3r (as in every song before)", true, song.trackerFx == 0);
+                r.addItem (ModFxRules + 1, "FastTracker 2 and ProTracker", true, song.trackerFx == 1);
+                r.addItem (ModFxRules + 2, "Impulse Tracker", true, song.trackerFx == 2);
+                m.addSubMenu ("The effect column of this song works as in", r);
+            }
+            item (ModImportReport, "Import report of the last module...", {}, lastImport.kind.isNotEmpty());
             m.addSeparator();
             addTrackItems (m, grid.cursorTrack);
             item (ModuleAddTrack, "Add track at the end", {}, song.numTracks < kMaxTracks);
@@ -4861,6 +5007,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
             item (ModuleRemoveTrack, "Remove last track", {}, song.numTracks > 1);
             break;
         case 3:
+            item (VoiceCmdId, "Play with your voice (hum, whistle or beatbox live)...");
             item (AudioToNotesCmd, "Audio to notes (hum a melody, beatbox a rhythm)...");
             item (PatBeat, "Beat generator...");
             item (PatGroove, "Groove pool...");
@@ -4913,7 +5060,7 @@ juce::PopupMenu MainComponent::getMenuForIndex (int index, const juce::String&)
             }
             break;
         case 4:
-            item (InstNewSynth, "New synth instrument"); item (InstLoadSample, "Load sample..."); item (InstLibrary, "Sample library (indexed: filter by kind, key, BPM)..."); item (InstLoadMulti, "Load multisample (SFZ / SoundFont)...");
+            item (InstNewSynth, "New synth instrument"); item (InstNewDrum, "New drum synth instrument"); item (InstLoadSample, "Load sample..."); item (InstLibrary, "Sample library (indexed: filter by kind, key, BPM)..."); item (InstLoadMulti, "Load multisample (SFZ / SoundFont)...");
             m.addSeparator();
             item (InstRecord, "Record audio into a new instrument...");
             item (InstFatten, "Fatten selected synth (fuller, wider)");
@@ -5022,6 +5169,8 @@ void MainComponent::menuItemSelected (int id, int)
         case TrackInsBefore: case TrackInsAfter: case TrackDup: case TrackLeft: case TrackRight: case TrackDelete: trackCommand (id, grid.cursorTrack); break;
         case ModuleAddTrack: addTrack (1); break;
         case ModHqSound: info.setHq (! song.hqSound); break;
+        case ModFxRules: case ModFxRules + 1: case ModFxRules + 2: { const juce::ScopedLock sl (song.lock); song.trackerFx = id - ModFxRules; break; }
+        case ModImportReport: showImportReport(); break;
         case ModuleRemoveTrack: addTrack (-1); break;
         case PatNew: orderCommand (OrderList::NewPattern); break;
         case PatDup: orderCommand (OrderList::DupPattern); break;
@@ -5045,6 +5194,7 @@ void MainComponent::menuItemSelected (int id, int)
         case TuningCmd: showTuning(); break;
         case RiffCmd: showRiffs(); break;
         case AudioToNotesCmd: showAudioToNotes(); break;
+        case VoiceCmdId: showVoice(); break;
         case LearnCmd: showLearn(); break;
         case SongMapCmd: showSongMap(); break;
         case CoopCmd: showCoop(); break;
@@ -5060,6 +5210,17 @@ void MainComponent::menuItemSelected (int id, int)
                 const juce::ScopedLock sl (song.lock);
                 Instrument in = vaInit();   // the default synth is the analog engine, everything on default
                 in.name = "Synth " + juce::String (song.instruments.size());
+                song.instruments.push_back (std::move (in));
+            }
+            selectInstrument ((int) song.instruments.size() - 1);
+            break;
+        }
+        case InstNewDrum:   // 0.3.271: the drum synth, with the 808 kit on its twelve pads
+        {
+            {
+                const juce::ScopedLock sl (song.lock);
+                Instrument in = defaultSynth (8);
+                in.name = "Drums " + juce::String (song.instruments.size());
                 song.instruments.push_back (std::move (in));
             }
             selectInstrument ((int) song.instruments.size() - 1);
@@ -5131,7 +5292,7 @@ void MainComponent::menuItemSelected (int id, int)
         }
         case WinColours: showColours(); break;
         case WinVisuals: visualSynth().showWindow(); break;
-        case ModuleShortcuts: case HelpKeys: showConfig (4); break;
+        case ModuleShortcuts: case HelpKeys: showConfig (5); break;
         case HelpManual:   // the manual is one HTML file next to the program; it opens in the web browser
         {
             const auto f = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getSiblingFile ("manual.html");
@@ -5705,6 +5866,84 @@ void MainComponent::refreshStructure()
     grid.repaint();
 }
 
+// dev: the Key pressure page with a key that is held (in memory only: the settings stay as they are)
+juce::Image MainComponent::keyPressurePicture()
+{
+    auto& cfg = Config::get(); const juce::ScopedValueSetter<int> on (cfg.keyPress, 1), vol (cfg.mpePressure, 2);
+    KeyPressureReader r; r.testDepth ({ 4, 2 }, 0);
+    ConfigDialog p (deviceManager, r, [] {}); p.setCurrentTabIndex (3); p.setLookAndFeel (&laf); p.resized();
+    if (auto* page = dynamic_cast<KeyPressurePage*> (p.getTabContentComponent (3))) page->testShow ("Z", 186, 0.58f);
+    juce::Image img (juce::Image::ARGB, p.getWidth(), p.getHeight(), true, juce::SoftwareImageType());
+    { juce::Graphics g (img); g.fillAll (cfg.theme().card); p.paintEntireComponent (g, true); }
+    p.setLookAndFeel (nullptr);
+    return img;
+}
+
+// dev: the parts of --test-keypress that need the main window: the keys of the pattern editor, the recording, the settings
+juce::String MainComponent::keyPressureTests()
+{
+    juce::String log;
+    auto line = [&log] (const juce::String& what, bool ok, const juce::String& detail = {}) { log << "key pressure: " << what << ": " << (ok ? "OK" : "FAIL") << (detail.isEmpty() ? juce::String() : " (" + detail + ")") << juce::newLine; };
+    auto& cfg = Config::get();
+    const int k0 = cfg.keyPress, o0 = cfg.keyPressOut, m0 = cfg.mpePressure; const float s0 = cfg.keyPressStart, c0 = cfg.keyPressCurve; const bool v0 = cfg.keyStrike, kj = cfg.keyjazz, rv = cfg.recordVelocity;
+    deviceManager.removeAudioCallback (&player); keyTick.stopTimer(); keyReader.stop();
+    struct Back { std::function<void()> f; ~Back() { f(); } } back { [&]
+    {
+        cfg.keyPress = k0; cfg.keyPressOut = o0; cfg.mpePressure = m0; cfg.keyPressStart = s0; cfg.keyPressCurve = c0; cfg.keyStrike = v0; cfg.keyjazz = kj; cfg.recordVelocity = rv;
+        engine.stop(); grid.setEditMode (false); engine.loopPattern = false; keyTouches.clear(); deviceManager.addAudioCallback (&player);
+    } };
+    cfg.keyPressOut = 1; cfg.mpePressure = 1; cfg.keyPressStart = 1.5f; cfg.keyPressCurve = 1.0f; cfg.keyStrike = false; cfg.keyjazz = true; cfg.recordVelocity = true;
+    loadDemo (2); showView (View::Pattern); engine.stop(); engine.prepareToPlay (512, 44100.0);
+    juce::AudioBuffer<float> buf (2, 512); auto run = [&] (int n) { for (int i = 0; i < n; ++i) { buf.clear(); engine.getNextAudioBlock ({ &buf, 0, 512 }); } };
+    const auto z = keySpotOfCode ('Z'), b = keySpotOfCode ('B');
+    if (! z.ok() || ! b.ok())   // (the keyboard is read on Windows only)
+    {
+       #if JUCE_WINDOWS
+        line ("the note keys are found", false);
+       #endif
+        return log;
+    }
+    double ms = 5000.0; auto tick = [&] (int n) { for (int i = 0; i < n; ++i) { ms += 5.0; keyPressureTick (ms); } };
+    grid.setEditMode (false); grid.cursorTrack = 8; grid.currentInst = 6;
+    keyReader.testDepth (z, 0); keyReader.testDepth (b, 0);
+    auto amp = [&] (int note) { for (auto& h : grid.heldKeyNotes()) if (h.note == note) return engine.testPressure (h.track, h.note).amp; return -1.0f; };
+    {
+        cfg.keyPress = 0; grid.auditionKey ('Z', 'z'); run (2); keyReader.testDepth (z, 240); tick (40);
+        const int zn = grid.heldKeyNotes().front().note; const bool off = amp (zn) == 1.0f && keyTouches.empty() && keyReader.testWanted().empty(); grid.testReleaseKeys();
+        line ("off: the keyboard is not asked anything and a note is as always", off);
+        cfg.keyPress = 2; keyReader.testDepth (z, 60); grid.auditionKey ('Z', 'z'); grid.auditionKey ('B', 'b'); run (2); tick (4); const int bn = grid.heldKeyNotes().back().note;
+        const bool asked = keyReader.testWanted().size() == 2; keyReader.testDepth (z, 240); keyReader.testDepth (b, 70); tick (4); run (4);
+        line ("two held keys: each note has its own pressure", asked && std::abs (amp (zn) - 2.0f) < 0.01f && amp (bn) == 1.0f, juce::String (amp (zn), 2) + " and " + juce::String (amp (bn), 2));
+        cfg.mpePressure = 2; keyReader.testDepth (b, 240); tick (4); const auto f = engine.testPressure (grid.heldKeyNotes().back().track, bn); line ("the pressure moves the filter instead", f.filt > 2.9f && f.amp == 1.0f); cfg.mpePressure = 1;
+        grid.testReleaseKeys(); tick (2); line ("let go: the keyboard is left alone again", keyReader.testWanted().empty() && keyTouches.empty());
+        cfg.keyPress = 1; keyReader.testDepth (z, 245); grid.auditionKey ('Z', 'z'); run (2); tick (60); const float home = amp (zn); keyReader.testDepth (z, 150); tick (20); const float up = amp (zn); keyReader.testDepth (z, 245); tick (4);
+        line ("after the strike: nothing until the key is let up and pushed again", home == 1.0f && up == 1.0f && amp (zn) > 1.95f, juce::String (home, 2) + " " + juce::String (up, 2) + " " + juce::String (amp (zn), 2)); grid.testReleaseKeys(); tick (1);
+    }
+    {
+        cfg.keyPress = 0; keyReader.testStrike = 40; grid.auditionKey ('Z', 'z'); const float full = engine.testPressure (grid.heldKeyNotes().front().track, grid.heldKeyNotes().front().note).vol; grid.testReleaseKeys();
+        cfg.keyStrike = true; grid.auditionKey ('Z', 'z'); const float soft = engine.testPressure (grid.heldKeyNotes().front().track, grid.heldKeyNotes().front().note).vol; grid.testReleaseKeys();
+        grid.setEditMode (true); grid.orderIndex = 0; grid.cursorTrack = 12; grid.cursorRow = 9; grid.field = 0; auto& p = song.patterns[(size_t) song.order[0]]; const int note = 60;
+        grid.keyNote ('Z', note, -1); grid.testReleaseKeys(); const int v1 = p.at (9, 12).vol; keyReader.testStrike = -1; grid.cursorRow = 11; grid.keyNote ('Z', note, -1); grid.testReleaseKeys(); const int v2 = p.at (11, 12).vol;
+        line ("velocity: off as always, on it is in the note and in the volume column", full == 1.0f && std::abs (soft - 40.0f / 127.0f) < 0.01f && v1 == 40 && v2 == kNone, juce::String (soft, 2) + ", column " + juce::String (v1)); cfg.keyStrike = false;
+    }
+    for (const bool plug : { false, true })
+    {   // recorded: the pressure lane of the note's column; a note that is only played leaves none
+        loadDemo (2); showView (View::Pattern); grid.orderIndex = 0; grid.follow = true; grid.setEditMode (true); grid.cursorTrack = 12; grid.field = 0; engine.loopPattern = true; cfg.keyPress = 2;
+        if (plug) { const juce::ScopedLock sl (song.lock); grid.currentInst = 6; song.instruments[6].type = Instrument::Plugin; song.tracks[song.leaderOf (12)].inst = 6; }
+        auto& pt = song.patterns[(size_t) song.order[0]]; const int lead = song.leaderOf (12);
+        auto lane = [&] () -> const AutoLane* { for (auto& l : pt.lanes) if (l.track == lead && l.param == mpeLaneParam (12 - lead, 1)) return &l; return nullptr; };
+        engine.play (0, 0); auto step = [&] { run (4); grid.testFrame(); tick (4); }; for (int i = 0; i < 6; ++i) step();
+        cfg.keyPress = 1; keyReader.testDepth (z, 245); grid.keyNote ('Z', 60, -1); for (int i = 0; i < 12; ++i) step(); grid.filmKeyUp ('Z'); const bool none = lane() == nullptr; for (int i = 0; i < 6; ++i) step();
+        cfg.keyPress = 2; keyReader.testDepth (z, 70); grid.keyNote ('Z', 62, -1); for (int i = 0; i < 24; ++i) { keyReader.testDepth (z, 70 + i * 7); step(); } grid.filmKeyUp ('Z'); for (int i = 0; i < 4; ++i) step();
+        const auto* l = lane(); float hi = 0.0f; int n = 0; if (l != nullptr) for (auto& q : l->points) { hi = juce::jmax (hi, q.value); ++n; }
+        line (plug ? "recorded on a plug-in: the song says where the pressure goes" : "recorded: a pushed note has its pressure in the pattern, a played one leaves none, and after it there is none", none && l != nullptr && n > 5 && hi > 0.9f && l->points.back().value == 0.0f && song.pressOut == (plug ? 1 : 0),
+              juce::String (n) + " points, up to " + juce::String (hi, 2) + ", song " + juce::String (song.pressOut));
+        engine.stop(); grid.setEditMode (false);
+    }
+    loadDemo (2);
+    return log;
+}
+
 // dev: the parts of --test-work that need the main window itself
 juce::String MainComponent::workTests()
 {
@@ -5909,6 +6148,8 @@ void MainComponent::dragOperationEnded (const juce::DragAndDropTarget::SourceDet
 void MainComponent::refreshAll()
 {
     clipEditor.reset();          // (the clip it was on is gone with the song)
+    engine.deckFade (0.0f, 0); engine.forgetCues();   // another song: deck A
+    if (voiceWin != nullptr) if (auto* p = dynamic_cast<VoicePanel*> (voiceWin->getContentComponent())) p->songChanged();
     sampleView.clearHistory();   // a whole song was replaced: old sample states no longer apply
     for (auto* w : fxWindows) w->dismiss();   // ... and neither do the effect windows (removed a moment later: a key in one of them may have led here)
     lastSyncTrack = -1;
@@ -5981,6 +6222,8 @@ void MainComponent::applyConfig()
     engine.softClip = cfg.softClip; engine.outMode = cfg.outMode;
     engine.dcFilter = cfg.dcFilter;
     live.on = cfg.metronome; live.volume = cfg.metroVol;
+    if (cfg.keyPress != 0 || cfg.keyStrike) keyReader.start(); else keyReader.stop();   // (0.3.269: off = the keyboard is never asked anything)
+    if (cfg.keyPress != 0) { if (! keyTick.isTimerRunning()) keyTick.startTimer (5); } else if (keyTick.isTimerRunning()) { keyTick.stopTimer(); keyPressureTick (0.0); }
     metroToggle.setToggleState (cfg.metronome, juce::dontSendNotification);
     kjToggle.setToggleState (cfg.keyjazz, juce::dontSendNotification);
     // top bar + panels: tag the components whose fonts follow the top font slider, and refit the text boxes in them
@@ -6019,6 +6262,13 @@ void MainComponent::timerCallback()
     }
     if (const double nowA = juce::Time::getMillisecondCounterHiRes() / 1000.0; nowA - lastA11y > 2.0) { lastA11y = nowA; a11y::nameEverything(); }   // names for screen readers on what was opened since
     history.poll (song);
+    engine.prepareDecks();   // (0.3.267)
+    if (const float b = engine.decksLive() && engine.isPlaying() && ! engine.isLive() ? engine.getDeckNow() : -1.0f; b != shownDeck)   // (the pattern editor follows deck A: say it when something else sounds)
+    {
+        if (b > 0.0f) statusLbl.setText (b >= 1.0f ? juce::String ("Deck B plays (the crossfader of the Song map)") : "From deck A to B: " + juce::String (juce::roundToInt (b * 100.0f)) + " % is deck B", juce::dontSendNotification);
+        else if (b == 0.0f && shownDeck > 0.0f) statusLbl.setText ("Deck A plays", juce::dontSendNotification);
+        shownDeck = b;
+    }
     mixUndo.poll (song, true);
     if (midiMoved) refreshMidiMoved();
     tempoSync.tick (song);
@@ -6443,6 +6693,44 @@ void MainComponent::applyMpeExpression()
         const double bend = mpe.bendSemis (c, s, mem ? 0 : engine.previewBendRange (t, ch.note), ! off);   // (the pitch wheel: the range of the Play page of the synth, when it has one)
         engine.previewExpression (t, ch.note, bend, filt, amp);
         grid.recordExpression (ch.note, (float) bend, pr, sl);   // while recording: into the pattern's automation
+    }
+}
+
+// The note keys that are held on a Hall-effect keyboard: what their pressure does now (message thread, every 5 ms). Built-in instruments: volume or filter, as "Pressure controls" says; plug-ins and
+// hardware: aftertouch. While recording it goes into the pattern, as the pressure of an MPE controller does.
+void MainComponent::keyPressureTick (double ms)
+{
+    const auto& cfg = Config::get();
+    if (cfg.keyPress == 0) { keyTouches.clear(); keyReader.follow (0, {}); return; }
+    std::vector<KeyTouch> now;
+    auto see = [&] (int code, int track, int note)
+    {
+        for (auto& t : keyTouches) if (t.code == code && t.track == track && t.note == note) { now.push_back (t); return; }
+        KeyTouch t; t.code = code; t.track = track; t.note = note; t.spot = keySpotOfCode (code);
+        if (t.spot.ok()) now.push_back (t);
+    };
+    for (auto& h : grid.heldKeyNotes()) see (h.code, h.track, h.note);
+    for (auto& h : sampleView.heldKeys) see (h.code, h.track, h.note);
+    keyTouches = std::move (now);
+    std::vector<KeySpot> spots; for (auto& t : keyTouches) spots.push_back (t.spot);
+    keyReader.follow (0, spots);
+    for (auto& t : keyTouches)
+    {
+        const float p = t.feed (keyReader.travel (t.spot), ms, cfg.keyPress, cfg.keyPressStart, cfg.keyPressCurve);
+        if (t.told < 0.0f && p <= 0.0f) continue;                       // never pushed: the note is left alone
+        if (std::abs (p - t.told) > 0.002f || (p == 0.0f && t.told != 0.0f)) { t.told = p; t.toldMs = ms; }
+        else if (ms - t.toldMs > 60.0) continue;                        // (a little longer than it moves: a hardware cable gets fewer steps, and then the last one)
+        float filt = 0.0f, amp = 1.0f;
+        if (! engine.previewMpeOff (t.track, t.note)) mpeExpressionFx (cfg.mpePressure, 0, t.told, 0.0f, filt, amp);
+        engine.previewPressure (t.track, t.note, filt, amp, t.told, cfg.keyPressOut);
+        if (grid.recordKeyPressure (t.code, t.note, t.told))
+        {
+            // recorded on a plug-in or hardware: the song says that its pressure lanes go there as aftertouch (songs from before never do)
+            auto outside = [this] (int i) { return i >= 0 && i < (int) song.instruments.size() && (song.instruments[(size_t) i].type == Instrument::Plugin || song.instruments[(size_t) i].type == Instrument::Hardware); };
+            if (cfg.keyPressOut != 0 && song.pressOut != cfg.keyPressOut && (outside (grid.currentInst) || outside (song.tracks[song.leaderOf (juce::jlimit (0, song.numTracks - 1, t.track))].inst)))
+            { const juce::ScopedLock sl (song.lock); song.pressOut = cfg.keyPressOut; }
+        }
+        if (ms - keySaidMs > 100.0) { keySaidMs = ms; statusLbl.setText ("Key pressure:  " + noteName (t.note) + "  " + juce::String (juce::roundToInt (t.told * 100.0f)) + " %", juce::dontSendNotification); }
     }
 }
 
@@ -6994,6 +7282,7 @@ void MainComponent::putTakes (const std::vector<RecTake>& takes, int chosen, int
 void MainComponent::recordOntoTrack (int track, int slot, int row)
 {
     if (recWin != nullptr) { recWin->toFront (true); return; }
+    voiceWin.reset();
     track = song.leaderOf (track);
     RecordPanel::WithSong ws;
     auto bpm = std::make_shared<float> (0.0f);   // the tempo the takes were played to (0: it moves during the song, so they keep their own speed)
@@ -7043,6 +7332,7 @@ void MainComponent::recordInto (int inst, bool created)
         return;
     }
     const int count = (int) song.instruments.size();
+    voiceWin.reset();
     auto* p = new RecordPanel (deviceManager);
     auto closeWin = [this, created, inst, count]
     {
@@ -7188,6 +7478,7 @@ void MainComponent::markCleanSoon() // refreshAll and plug-in loading may still 
     markClean();
     history.reset (song);
     mixUndo.reset (song); undoorder::clear(); trackUndo.clear(); trackRedo.clear();
+    if (visuals != nullptr) visuals->getDirector().newSong();   // (another song: its looks are not steps back for this one)
     juce::Component::SafePointer<MainComponent> sp (this);
     juce::Timer::callAfterDelay (700, [sp] { if (sp != nullptr) sp->markClean(); });
 }
@@ -7325,7 +7616,7 @@ void MainComponent::openSong()
 {
     confirmDiscard ([this]
     {
-        chooser = std::make_unique<juce::FileChooser> ("Open song", defaultDir (Config::get().songPath), "*.tkr;*.xrns;*.mt2");
+        chooser = std::make_unique<juce::FileChooser> ("Open song", defaultDir (Config::get().songPath), "*.tkr;*.xrns;*.mt2;*.mod;*.xm;*.it;mod.*");
         chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                               [this] (const juce::FileChooser& fc)
         {
@@ -7398,12 +7689,15 @@ void MainComponent::loadFile (const juce::File& f)
     bool ok;
     juce::String err = "Not a valid song file: " + f.getFileName();
     const auto ext = f.getFileExtension().toLowerCase();
-    const bool imported = ext == ".xrns" || ext == ".mt2";
+    const bool module = ext != ".tkr" && isModuleFile (f);   // (0.3.267: .mod, .xm, .it)
+    const bool imported = ext == ".xrns" || ext == ".mt2" || module;
+    ImportReport report;
     {
         const TrustedShare share (f);   // (network paths in the file only on the server the file itself is on)
         const juce::ScopedLock sl (song.lock);
         if (ext == ".xrns") ok = importRenoise (f, song, err);
         else if (ext == ".mt2") ok = importMadTracker (f, song, err);
+        else if (module) ok = importModule (f, song, err, &report);
         else ok = song.fromVar (juce::JSON::parse (f));
         if (ok && imported) song.hqSound = true;   // (0.3.264: an imported song is a new one here)
     }
@@ -7419,6 +7713,13 @@ void MainComponent::loadFile (const juce::File& f)
     if (Config::get().playAfterLoad) playSong();
     else if (engine.isPlaying()) engine.stop();   // opening a song never starts it unless "Play after loading" is on
     juce::Logger::writeToLog ("Opened " + f.getFullPathName() + (engine.isPlaying() ? " (playing)" : " (stopped)"));
+    lastImport = std::move (report); lastImportName = f.getFileName();
+    if (module)   // what a module has that a song here cannot say: in the status line, in the trouble log, and in full under Module > Import report
+    {
+        const auto l = lastImport.lines();
+        statusLbl.setText (lastImport.kind + " opened" + (l.isEmpty() ? juce::String (": everything came along") : ". " + juce::String (l.size()) + (l.size() == 1 ? " thing" : " things") + " could not come along as it was: see Module > Import report"), juce::dontSendNotification);
+        for (const auto& x : l) juce::Logger::writeToLog ("Import of " + lastImportName + ": " + x);
+    }
     {
         // samples / multisamples the song names on another computer of the network were not opened (see pathMayBeOpened)
         juce::StringArray blocked;
@@ -7437,6 +7738,13 @@ void MainComponent::loadFile (const juce::File& f)
             juce::Logger::writeToLog (msg);
         }
     }
+}
+
+void MainComponent::showImportReport()
+{
+    const auto l = lastImport.lines();
+    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Import report", lastImportName + ", " + lastImport.kind + "\n\n"
+        + (l.isEmpty() ? juce::String ("Everything in this module came along.") : "Not, or not quite, as it was in the module:\n\n- " + l.joinIntoString ("\n- ")), {}, this);
 }
 
 MainComponent::ExportOptions MainComponent::exportOptionsFromConfig()
@@ -9910,6 +10218,7 @@ void MainComponent::showSongMap()
     sm->currentSlot = [this] { return grid.orderIndex; };
     sm->onJump = [this] (int i) { if (i >= 0 && i < (int) song.order.size()) orderList.onSelect (i); };
     sm->onChanged = [this] { refreshStructure(); if (orderList.isVisible()) orderList.refresh(); };
+    sm->onOpenPattern = [this] (int pat) { openPianoRoll (grid.cursorTrack, pat); };
     openToolWindow (songMapWin, sm, "Song map", true);
 }
 
@@ -9964,6 +10273,29 @@ void MainComponent::showRiffs()
     rd->onChanged = [this] { grid.repaint(); };
     riffWin.reset();
     openToolWindow (riffWin, rd, "Microtonal riffs");
+}
+
+void MainComponent::showVoice()
+{
+    if (voiceWin != nullptr) { voiceWin->toFront (true); return; }
+    recWin.reset();   // (one window at a time holds the microphone)
+    auto* p = new VoicePanel (deviceManager, song, engine);
+    p->target = [this]() -> std::pair<int, int> { return { juce::jlimit (0, juce::jmax (0, song.numTracks - 1), grid.cursorTrack), grid.currentInst }; };
+    p->cursor = [this]() -> std::pair<int, int> { return { grid.orderIndex, grid.cursorRow }; };
+    p->capture.edit = [this] (int pat, const std::function<void (Pattern&)>& f) { grid.editAt (pat, f); };
+    p->changed = [this] { refreshStructure(); grid.repaint(); };
+    p->playPattern = [this] (int bars) { const int slot = grid.orderIndex; engine.stop(); engine.loopPattern = true; engine.playCounted (slot, 0, bars); };
+    p->stopSong = [this] { engine.stop(); engine.loopPattern = false; };
+    p->makeDrums = [this] (std::array<int, 3>& t)
+    {
+        std::array<int, kBeatVoices> lanes {}, inst {};
+        if (! prepareBeatLanes (lanes, inst, 4, "909")) return false;
+        for (int k = 0; k < 3; ++k) t[(size_t) k] = lanes[(size_t) k];
+        return true;
+    };
+    p->onClose = [this] { juce::MessageManager::callAsync ([this] { voiceWin.reset(); }); };
+    openToolWindow (voiceWin, p, "Play with your voice");
+    p->listen();
 }
 
 void MainComponent::showAudioToNotes()
@@ -10169,7 +10501,7 @@ void MainComponent::showColours()
 
 void MainComponent::showConfig (int tab)
 {
-    auto* dlg = new ConfigDialog (deviceManager, [this] { saveAudioState(); applyConfig(); });
+    auto* dlg = new ConfigDialog (deviceManager, keyReader, [this] { saveAudioState(); applyConfig(); });
     dlg->setCurrentTabIndex (tab);
     juce::DialogWindow::LaunchOptions o;
     o.content.setOwned (dlg);
@@ -10184,5 +10516,8 @@ void MainComponent::showConfig (int tab)
 #include "PromoPlates.inc"
 #include "PromoFilm.inc"
 #include "LessonFilm.inc"
+#include "TechnoFilm.inc"
 #include "WorkShots.inc"
+#include "NewShots.inc"
+
 } // namespace tk

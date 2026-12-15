@@ -380,6 +380,38 @@ inline juce::String runVisualRigTests()
         const auto& zp = visParams()[(size_t) vpZoom];
         const bool mid = std::abs (half.get (vpZoom) - (a.get (vpZoom) + b.get (vpZoom)) * 0.5f) < 1.0e-4f * (zp.hi - zp.lo) + 1.0e-5f;
         const bool ends = visLerp (a, b, 0.0f, a) == a && visLerp (a, b, 1.0f, b) == b;
+        {   // the morph (VisualMorph.h): every look between is inside the ranges, the scenes of both are in it, B with its own colours; kept, it can be morphed again
+            juce::Random q (5);
+            juce::StringArray wrong;
+            for (int n = 0; n < 400; ++n)
+            {
+                const auto x = visRandom (q), y = n % 3 == 0 ? visOnlyScene (x, q.nextInt (kNumVisDrawnScenes)) : visRandom (q);
+                const int blend = visMorphBlend (q.nextInt (visMorphNames().size()));
+                if (visHybrid (x, y, 0.0f, blend) != x || visHybrid (x, y, 1.0f, blend) != y) wrong.add ("ends");
+                for (float m : { 0.02f, 0.3f, 0.499f, 0.5f, 0.77f, 0.98f })
+                {
+                    const auto h = visHybrid (x, y, m, blend);
+                    const auto lh = visLayers (h), lx = visFewerLayers (visLayers (x), 2), ly = visFewerLayers (visLayers (y), 2);   // (there is room for two of each)
+                    bool hasB1 = false, hasA = false;
+                    for (auto& l : lh) { hasB1 = hasB1 || (l.scene == ly[0].scene && l.palette == ly[0].palette); for (auto& o : lx) hasA = hasA || (l.scene == o.scene && l.palette == o.palette); }
+                    if (! hasB1 || ! hasA || lh.size() > 3) wrong.add ("scenes at " + juce::String (m));
+                    for (int i = 0; i < kNumVisParams; ++i) if (! (h.get (i) >= visParams()[(size_t) i].lo && h.get (i) <= visParams()[(size_t) i].hi)) wrong.add (visParams()[(size_t) i].key);
+                    VisualSettings back; back.fromVar (juce::JSON::parse (juce::JSON::toString (h.toVar())));
+                    for (int i = 0; i < kNumVisParams; ++i) if (std::abs (back.get (i) - h.get (i)) > 1.0e-4f) wrong.add (juce::String ("saved ") + visParams()[(size_t) i].key);
+                    const auto again = visHybrid (h, x, 0.5f, blend);
+                    if (visLayers (again).size() > 3) wrong.add ("again");
+                }
+            }
+            wrong.removeDuplicates (false);
+            check ("morph: 2400 looks between two random ones hold the scenes of both, stay inside the ranges and can be saved and morphed again", wrong.isEmpty(), wrong.joinIntoString (", ").substring (0, 200));
+        }
+        {   // what the first layers are: the one that is seen the least is left out
+            VisualSettings s; s.set (vpScene, 1); s.set (vpLayer2, 1 + 2); s.set (vpMix, 0.1f); s.set (vpBlend, 1); s.set (vpLayer3, 1 + 3); s.set (vpMix3, 0.5f); s.set (vpBlend3, 25); s.set (vpPalette3, 1 + 9);
+            const auto two = visFewerLayers (visLayers (s), 2);
+            VisualSettings t; visPutLayers (t, two);
+            check ("three scenes to two: the faintest one goes, the others keep their order, colours and mix", two.size() == 2 && two[0].scene == 1 && two[1].scene == 3 && two[1].palette == 9
+                       && t.choice (vpLayer2) == 4 && t.choice (vpPalette2) == 10 && t.get (vpMix) == 0.5f && t.choice (vpLayer3) == 0);
+        }
         check ("mutate: a little stays close, far goes far, all inside the ranges; morph: the sliders slide, the ends are A and B exactly",
                nearD * 3.0f < farD && inside && mid && ends, juce::String (nearD / 50.0f, 2) + " vs " + juce::String (farD / 50.0f, 2));
     }
@@ -417,6 +449,109 @@ inline juce::String runVisualRigTests()
         int found = 0;
         for (int i = 0; i < kVisPads; ++i) { bool f = false; visLookByName (rig.live.pads[(size_t) i], base, &f); found += f ? 1 : 0; }
         check ("live: the 16 pads hold looks that exist", found == kVisPads, juce::String (found));
+    }
+    {   // the morph in the brain: one look all the way, and what is kept is exactly what was on the screen
+        VisualRig rig; rig.soft = 2; VisSongMap map; VisLiveState live; VisualBrain b;
+        VisualSettings base = visPreset (6, {});
+        for (int id : { (int) vpMirrorX, (int) vpMirrorY, (int) vpKaleido, (int) vpTile, (int) vpInvert, (int) vpGrade }) base.set (id, visParams()[(size_t) id].def);
+        base.set (vpLayer2, 0.0f); base.set (vpLayer3, 0.0f);
+        for (int i = 0; i < 60; ++i) stepAt (b, base, rig, map, live, 0, false, dt);
+        live.morphB = visOnlyScene (base, 20); live.morphOn = true; live.morphBlend = 26;
+        bool oneLook = true, jump = false; float before = -1.0f;
+        for (int i = 1; i <= 80; ++i)
+        {
+            live.morph = 0.01f * (float) i;
+            stepAt (b, base, rig, map, live, 0, false, dt);
+            oneLook = oneLook && ! b.composite().hasB && b.composite().a.settings.choice (vpLayer2) == 21 && b.composite().a.settings.choice (vpBlend) == 26;
+            const float mix = b.composite().a.settings.get (vpMix);
+            jump = jump || mix < before || mix > before + 0.02f + (before < 0.0f ? 1.0f : 0.0f); before = mix;
+        }
+        check ("morph: goes on without a seam, as one look with both scenes in it", oneLook && ! jump, "at 80 %: " + juce::String (before, 3));
+        stepAt (b, base, rig, map, live, 0, false, dt);
+        const auto was = b.composite().a;
+        const int slot = b.composite().slotA;
+        base = b.morphedLook(); live.morphOn = false; live.morph = 0.0f; b.forgetCommand();
+        stepAt (b, base, rig, map, live, 0, false, dt);
+        const auto is = b.composite().a;
+        bool same = ! b.composite().hasB && b.composite().slotA == slot && is.settings == was.settings && std::abs (is.time - was.time) < 0.2f && is.time >= was.time;
+        for (int i = 0; i < 60; ++i) { stepAt (b, base, rig, map, live, 0, false, dt); same = same && ! b.composite().hasB; }
+        check ("\"Keep this mix\": the same picture goes on, without a fade or a jump", same);
+        // from there on into a third scene, all the way; B is the look then
+        live.morphB = visOnlyScene (base, 30); live.morphOn = true;
+        int fades = 0;
+        for (int i = 1; i <= 100; ++i) { live.morph = 0.01f * (float) i; stepAt (b, base, rig, map, live, 0, false, dt); fades += b.composite().hasB ? 1 : 0; }
+        const auto end = b.composite().a.settings;
+        base = live.morphB; live.morphOn = false; live.morph = 0.0f;
+        stepAt (b, base, rig, map, live, 0, false, dt);
+        check ("morph: a kept mix goes on into a third scene, and ends as that scene alone", end.choice (vpScene) == 30 && end.choice (vpLayer2) == 0 && b.composite().a.settings == end && ! b.composite().hasB && fades == 0,
+               juce::String (fades) + " steps faded");
+    }
+    {   // Reset and "centre": a picture that has turned and slid away stands in the middle again
+        VisualRig rig; VisSongMap map; VisLiveState live; VisualBrain b;
+        VisualSettings base; base.set (vpScene, 6); base.set (vpDriftX, 0.8f); base.set (vpDriftY, -0.6f); base.set (vpSpin, 0.7f); base.set (vpHueCycle, 0.5f);
+        rig.routes.push_back ({ kVisSrcBeat, vpPalette, 1.0f, 0.0f, 180.0f, 1 });
+        auto away = [&] { const auto& f = b.composite().a; return std::abs (f.driftX) + std::abs (f.driftY) + std::abs (f.angle); };
+        for (int i = 0; i < 400; ++i) stepAt (b, base, rig, map, live, 0, false, dt);
+        const float off1 = away();
+        base.set (vpDriftX, 0.0f); base.set (vpDriftY, 0.0f); base.set (vpSpin, 0.0f);   // (the sliders by hand at 0: the picture stays where it is)
+        for (int i = 0; i < 60; ++i) stepAt (b, base, rig, map, live, 0, false, dt);
+        const float off2 = away();
+        VisualBrain c = b;
+        auto keptBase = base; auto keptRig = rig;
+        base = visResetLook (base, base.choice (vpScene)); rig.routes.clear();
+        b.restart();
+        bool faded = false;
+        for (int i = 0; i < 60; ++i) { stepAt (b, base, rig, map, live, 0, false, dt); faded = faded || b.composite().hasB; }
+        const auto r = b.composite().a;
+        check ("Reset: the scene stands in the middle, upright and at the start of its movement, with everything back to normal", off1 > 1.0f && off2 > 0.5f && away() < 1.0e-4f && faded && ! b.composite().hasB
+                   && r.settings.choice (vpScene) == 6 && r.settings.choice (vpPalette) == visParams()[vpPalette].def && r.time < 1.6f && r.hue < 0.03f,
+               "was " + juce::String (off1, 2) + ", " + juce::String (off2, 2) + ", is " + juce::String (away(), 4) + ", time " + juce::String (r.time, 2) + ", hue " + juce::String (r.hue, 2));
+        // once more when nothing in the settings differs any more: the same picture begins anew
+        for (int i = 0; i < 200; ++i) stepAt (b, base, rig, map, live, 0, false, dt);
+        const float late = b.composite().a.time;
+        b.restart();
+        for (int i = 0; i < 60; ++i) stepAt (b, base, rig, map, live, 0, false, dt);
+        check ("Reset: also when every setting is normal already", late > 3.0f && b.composite().a.time < 1.6f && ! b.composite().hasB, juce::String (late, 2) + " -> " + juce::String (b.composite().a.time, 2));
+        // only the middle: the rest of the look goes on, and the way back is a smooth one
+        keptBase.set (vpRotate, 90.0f);
+        keptRig.routes.clear();   // (no fade from one palette into the next while the angle is followed here)
+        for (int i = 0; i < 90; ++i) stepAt (c, keptBase, keptRig, map, live, 0, false, dt);
+        float lastX = c.composite().a.driftX, lastAngle = c.composite().a.angle, step = 0.0f;
+        const float t0 = c.composite().a.time;
+        c.centre (keptBase.get (vpRotate)); keptBase.set (vpRotate, 0.0f);
+        for (int i = 0; i < 120; ++i)
+        {
+            stepAt (c, keptBase, keptRig, map, live, 0, false, dt);
+            const auto& f = c.composite().a;
+            auto turn = [] (float v, float period) { return std::abs (v - period * std::round (v / period)); };
+            step = juce::jmax (step, turn (f.driftX - lastX, 2.0f), turn (f.angle - lastAngle, juce::MathConstants<float>::twoPi));
+            lastX = f.driftX; lastAngle = f.angle;
+        }
+        // the same in the middle of a transition from a look with an angle of its own
+        VisualBrain w; VisualSettings tilted; tilted.set (vpRotate, 60.0f); tilted.set (vpDriftX, 0.7f); VisualSettings next = visPreset (4, {}); next.set (vpRotate, -30.0f); next.set (vpSpin, 0.0f); next.set (vpDriftX, 0.0f); next.set (vpDriftY, 0.0f);
+        for (int i = 0; i < 200; ++i) stepAt (w, tilted, VisualRig(), map, live, 0, false, dt);
+        w.startTransition (tilted, 1, 8.0);
+        for (int i = 0; i < 60; ++i) stepAt (w, next, VisualRig(), map, live, 0, false, dt);
+        float angA = w.composite().a.angle, angB = w.composite().b.angle, jumpMid = 0.0f;
+        const bool mid = w.composite().hasB;
+        w.centre (next.get (vpRotate)); next.set (vpRotate, 0.0f);
+        for (int i = 0; i < 110; ++i)
+        {
+            stepAt (w, next, VisualRig(), map, live, 0, false, dt);
+            jumpMid = juce::jmax (jumpMid, std::abs (w.composite().a.angle - angA), std::abs (w.composite().b.angle - angB));
+            angA = w.composite().a.angle; angB = w.composite().b.angle;
+        }
+        check ("... also during a transition, both pictures without a jump", mid && w.composite().hasB && jumpMid > 0.0f && jumpMid < 0.15f && std::abs (angA) < 1.0e-3f && std::abs (angB) < 1.0e-3f, "largest step " + juce::String (jumpMid, 3));
+        check ("\"Only centre the scene\": glides to the middle and upright, and the scene goes on", c.isCentred() && std::abs (lastX) < 1.0e-3f && std::abs (lastAngle) < 1.0e-3f && step > 0.0f && step < 0.35f && c.composite().a.time > t0 + 1.0f,
+               "largest step " + juce::String (step, 3));
+        // a preset picked after a picture that slid away starts in the middle too
+        VisualBrain d; VisualSettings slid; slid.set (vpDriftX, 0.9f); slid.set (vpSpin, 0.5f); slid.set (vpHueCycle, 0.8f);
+        VisualRig plain;
+        for (int i = 0; i < 300; ++i) stepAt (d, slid, plain, map, live, 0, false, dt);
+        d.startTransition (slid, 1, 2.0);
+        VisualSettings still; still.set (vpScene, 9); still.set (vpHueCycle, 0.0f);
+        for (int i = 0; i < 90; ++i) stepAt (d, still, plain, map, live, 0, false, dt);
+        check ("a preset that does not turn or slide comes in centred and in its own colours, whatever was there before", d.isCentred() && ! d.composite().hasB && d.composite().a.hue == 0.0f);
     }
     {   // the user's own presets: a file of their own, found by name and by V80
         const auto f = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("mt3r-visual-presets-test.json");
@@ -727,7 +862,7 @@ public:
         dir.createDirectory();
         log.clear();
         getSynth().showWindow();
-        later (1200, [this] { if (film.isEmpty()) drawScenes(); else drawFilm(); });
+        later (1200, [this] { if (film.isEmpty()) { director(); drawScenes(); } else drawFilm(); });
     }
     // (dev, --vis-film 20,21) only a strip of pictures of these scenes over a few seconds, one sheet per scene, then done: no full screen
     juce::Array<int> film;
@@ -770,6 +905,46 @@ private:
     {
         log << "visual drawing: " << what << (ok ? " OK" : " FAIL") << (detail.isEmpty() ? juce::String() : "  (" + detail + ")") << "\n";
         dir.getChildFile ("t_visuals.txt").replaceWithText (log);
+    }
+    // What the buttons do to the song: Reset, Undo, the morph that is kept, cancelled and finished
+    void director()
+    {
+        auto& d = getSynth().getDirector();
+        auto& song = d.getSong();
+        const auto was = visact::read (song); const auto wasRig = visact::readRig (song);
+        auto look = visPreset (9, was); look.set (vpDriftX, 0.4f); look.set (vpQuality, 1.0f);
+        d.forgetSteps();
+        visact::apply (song, look);
+        visact::editRig (song, [] (VisualRig& r) { r.mode = 0; r.macros[1].value = 0.9f; r.macros[1].name = "Mine"; r.evolve = 0.4f; r.routes = { { kVisSrcBeat, vpZoom, 0.3f, 0.0f, 100.0f, 0 } };
+                                                   VisLane l; l.target = vpGlow; l.points.push_back ({ 0.0, 0.2f }); l.points.push_back ({ 8.0, 0.8f }); r.lanes.clear(); r.lanes.push_back (l); r.text.title = "Title"; });
+        const auto rigBefore = visact::readRig (song);
+        d.resetScene();
+        const auto now = visact::read (song); const auto rig = visact::readRig (song);
+        check ("Reset: the same scene and quality, every setting normal, macros in the middle, no routes, no wandering; names, curves and text stay",
+               now == visResetLook (look, look.choice (vpScene)) && now.get (vpQuality) == 1.0f && rig.macros[1].value == 0.5f && rig.macros[1].name == "Mine" && rig.routes.empty() && rig.evolve == 0.0f
+                   && rig.lanes.size() == 1 && d.curvesOn() == 1 && rig.text.title == "Title");
+        const bool back = d.stepBack();
+        const auto rigBack = visact::readRig (song);
+        check ("Undo brings back the look, the macros and the routes", back && visact::read (song) == look && VisualRig::JSON (rigBack.toVar()) == VisualRig::JSON (rigBefore.toVar()) && ! d.canStepBack());
+        visact::editRig (song, [] (VisualRig& r) { r.routes.clear(); r.lanes.clear(); r.evolve = 0.0f; r.macros = VisualRig().macros; });
+        d.setMorphScene (14); d.live.morphBlend = 30;
+        d.setMorph (0.4f);
+        const auto want = visHybrid (look, visOnlyScene (look, 14), 0.4f, 30);
+        const bool kept = d.keepMorph() && visact::read (song) == want && ! d.live.morphOn;
+        d.setMorph (0.7f); d.stopMorph();
+        const bool cancelled = visact::read (song) == want && ! d.live.morphOn;
+        d.setMorphScene (3); d.morphOver (0.0);
+        const bool done = visact::read (song) == visOnlyScene (want, 3) && ! d.live.morphOn;
+        const bool steps = d.stepBack() && visact::read (song) == want && d.stepBack() && visact::read (song) == look && ! d.canStepBack();
+        check ("morph: keep, cancel, all the way, and back again step by step", kept && cancelled && done && steps, juce::String ((int) kept) + juce::String ((int) cancelled) + juce::String ((int) done) + juce::String ((int) steps));
+        look.set (vpRotate, 45.0f); visact::apply (song, look);
+        d.centreScene();
+        auto mid = look; for (int id : { (int) vpRotate, (int) vpSpin, (int) vpDriftX, (int) vpDriftY }) mid.set (id, 0.0f);
+        check ("\"Only centre the scene\" changes only turning and sliding", visact::read (song) == mid && d.stepBack() && visact::read (song) == look);
+        visact::apply (song, was);
+        visact::editRig (song, [&wasRig] (VisualRig& r) { r = wasRig; });
+        d.forgetSteps();
+        d.setMorphLook (visPreset (27), visPresetName (27)); d.live.morphBlend = kVisFirstMorph;
     }
     void capture (std::vector<VisFrame> frames, int w, int h, int times, std::function<void (std::vector<juce::Image>)> then)
     {
@@ -920,6 +1095,9 @@ private:
             if (id == vpMix || id == vpBlend) base.set (vpLayer2, 1 + 4);
             if (id == vpMask2) { base.set (vpLayer2, 1 + 4); base.set (vpMix, 0.8f); base.set (vpBlend, 1); }
             if (id == vpMix3 || id == vpBlend3 || id == vpMask3) { base.set (vpLayer3, 1 + 4); base.set (vpMix3, 0.8f); }
+            if (id == vpBlend || id == vpBlend3) { base.set (vpMix, 0.55f); base.set (vpMix3, 0.55f); }
+            if (id == vpPalette2) { base.set (vpLayer2, 1 + 4); base.set (vpMix, 0.8f); base.set (vpPalette, 3); }
+            if (id == vpPalette3) { base.set (vpLayer3, 1 + 4); base.set (vpMix3, 0.8f); base.set (vpPalette, 3); }
             if (id >= vpKnobB1 && id <= vpKnobB4) { base.set (vpLayer2, 1 + 4); base.set (vpMix, 0.8f); base.set (vpBlend, 0); }
             if (id >= vpKnobC1 && id <= vpKnobC4) { base.set (vpLayer3, 1 + 4); base.set (vpMix3, 0.8f); }
             if (id == vpPunch || id == vpFlash || id == vpStrobe) base.set (id, 0.0f);
@@ -945,7 +1123,7 @@ private:
             cases->push_back ({ id, base, changed, name });
             if (p.choices != nullptr && id != vpScene && id != vpLayer2 && id != vpLayer3)   // every choice of a list does something of its own
                 for (int c = 0; c < visNumChoices (id); ++c)
-                    if (c != changed.choice (id) && c != base.choice (id)) { auto other = base; other.set (id, (float) c); cases->push_back ({ id, base, other, name + " " + juce::String (c) }); }
+                    if (c != changed.choice (id) && c != base.choice (id) && ! ((id == vpPalette2 || id == vpPalette3) && c == 1 + 3)) { auto other = base; other.set (id, (float) c); cases->push_back ({ id, base, other, name + " " + juce::String (c) }); }
         }
         std::vector<VisFrame> frames;
         for (auto& c : *cases)
@@ -1009,6 +1187,108 @@ private:
                     }
                 sheet (shots, names, 9, "knobs_" + juce::String (first / 5) + ".png");
             }
+            drawBlends();
+        });
+    }
+
+    // every way to put a layer on the picture: on two pairs of scenes, also as the third layer on two others; a mix of 0 is the picture without it, and a
+    // mix of 1 of the morphs is the layer alone. Then the reset, and a whole morph step by step.
+    void drawBlends()
+    {
+        auto with = [] (int under, int over, int blend, float mix, int slot = 1)
+        {
+            VisualSettings s;
+            s.set (vpTrails, 0.0f); s.set (vpPunch, 0.0f); s.set (vpFlash, 0.0f);
+            s.set (vpScene, (float) under); s.set (vpPalette, 4); 
+            if (slot == 2) { s.set (vpLayer2, 1 + 1); s.set (vpMix, 0.6f); s.set (vpBlend, 1); }
+            s.set (slot == 1 ? vpLayer2 : vpLayer3, (float) (over + 1)); s.set (slot == 1 ? vpMix : vpMix3, mix); s.set (slot == 1 ? vpBlend : vpBlend3, (float) blend);
+            s.set (slot == 1 ? vpPalette2 : vpPalette3, 1 + 6);
+            auto f = visTestFrame (s); f.beat = 0.8f; return f;
+        };
+        auto plain = [] (int scene, int palette) { VisualSettings s; s.set (vpTrails, 0.0f); s.set (vpPunch, 0.0f); s.set (vpFlash, 0.0f); s.set (vpScene, (float) scene); s.set (vpPalette, (float) palette); auto f = visTestFrame (s); f.beat = 0.8f; return f; };
+        std::vector<VisFrame> frames;
+        for (auto pair : { std::pair<int, int> { 6, 7 }, std::pair<int, int> { 4, 36 } })
+        {
+            frames.push_back (plain (pair.first, 4)); frames.push_back (plain (pair.second, 6));
+            for (int b = 0; b < kNumVisBlends; ++b) frames.push_back (with (pair.first, pair.second, b, 0.55f));
+            for (int b = 0; b < kNumVisBlends; ++b) { frames.push_back (with (pair.first, pair.second, b, 0.002f)); frames.push_back (with (pair.first, pair.second, b, 1.0f)); }
+        }
+        const size_t third = frames.size();
+        frames.push_back (with (6, 36, 0, 0.0f, 2));
+        for (int b = 0; b < kNumVisBlends; ++b) frames.push_back (with (6, 36, b, 0.55f, 2));
+        capture (std::move (frames), kW, kH, 6, [this, third] (std::vector<juce::Image> v)
+        {
+            const int n = kNumVisBlends, per = 2 + 3 * n;
+            if ((int) v.size() != 2 * per + 1 + n) { check ("blends drawn", false, getSynth().getWindow()->getPanel().getView().getError()); drawTransitions(); return; }
+            const auto names = juce::StringArray::fromTokens (TK_VIS_BLENDS, "|", "");
+            juce::StringArray weak, dark, same, start, end;
+            for (int p = 0; p < 2; ++p)
+            {
+                const auto* base = v.data() + p * per;
+                std::vector<juce::Image> shots { base[0], base[1] }; juce::StringArray titles { "the scene", "the layer" };
+                for (int b = 0; b < n; ++b)
+                {
+                    const auto& mid = base[2 + b]; const auto& lo = base[2 + n + 2 * b]; const auto& hi = base[3 + n + 2 * b];
+                    float mean = 0, bright = 0; light (mid, mean, bright);
+                    const float d = difference (mid, base[0]);
+                    log << "    " << names[b] << (p == 0 ? " (fractal on horizon)" : " (mandala on plasma)") << ": from the scene " << juce::String (d, 2) << ", from the layer " << juce::String (difference (mid, base[1]), 2)
+                        << ", at 0 " << juce::String (difference (lo, base[0]), 2) << ", at 1 " << juce::String (difference (hi, base[1]), 2) << ", light " << juce::String (mean, 1) << "\n";
+                    if (d < 1.0f) weak.add (names[b] + " " + juce::String (d, 2));
+                    if (! mid.isValid() || mean < 3.0f || mean > 245.0f) dark.add (names[b] + " " + juce::String (mean, 1));
+                    if (difference (lo, base[0]) > 1.0f) start.add (names[b] + " " + juce::String (difference (lo, base[0]), 2));
+                    if (visBlendMorphs (b) && difference (hi, base[1]) > 0.6f) end.add (names[b] + " " + juce::String (difference (hi, base[1]), 2));
+                    if (p == 1) for (int c = 0; c < b; ++c) if (difference (mid, base[2 + c]) < 0.8f) same.add (names[b] + " / " + names[c]);
+                    shots.push_back (mid); titles.add (names[b]);
+                }
+                sheet (shots, titles, 6, p == 0 ? "blends_horizon.png" : "blends_plasma.png");
+            }
+            check (juce::String (n) + " ways to put on a layer: each one changes the picture and leaves it visible", weak.isEmpty() && dark.isEmpty(), weak.joinIntoString (", ") + " / " + dark.joinIntoString (", "));
+            check ("no two of them look the same", same.isEmpty(), same.joinIntoString (", "));
+            check ("a mix of almost nothing is the scene without the layer", start.isEmpty(), start.joinIntoString (", "));
+            check ("Crossfade and the ten morphs: a mix of 1 is the layer alone, in its own colours", end.isEmpty(), end.joinIntoString (", "));
+            juce::StringArray weak3; std::vector<juce::Image> shots; juce::StringArray titles;
+            for (int b = 0; b < n; ++b)
+            {
+                const float d = difference (v[third + 1 + (size_t) b], v[third]);
+                if (d < 1.0f) weak3.add (names[b] + " " + juce::String (d, 2));
+                shots.push_back (v[third + 1 + (size_t) b]); titles.add (names[b]);
+            }
+            sheet (shots, titles, 6, "blends_third.png");
+            check ("all of them also work as the third layer, on a picture of two scenes", weak3.isEmpty(), weak3.joinIntoString (", "));
+            drawMorph();
+        });
+    }
+
+    // a morph between two whole looks, and into a scene: small steps stay small (nothing jumps but what has to switch half way), the ends are the looks
+    void drawMorph()
+    {
+        auto a = visPreset (6), b = visPreset (13);   // (the synthwave horizon with its light, into the mandala of two scenes)
+        for (auto* s : { &a, &b }) { s->set (vpTrails, 0.0f); s->set (vpSpin, 0.0f); s->set (vpPunch, 0.0f); s->set (vpFlash, 0.0f); }
+        const auto only = visOnlyScene (a, 18);
+        auto frames = std::make_shared<std::vector<VisFrame>>();
+        const std::vector<float> at { 0.0f, 0.01f, 0.2f, 0.4f, 0.495f, 0.505f, 0.6f, 0.8f, 0.99f, 1.0f };
+        const int ways = visMorphNames().size();
+        for (int way = 0; way < ways; ++way)
+            for (float m : at) { auto f = visTestFrame (visHybrid (a, way % 2 == 0 ? only : b, m, visMorphBlend (way))); f.beat = 0.5f; frames->push_back (f); }
+        capture (*frames, kW, kH, 4, [this, at, ways] (std::vector<juce::Image> v)
+        {
+            if ((int) v.size() != ways * (int) at.size()) { check ("morphs drawn", false); drawTransitions(); return; }
+            const auto names = visMorphNames();
+            juce::StringArray bad, still; std::vector<juce::Image> shots; juce::StringArray titles;
+            for (int way = 0; way < ways; ++way)
+            {
+                const auto* r = v.data() + way * (int) at.size();
+                const float from = difference (r[0], r[1]), middle = difference (r[4], r[5]), to = difference (r[8], r[9]), whole = difference (r[0], r[9]);
+                log << "    morph " << names[way] << (way % 2 == 0 ? " into a scene" : " into a preset") << ": start " << juce::String (from, 2) << ", middle " << juce::String (middle, 2) << ", end " << juce::String (to, 2)
+                    << ", from A to B " << juce::String (whole, 1) << "\n";
+                // (into the preset the kaleidoscope switches half way: there the app fades)
+                if (from > 3.0f || to > 3.5f || (way % 2 == 0 && middle > 6.0f)) bad.add (names[way] + " " + juce::String (from, 1) + " / " + juce::String (middle, 1) + " / " + juce::String (to, 1));
+                if (difference (r[3], r[0]) < 2.0f || difference (r[6], r[9]) < 2.0f) still.add (names[way]);
+                for (int i : { 0, 2, 3, 6, 7, 9 }) { shots.push_back (r[i]); titles.add (names[way] + " " + juce::String (juce::roundToInt (at[(size_t) i] * 100.0f)) + " %"); }
+            }
+            sheet (shots, titles, 6, "morphs.png");
+            check ("a morph starts as A, ends as B and does not jump on the way", bad.isEmpty(), bad.joinIntoString (", "));
+            check ("every way to morph has its own pictures between A and B", still.isEmpty(), still.joinIntoString (", "));
             drawTransitions();
         });
     }

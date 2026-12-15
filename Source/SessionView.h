@@ -405,6 +405,7 @@ private:
     bool patternUsed (int i) const
     {
         for (int o : song.order) if (o == i) return true;
+        for (int o : song.orderB) if (o == i) return true;
         for (auto& sc : song.scenes) for (int t = 0; t < kMaxTracks; ++t) if (sc.clip[(size_t) t] == i) return true;
         return false;
     }

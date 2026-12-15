@@ -19,7 +19,7 @@ namespace tk
 // Returns true when anything changed.
 inline bool fattenInstrument (Instrument& in, float amount = 1.0f)
 {
-    if (in.type != Instrument::Synth) return false;
+    if (in.type != Instrument::Synth || in.engine == 8) return false;   // (a drum kit has nothing to make fatter)
     if (in.type == Instrument::Synth && in.engine == 5)   // layers: the recipe of the model of every layer that is on, applied to the sound of that layer
     {
         bool any = false;

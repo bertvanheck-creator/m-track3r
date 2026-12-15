@@ -48,7 +48,8 @@ target_sources(TrackerDAW PRIVATE
     Source/Import.cpp
     Source/Engine.cpp
     Source/Effects.cpp
-    Source/VideoEncoder.cpp)
+    Source/VideoEncoder.cpp
+    Source/KeyPressure.cpp)
 
 # The sounds of the "Ferrofluid" demo, made by tools/render_neuro_samples.py; the OGG copies (M-Track3r.exe --neuro-ogg assets/neuro) replace the WAV files that have one
 file(GLOB NEURO_SAMPLES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/neuro/ogg/*.ogg")

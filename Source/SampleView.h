@@ -3516,7 +3516,7 @@ private:
     };
     // undo: the value of every control of one instrument (layer: whose sound they are; extra: the drawn LFO curves; stash: the remembered sounds of the other models),
     // or (whole) the instrument as it was before a layer was added or taken away, a model was chosen or a preset was applied
-    struct State { int inst = -1; int layer = 0; std::vector<float> vals; std::vector<float> extra; bool setName = false; juce::String name; std::array<std::shared_ptr<const Instrument>, 8> stash; std::shared_ptr<const Instrument> whole; };
+    struct State { int inst = -1; int layer = 0; std::vector<float> vals; std::vector<float> extra; bool setName = false; juce::String name; decltype (Instrument::engStash) stash; std::shared_ptr<const Instrument> whole; };
     // bit e of a mask: something is not used by engine e. The vowel engine (7) has no oscillator either: what the additive engine (3) does not use, it does not use.
     int engBits (int mask) const { return curEngine == 7 ? ((mask >> 7) | (mask >> 3)) & 1 : (mask >> curEngine) & 1; }
     bool shown (const Group& g) const
@@ -4002,6 +4002,7 @@ public:
         if (hostInst() == nullptr) return;
         to = layers::isModel (to) ? to : juce::jlimit (0, 4, to);
         if (curInst()->engine == to) return;
+        if (to == 8 && layers::isStack (*hostInst())) return;   // (0.3.271: the drum synth is a whole instrument, never a layer of a stack)
         const juce::String was = hostInst()->name;
         if (noteWhole (nullptr)) { undoStack.back().setName = true; undoStack.back().name = was; }   // undo brings the old name back too
         {
@@ -6157,6 +6158,12 @@ public:
     // test hooks (0.3.125): the SOUND / MOD pages. Which page is shown; a click on a page button; whether the page buttons stand between the engine tabs and Undo;
     // a matrix row set through its boxes (like a user); a click on point i of the curve of free LFO k (0..2 = LFO 3..5); how many visible controls / pictures overlap another one on the page
     int testPage() const { return curPage; }
+    juce::Component* filmCtl (const juce::String& key)   // dev (TechnoFilm.inc): the control of a setting, when it is on the page
+    {
+        for (auto& c : ctls) if (c->vkey == key) for (juce::Component* w : std::initializer_list<juce::Component*> { c->sl.get(), c->sel.get(), c->cb.get(), c->bt.get() }) if (w != nullptr && w->isVisible() && ! w->getBounds().isEmpty()) return w;
+        return nullptr;
+    }
+    juce::StringArray filmKeys() { juce::StringArray k; for (auto& c : ctls) if (c->vkey.isNotEmpty() && filmCtl (c->vkey) != nullptr) k.add (c->vkey); return k; }
     void testPickPage (int i) { auto& b = pageBtn[juce::jlimit (0, kPages - 1, i)]; if (b.onClick) b.onClick(); }
     // (0.3.126) the page buttons stand in the left rail: PLAY, SOUND, MOD, FX one under the other (no MOD with the analog engine), clear of each other, of the tab strip and of the page,
     // inside the window, wide enough to read, and exactly the button of the page that is shown is lit
@@ -8552,6 +8559,8 @@ private:
     int down = -1;
 };
 
+#include "DrumView.h"
+
 class SampleView : public juce::Component, public juce::FileDragAndDropTarget, public synfx::SkinWatcher
 {
 public:
@@ -8617,6 +8626,11 @@ public:
         synth.onChanged = [this] { syncLayer(); };
         synth.onAutomate = [this] (int inst, int param, float norm) { if (onAutomate) onAutomate (inst, param, norm); };
         synth.onLayout = [this] { resized(); syncLayer(); };
+        drumView.setLookAndFeel (&synSkin);
+        drumView.onBefore = [this] (const void* k) { synth.noteWhole (k); };
+        drumView.onAfter = [this] { rack.repaint(); };
+        drumView.onRenamed = [this] { rack.setSynth (selected, synth.layerIndex()); rack.repaint(); if (onRenamed) onRenamed (wave.instrument); };
+        addChildComponent (drumView);
         rackPort.setViewedComponent (&rack, false);
         rackPort.setScrollBarsShown (true, false);
         rackPort.setScrollBarThickness (8);
@@ -9002,6 +9016,25 @@ public:
         rowSl (envGainSl, 0.0, 1.5, 0.01, "The level of the instrument", [] (double v) { return gainText (v); }, [] (const juce::String& t) { return gainParse (t); },
                [] (Instrument& in, double v) { in.gain = (float) v; });
         envGainSl.setSkewFactorFromMidPoint (0.5);
+        // 0.3.267: the place of the notes and the sampler's own vibrato (an imported module brings them along)
+        rowSl (envPanSl, -1.0, 1.0, 0.01, "Where the notes of this instrument stand between left and right (double-click: the middle). The Pan of the track and the command 8xx still move them",
+               [] (double v) { const int n = juce::roundToInt (std::abs (v) * 100.0); return n == 0 ? juce::String ("middle") : juce::String (n) + (v < 0.0 ? " left" : " right"); },
+               [] (const juce::String& t) { const double x = std::abs (t.getDoubleValue()) / 100.0; return t.containsIgnoreCase ("l") || t.trim().startsWithChar ('-') ? -x : x; },
+               [] (Instrument& in, double v) { in.smpPan = (float) v; in.smpPanOn = std::abs (v) > 0.004 ? 1 : 0; });
+        envPanSl.setDoubleClickReturnValue (true, 0.0);
+        rowSl (envVibSl, 0.0, 200.0, 1.0, "Vibrato: how far the pitch swings, in cents (100 = a semitone). 0 = no vibrato (double-click)",
+               [] (double v) { return v < 0.5 ? juce::String ("off") : juce::String (juce::roundToInt (v)) + " ct"; }, [] (const juce::String& t) { return t.getDoubleValue(); },
+               [] (Instrument& in, double v) { in.smpVibDepth = (float) v; });
+        envVibSl.setSkewFactorFromMidPoint (40.0);
+        envVibSl.setDoubleClickReturnValue (true, 0.0);
+        rowSl (envVibRateSl, 0.1, 20.0, 0.1, "How fast the vibrato swings", [] (double v) { return juce::String (v, 1) + " Hz"; }, [] (const juce::String& t) { return t.getDoubleValue(); },
+               [] (Instrument& in, double v) { in.smpVibRate = (float) v; });
+        envVibRateSl.setSkewFactorFromMidPoint (5.0);
+        envVibRateSl.setDoubleClickReturnValue (true, 5.0);
+        rowSl (envVibRiseSl, 0.0, 5.0, 0.01, "How long the vibrato takes to reach its depth after the note starts", [] (double v) { return v < 0.005 ? juce::String ("at once") : timeText (v); },
+               [] (const juce::String& t) { return timeParse (t); }, [] (Instrument& in, double v) { in.smpVibRise = (float) v; });
+        envVibRiseSl.setSkewFactorFromMidPoint (0.5);
+        envVibRiseSl.setDoubleClickReturnValue (true, 0.0);
         envVoiceSeg = std::make_unique<SegRow> (juce::StringArray { "Poly", "Mono" });
         envVoiceSeg->setTooltip ("Poly: notes ring on over each other. Mono: a new note of this instrument cuts the one that still sounds (on any track)");
         envVoiceSeg->onChange = [this] (int i) { editInst ([&] (Instrument& in) { in.smpMono = i; }); envChanged(); };
@@ -9150,8 +9183,11 @@ public:
     // ---- the layers and the pop-out windows of the synth page (0.3.192)
     std::unique_ptr<ScreenPopout> popout;
     // the pictures, the rack and an open window follow the layer the synth panel shows
+    bool drumShown() const { return synthSelected() && song.instruments[(size_t) selected].engine == 8; }
+    DrumView& drumPage() { return drumView; }   // (dev screenshots and the self-test)
     void syncLayer()
     {
+        if (drumShown()) drumView.setInstrument (selected);
         const int k = synth.layerIndex();
         wave.layer = k;
         rack.setSynth (selected, k);
@@ -9380,6 +9416,7 @@ public:
     int baseOctave = 3;                                    // set by the main window from the toolbar octave
     struct HeldKey { int code, note, track; };
     std::vector<HeldKey> heldKeys;
+    std::function<int (int)> onKeyStrike;                  // how hard a note key was hit, 1 .. 127; -1 = not known (0.3.269)
 
     bool runShortcut (const juce::String& id)
     {
@@ -9427,8 +9464,9 @@ public:
         const int code = key.getKeyCode();
         for (auto& h : heldKeys) if (h.code == code) return true;   // auto-repeat
         const int note = juce::jlimit (0, 119, (baseOctave + 1) * 12 + off), track = song.numTracks - 1;
+        const int strike = onKeyStrike ? onKeyStrike (code) : -1;   // (0.3.269)
         heldKeys.push_back ({ code, note, track });
-        engine.previewNote (track, selected, note);
+        engine.previewNote (track, selected, note, strike > 0 ? juce::jlimit (0.05f, 1.0f, (float) strike / 127.0f) : 1.0f);
         return true;
     }
 
@@ -9603,6 +9641,8 @@ public:
     void showSynthPage (int page) { synth.testPickPage (page); resized(); }       // (dev screenshots: 0 SOUND, 1 MOD, 2 FX, 3 PLAY)
     juce::Component* filmStage (int s) { return s >= 0 && s < (int) flowBlocks.size() ? flowBlocks[(size_t) s].get() : nullptr; }   // dev (LessonFilm.inc): the tab of a card
     void setStage (int s) { stageSel = s; resized(); }   // (dev screenshots: a tab of the card page)
+    juce::Component* filmCtl (const juce::String& key) { return stageSel >= 0 && stageSel < (int) cards.size() ? cards[(size_t) stageSel]->panel.filmCtl (key) : nullptr; }   // dev (TechnoFilm.inc)
+    juce::StringArray filmKeys() { return stageSel >= 0 && stageSel < (int) cards.size() ? cards[(size_t) stageSel]->panel.filmKeys() : juce::StringArray(); }
     // 0.3.244 self-test: Orbit Desk on the card page of the envelopes: the ring around the round screen sets the attack (a click at 3 o'clock = 25 %, a drag on to
     // just before the top = nearly 100 % and not round past it), the lit arc reaches the whole way at 100 %, and an attack of 0 has no width in the picture
     juce::String testOrbitRing()
@@ -10170,7 +10210,12 @@ public:
         envVelVolSl.setValue (in != nullptr ? in->smpVelVol : 1.0f, juce::dontSendNotification);
         envVelStartSl.setValue (in != nullptr ? in->smpVelStart : 0.0f, juce::dontSendNotification);
         envGainSl.setValue (in != nullptr ? in->gain : 0.5f, juce::dontSendNotification);
-        for (auto* sl : { &envRootSl, &envFineSl, &envStartSl, &envVelVolSl, &envVelStartSl, &envGainSl }) sl->updateText();
+        envPanSl.setValue (in != nullptr && in->smpPanOn != 0 ? in->smpPan : 0.0f, juce::dontSendNotification);
+        envVibSl.setValue (in != nullptr ? in->smpVibDepth : 0.0f, juce::dontSendNotification);
+        envVibRateSl.setValue (in != nullptr ? in->smpVibRate : 5.0f, juce::dontSendNotification);
+        envVibRiseSl.setValue (in != nullptr ? in->smpVibRise : 0.0f, juce::dontSendNotification);
+        envVibRateSl.setEnabled (in != nullptr && in->smpVibDepth > 0.0f); envVibRiseSl.setEnabled (envVibRateSl.isEnabled());
+        for (auto* sl : { &envRootSl, &envFineSl, &envStartSl, &envVelVolSl, &envVelStartSl, &envGainSl, &envPanSl, &envVibSl, &envVibRateSl, &envVibRiseSl }) sl->updateText();
         envVoiceSeg->setSelected (in != nullptr ? in->smpMono : 0);
         envChokeSeg->setSelected (in != nullptr ? in->chokeGroup : 0);
         envFineSl.setEnabled (plain); envStartSl.setEnabled (plain); envVelStartSl.setEnabled (plain);
@@ -10219,7 +10264,7 @@ public:
     {
         if (envView == nullptr) return;
         juce::Component* parts[] = { envView.get(), envVoiceSeg.get(), envChokeSeg.get(), &envRootSl, &envFineSl, &envStartSl, &envVelVolSl, &envVelStartSl, &envGainSl,
-                                     envFindBtn.get(), envPlayBtn.get() };
+                                     &envPanSl, &envVibSl, &envVibRateSl, &envVibRiseSl, envFindBtn.get(), envPlayBtn.get() };
         for (auto* c : parts) c->setVisible (show);
         if (! show) { envPanel = {}; return; }
         a.removeFromBottom (8);
@@ -10236,19 +10281,20 @@ public:
         gain.setVisible (false);   // (the gain is a row of the panel)
         y += 120;
         envHairY = y; y += 10;
-        envRowH = juce::jlimit (30, 40, (envPanel.getBottom() - y - 100) / 8);
+        envRowH = juce::jlimit (19, 36, (envPanel.getBottom() - y - 100) / kEnvRows);
         const int lw = 132, cw = p.getWidth() - lw;
-        auto row = [&] (int k) { envRowY[k] = y; y += envRowH; return juce::Rectangle<int> (p.getX() + lw, envRowY[k] + (envRowH - 28) / 2, cw, 28); };
+        auto row = [&] (int k) { envRowY[k] = y; y += envRowH; const int rh = juce::jmin (28, envRowH - 1); return juce::Rectangle<int> (p.getX() + lw, envRowY[k] + (envRowH - rh) / 2, cw, rh); };
         {
             const auto r0 = row (0);
-            envRootSl.setBounds (r0.getX(), r0.getY(), 112, 28);
+            envRootSl.setBounds (r0.getX(), r0.getY(), 112, r0.getHeight());
             const int fw = envFindBtn->preferredWidth();
-            envFindBtn->setBounds (r0.getRight() - fw, r0.getY(), fw, 28);
+            envFindBtn->setBounds (r0.getRight() - fw, r0.getY(), fw, r0.getHeight());
         }
         envFineSl.setBounds (row (1)); envStartSl.setBounds (row (2)); envVelVolSl.setBounds (row (3)); envVelStartSl.setBounds (row (4)); envGainSl.setBounds (row (5));
-        envVoiceSeg->setBounds (row (6).withWidth (juce::jmin (cw, 170)));
-        envChokeSeg->setBounds (row (7));
-        for (auto* sl : { &envFineSl, &envStartSl, &envVelVolSl, &envVelStartSl, &envGainSl })
+        envPanSl.setBounds (row (6)); envVibSl.setBounds (row (7)); envVibRateSl.setBounds (row (8)); envVibRiseSl.setBounds (row (9));
+        envVoiceSeg->setBounds (row (10).withWidth (juce::jmin (cw, 170)));
+        envChokeSeg->setBounds (row (11));
+        for (auto* sl : { &envFineSl, &envStartSl, &envVelVolSl, &envVelStartSl, &envGainSl, &envPanSl, &envVibSl, &envVibRateSl, &envVibRiseSl })
         {
             sl->setColour (juce::Slider::textBoxTextColourId, synfx::ink());
             sl->setColour (juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
@@ -10277,8 +10323,8 @@ public:
         for (int k = 0; k < 4; ++k) g.drawText (dials[k], p.getX() + k * dw, envDialY, dw, 14, juce::Justification::centred, false);
         g.setColour (synfx::edge()); g.fillRect (p.getX(), envHairY, p.getWidth(), 1);
         g.setColour (synfx::muted()); g.setFont (uiFont (12.0f, true));
-        static const char* rows[8] = { "Root note", "Fine tune", "Start point", "Velocity: volume", "Velocity: start", "Gain", "Voices", "Choke group" };
-        for (int k = 0; k < 8; ++k) g.drawText (rows[k], p.getX(), envRowY[k], 130, envRowH, juce::Justification::centredLeft, false);
+        static const char* rows[kEnvRows] = { "Root note", "Fine tune", "Start point", "Velocity: volume", "Velocity: start", "Gain", "Pan", "Vibrato", "Vibrato speed", "Vibrato rise", "Voices", "Choke group" };
+        for (int k = 0; k < kEnvRows; ++k) g.drawText (rows[k], p.getX(), envRowY[k], 130, envRowH, juce::Justification::centredLeft, false);
         if (pitchFound.isNotEmpty())
         {
             g.setFont (uiFont (12.0f));
@@ -11105,7 +11151,7 @@ public:
             auditionBtn.getProperties().set ("look45", looks ? 2 : 0); viewBtn.getProperties().set ("look45", looks ? 1 : 0);
             if (looks)   // the bottom strip of the two looks (see paintFoot)
             {
-                const bool mac = synth.modelShown() != 4;
+                const bool mac = synth.modelShown() != 4 && ! drumShown();
                 for (auto& m : macroSl) { m.setLookAndFeel (&macroLook); m.setSliderStyle (sk == 4 ? juce::Slider::RotaryHorizontalVerticalDrag : juce::Slider::LinearHorizontal); m.setVisible (mac); }
                 nameArea = {};
                 if (sk == 4)   // Console 5: the play button, the look, a line, four metal knobs, then the keys in a recessed frame
@@ -11151,7 +11197,7 @@ public:
                 auditionBtn.setBounds (row.removeFromLeft (146).reduced (3, tall ? 4 : 2));
                 viewBtn.setBounds (row.removeFromLeft (120).reduced (3, tall ? 4 : 2));
                 nameArea = buttons.withTrimmedLeft (6).withHeight (tall ? 22 : 18);
-                const bool mac = synth.modelShown() != 4;   // (the analog engine has no modulation page, so no macros)
+                const bool mac = synth.modelShown() != 4 && ! drumShown();   // (the analog engine has no modulation page, so no macros; nor has the drum synth)
                 auto macros = mac ? strip.removeFromLeft (252) : juce::Rectangle<int>();
                 for (int k = 0; k < 4; ++k)
                 {
@@ -11169,32 +11215,48 @@ public:
                 strip.removeFromLeft (10);
                 nameArea = strip;
             }
+            drumView.setVisible (cardsOn() && drumShown());
             if (cardsOn())   // (0.3.201) the cards: the preset bar on top, under it the stages (a grid, or tabs in a narrow page)
             {
-                ensureCards();
-                splitBar.setVisible (false);
-                synth.setHeaderOnly (true);
-                synthPort.setScrollBarsShown (false, false);
-                auto head = r.removeFromTop (synth.headerHeight());
-                synthPort.setBounds (head);
-                synth.undoButton().setBounds (head.getRight() - 150, head.getY() + 7, 68, 30); synth.redoButton().setBounds (head.getRight() - 78, head.getY() + 7, 68, 30);   // (as on the front panel: undo / redo at the top right)
-                synth.undoButton().toFront (false); synth.redoButton().toFront (false);
-                synth.setSize (head.getWidth(), head.getHeight());
-                synth.relayout();
+                if (drumShown())   // 0.3.271: the drum synth has a page of its own in the place of the preset bar, the stages and the cards
                 {
-                    tabBar = r.removeFromTop (looks ? (sk == 4 ? 66 : 58) : r.getHeight() < 560 ? 78 : 94);
-                    layoutFlow (tabBar.reduced (10, 0), synth.modelShown() == 4);
+                    splitBar.setVisible (false); synthPort.setVisible (false); boardPort.setVisible (false); quick.setVisible (false);
+                    for (auto& b : flowBlocks) if (b != nullptr) b->setVisible (false);
+                    for (auto& c : cards) if (c != nullptr) c->setVisible (false);
+                    tabBar = {}; flowArrows.clear(); flowMod = flowLine = {};
+                    drumView.setInstrument (selected);
+                    drumView.setBounds (r);
+                    synth.undoButton().setBounds (r.getRight() - 226, r.getY() + 11, 100, 38); synth.redoButton().setBounds (r.getRight() - 118, r.getY() + 11, 100, 38);
+                    synth.undoButton().toFront (false); synth.redoButton().toFront (false);
+                    if (popout != nullptr) closePopout();
                 }
-                {   // the quick strip stands between the cards and the keys, when the page is tall enough to spare the room
-                    const bool room = r.getHeight() >= 620 && r.getWidth() >= 820;
-                    quick.setVisible (room);
-                    if (room) quick.setBounds (r.removeFromBottom (QuickStrip::kHeight).reduced (8, 0));
+                else
+                {
+                    ensureCards();
+                    splitBar.setVisible (false);
+                    synth.setHeaderOnly (true);
+                    synthPort.setScrollBarsShown (false, false);
+                    auto head = r.removeFromTop (synth.headerHeight());
+                    synthPort.setBounds (head);
+                    synth.undoButton().setBounds (head.getRight() - 150, head.getY() + 7, 68, 30); synth.redoButton().setBounds (head.getRight() - 78, head.getY() + 7, 68, 30);   // (as on the front panel: undo / redo at the top right)
+                    synth.undoButton().toFront (false); synth.redoButton().toFront (false);
+                    synth.setSize (head.getWidth(), head.getHeight());
+                    synth.relayout();
+                    {
+                        tabBar = r.removeFromTop (looks ? (sk == 4 ? 66 : 58) : r.getHeight() < 560 ? 78 : 94);
+                        layoutFlow (tabBar.reduced (10, 0), synth.modelShown() == 4);
+                    }
+                    {   // the quick strip stands between the cards and the keys, when the page is tall enough to spare the room
+                        const bool room = r.getHeight() >= 620 && r.getWidth() >= 820;
+                        quick.setVisible (room);
+                        if (room) quick.setBounds (r.removeFromBottom (QuickStrip::kHeight).reduced (8, 0));
+                    }
+                    boardPort.setBounds (r);
+                    boardW = r.getWidth() - 12; boardH = r.getHeight();
+                    board.setSize (boardW, layoutCards (boardW, boardH));
+                    wave.layer = synth.layerIndex();
+                    if (popout != nullptr) { popout->setBounds (getLocalBounds()); popout->toFront (false); }
                 }
-                boardPort.setBounds (r);
-                boardW = r.getWidth() - 12; boardH = r.getHeight();
-                board.setSize (boardW, layoutCards (boardW, boardH));
-                wave.layer = synth.layerIndex();
-                if (popout != nullptr) { popout->setBounds (getLocalBounds()); popout->toFront (false); }
                 juce::Component* old[] = { &attack, &decay, &sustain, &release, &gain, &rootNote, &rootLabel, &waveCombo };
                 for (auto* c : old) c->setVisible (false);
                 for (auto& t : tools) t.b->setVisible (false);
@@ -11544,6 +11606,7 @@ private:
     PicSplit splitBar;
     int picUser = 0, picNow = kSynthPicH, picStart = 0;   // picUser: the height the user dragged the picture strip to (0 = automatic)
     synfx::SynLook synSkin;   // the buttons and the scroll bar of the synth page (before them: it must outlive them)
+    DrumView drumView { song, engine };   // 0.3.271: the page of the drum synth (after synSkin: it uses it)
 public:
     static inline bool sForceClassic = false;   // (the self-tests measure the classic page)
     bool cardsOn() const { return synthMode && ! sForceClassic; }   // 0.3.208: the cards are the only synth page (the old page stays only for the self-tests)
@@ -11605,10 +11668,11 @@ private:
     EnvRowLook rowLook;   // (before the sliders: it must outlive them)
     std::unique_ptr<EnvNoteView> envView;
     std::unique_ptr<SegRow> envVoiceSeg, envChokeSeg;
-    juce::Slider envRootSl, envFineSl, envStartSl, envVelVolSl, envVelStartSl, envGainSl;
+    juce::Slider envRootSl, envFineSl, envStartSl, envVelVolSl, envVelStartSl, envGainSl, envPanSl, envVibSl, envVibRateSl, envVibRiseSl;
+    static constexpr int kEnvRows = 12;
     std::unique_ptr<ToolPill> envFindBtn, envPlayBtn;
     juce::Rectangle<int> envPanel, envArea;
-    int envRowY[8] {}, envRowH = 36, envDialY = 0, envHairY = 0, envPlayY = 0, envHintY = 0;
+    int envRowY[kEnvRows] {}, envRowH = 36, envDialY = 0, envHairY = 0, envPlayY = 0, envHintY = 0;
     bool refreshingEnv = false;
     juce::String pitchFound;   // what Find pitch found (shown beside the root note)
     // 0.3.217: the Slices screen

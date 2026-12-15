@@ -96,9 +96,9 @@ public:
             return true;
         }
         const auto c = juce::CharacterFunctions::toUpperCase (k.getTextCharacter());
-        if (c == 'R') { visact::random (song); say ("Random look", 1500); return true; }
-        if (c == 'F') { visact::randomFilters (song); say (visact::filterNames (visact::read (song)), 2000); return true; }
-        if (c == 'X') { visact::apply (song, visNoFilters (visact::read (song))); say ("Filters off", 1500); return true; }
+        if (c == 'R') { director.remember(); visact::random (song); say ("Random look", 1500); return true; }
+        if (c == 'F') { director.remember(); visact::randomFilters (song); say (visact::filterNames (visact::read (song)), 2000); return true; }
+        if (c == 'X') { director.remember(); visact::apply (song, visNoFilters (visact::read (song))); say ("Filters off", 1500); return true; }
         if (c == 'P') { nextPreset = (nextPreset + 1) % kNumVisPresets; visact::fadeTo (director, visPreset (nextPreset), 1, 2.0); say (visPresetName (nextPreset), 2000); return true; }
         return false;
     }
@@ -163,11 +163,12 @@ public:
                      + visSceneKnobName (scene, dragPair + 1) + " " + juce::String (song.visual.get (vpKnobA2 + dragPair), 2);
             }
             dragNote.setText (note, juce::dontSendNotification);
+            noteUntil = 0;
             const int w = juce::jmin (view.getWidth() - 16, 380);
             dragNote.setBounds ((view.getWidth() - w) / 2, view.getHeight() - 40, w, 26);
             dragNote.setVisible (true);
         };
-        view.onMouseUp = [this] (const juce::MouseEvent&) { dragging = false; dragNote.setVisible (false); };
+        view.onMouseUp = [this] (const juce::MouseEvent&) { if (dragging) { dragNote.setVisible (false); noteUntil = 0; } dragging = false; };
 
         modes.setItems (juce::StringArray::fromTokens (TK_VIS_MODES, "|", ""));
         modes.onChange = [this] (int m) { setMode (m); };
@@ -200,8 +201,27 @@ public:
         mutateBtn.setTooltip ("The same look, a little changed (the Presets page shows six at once)");
         mutateBtn.onClick = [this] { auto& r = juce::Random::getSystemRandom(); visact::fadeTo (director, visMutate (r, visact::read (director.getSong()), 0.3f), 1, 1.0); presets.setSelectedId (0, juce::dontSendNotification); };
         resetBtn.setButtonText ("Reset");
-        resetBtn.setTooltip ("All settings back to normal");
-        resetBtn.onClick = [this] { visact::reset (director.getSong()); rack.getControls().sync(); presets.setSelectedId (0, juce::dontSendNotification); };
+        resetBtn.setTooltip ("The scene as it was made, in the middle of the picture: every setting, layer, filter, macro and route back to normal, and nothing left of earlier movement. "
+                             "Right-click: only centre the scene, or the start picture");
+        resetBtn.onClick = [this] { reset(); };
+        resetBtn.onMenu = [this]
+        {
+            juce::Component::SafePointer<VisualPanel> sp (this);
+            juce::PopupMenu m;
+            m.addItem (1, "Reset the scene");
+            m.addItem (2, "Only centre the scene (and stop it turning and sliding)");
+            m.addItem (3, "Back to the start picture (" + juce::String (visPresetName (0)) + ")");
+            m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&resetBtn), [sp] (int r)
+            {
+                if (sp == nullptr || r <= 0) return;
+                if (r == 1) sp->reset();
+                else if (r == 2) { sp->director.centreScene(); sp->changedLook(); sp->say ("In the middle, upright and standing still", 1800); }
+                else { sp->director.resetScene (0); visact::apply (sp->director.getSong(), visPreset (0, visact::read (sp->director.getSong()))); sp->changedLook(); }
+            });
+        };
+        undoBtn.setButtonText ("Undo");
+        undoBtn.setTooltip ("Back to the look from before the last Reset, preset, Random, Mutate or morph (up to 40 steps)");
+        undoBtn.onClick = [this] { if (director.stepBack()) changedLook(); undoBtn.setEnabled (director.canStepBack()); };
         fullBtn.setButtonText ("Full screen");
         fullBtn.setTooltip ("Show only the picture, in a window of its own that covers the chosen screen (Esc leaves). Double-clicking the picture does the same");
         fullBtn.onClick = [this] { if (onFullScreen) onFullScreen (screen()); };
@@ -214,7 +234,7 @@ public:
         learnBtn.onClick = [this] { midi.learning = learnBtn.getToggleState(); midi.target.clear(); midi.said.clear(); live.repaint(); };
         exitBtn.setButtonText ("Exit live");
         exitBtn.onClick = [this] { setMode (0); };
-        for (auto* b : { &randomBtn, &mutateBtn, &resetBtn, &fullBtn, &exportBtn, &learnBtn, &exitBtn }) { b->setWantsKeyboardFocus (false); addAndMakeVisible (*b); }
+        for (juce::TextButton* b : { &randomBtn, &mutateBtn, &undoBtn, (juce::TextButton*) &resetBtn, &fullBtn, &exportBtn, &learnBtn, &exitBtn }) { b->setWantsKeyboardFocus (false); addAndMakeVisible (*b); }
         screens.setTooltip ("The screen the full screen goes to");
         screens.setWantsKeyboardFocus (false);
         addAndMakeVisible (screens);
@@ -257,6 +277,27 @@ public:
         if (m != 2) { midi.learning = false; learnBtn.setToggleState (false, juce::dontSendNotification); }
         resized();
     }
+
+    // "Reset": the scene that is on, as it was made and in the middle
+    void reset()
+    {
+        director.resetScene();
+        changedLook();
+        const int m = mode(), curves = director.curvesOn();
+        if (m == 1) say ("The look of the rack is reset. The parts of the song keep their own looks (Song page)", 4500);
+        else if (curves > 0) say ("Reset. " + juce::String (curves) + (curves == 1 ? " curve" : " curves") + " of the Song page can still move the picture while the song plays", 4500);
+        else say ("Reset: " + visui::choiceName (vpScene, visact::read (director.getSong()).choice (vpScene)), 1500);
+    }
+    // A line over the picture for a moment
+    void say (const juce::String& text, int ms)
+    {
+        dragNote.setText (text, juce::dontSendNotification);
+        const int w = juce::jmin (view.getWidth() - 16, juce::roundToInt (visui::textWidth (dragNote.getFont(), text)) + 30);
+        dragNote.setBounds ((view.getWidth() - w) / 2, view.getHeight() - 40, w, 26);
+        dragNote.setVisible (true);
+        noteUntil = juce::Time::getMillisecondCounter() + (juce::uint32) ms;
+    }
+    juce::TextButton& getResetButton() { return resetBtn; }
 
     // The screens of this computer. The first time the one the window is not on is chosen, when there is one.
     void fillScreens()
@@ -329,8 +370,9 @@ public:
         auto bar = juce::Rectangle<int> (0, kTop + 1, getWidth(), kTabs).reduced (14, 8);
         tabs.setBounds (bar.removeFromLeft (tabs.wantedWidth()));
         const bool lookTools = page == RackPage || page == ModPage;
-        for (juce::Component* c : { (juce::Component*) &presets, (juce::Component*) &randomBtn, (juce::Component*) &mutateBtn, (juce::Component*) &resetBtn }) c->setVisible (lookTools);
-        resetBtn.setBounds (bar.removeFromRight (70)); bar.removeFromRight (6);
+        for (juce::Component* c : { (juce::Component*) &presets, (juce::Component*) &randomBtn, (juce::Component*) &mutateBtn, (juce::Component*) &undoBtn, (juce::Component*) &resetBtn }) c->setVisible (lookTools);
+        undoBtn.setBounds (bar.removeFromRight (60)); bar.removeFromRight (6);
+        resetBtn.setBounds (bar.removeFromRight (66)); bar.removeFromRight (6);
         mutateBtn.setBounds (bar.removeFromRight (78)); bar.removeFromRight (6);
         randomBtn.setBounds (bar.removeFromRight (82)); bar.removeFromRight (10);
         presets.setBounds (bar.removeFromRight (juce::jmin (240, juce::jmax (120, bar.getWidth() - 20))));
@@ -343,6 +385,7 @@ public:
 
 private:
     static constexpr int kTop = 52, kTabs = 46;
+    void changedLook() { rack.getControls().sync(); presets.setSelectedId (0, juce::dontSendNotification); undoBtn.setEnabled (director.canStepBack()); }
     std::array<VisPage*, 5> pages() { return { &rack, &mod, &songPage, &browser, &live }; }
     int mode() const { return visact::readRig (director.getSong()).mode; }
     void placeView()
@@ -379,6 +422,8 @@ private:
     {
         if (! isShowing()) return;
         pages()[(size_t) page]->tick();
+        if (noteUntil != 0 && juce::Time::getMillisecondCounter() > noteUntil) { noteUntil = 0; dragNote.setVisible (false); }
+        undoBtn.setEnabled (director.canStepBack());
         VisThumbs::get().pump (view);
         fillScreens();
         if ((int) VisUserPresets::get().all().size() != userCount) fillPresets();
@@ -414,7 +459,14 @@ private:
     VisLivePage live;
     VisChips modes, tabs;
     juce::ComboBox presets, screens;
-    juce::TextButton randomBtn, mutateBtn, resetBtn, fullBtn, exportBtn, learnBtn, exitBtn;
+    struct MenuButton : juce::TextButton   // (a right-click opens its menu)
+    {
+        std::function<void()> onMenu;
+        void mouseDown (const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) { if (onMenu) onMenu(); return; } juce::TextButton::mouseDown (e); }
+        void mouseUp (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::TextButton::mouseUp (e); }
+    };
+    MenuButton resetBtn;
+    juce::TextButton undoBtn, randomBtn, mutateBtn, fullBtn, exportBtn, learnBtn, exitBtn;
     juce::StringArray screenNames;
     VisualSettings presetSettings;
     juce::String status, badge;
@@ -424,6 +476,7 @@ private:
     juce::Point<float> dragFrom;
     int dragPair = 0;
     bool dragging = false;
+    juce::uint32 noteUntil = 0;
 };
 
 //==============================================================================

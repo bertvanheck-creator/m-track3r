@@ -1,5 +1,6 @@
 #pragma once
 #include "Config.h"
+#include "InputPicker.h"
 #include "TakeRecorder.h"
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <atomic>
@@ -20,10 +21,9 @@ public:
     const std::vector<RecTake>& takes() const { return rec.takes; }
     int chosenTake() const { return rec.chosen; }
 
-    explicit RecordPanel (juce::AudioDeviceManager& m, WithSong ws = {}) : dm (m), list (*this)
+    explicit RecordPanel (juce::AudioDeviceManager& m, WithSong ws = {}) : dm (m), input (m), list (*this)
     {
         rec.song = std::move (ws);
-        origSetup = dm.getAudioDeviceSetup();
         if (rec.song.play)
         {
             playToggle.setToggleState (true, juce::dontSendNotification); playToggle.setWantsKeyboardFocus (false);
@@ -50,30 +50,21 @@ public:
         hearLevel.onValueChange = [this] { rec.monitorGain = (float) hearLevel.getValue(); };
         addAndMakeVisible (hearToggle); addAndMakeVisible (hearLevel);
 
-        for (auto* l : { &devL, &chanL }) { l->setFont (uiFont (12.0f, true)); addAndMakeVisible (*l); }
-        devL.setText ("Input device", juce::dontSendNotification);
-        chanL.setText ("Channels", juce::dontSendNotification);
-        addAndMakeVisible (devCombo); addAndMakeVisible (chanCombo);
+        addAndMakeVisible (input);
         for (auto* b : { &recBtn, &useBtn, &closeBtn }) { b->setWantsKeyboardFocus (false); addAndMakeVisible (*b); }
         info.setFont (uiFont (12.0f)); info.setJustificationType (juce::Justification::topLeft);
         addAndMakeVisible (info);
         view.setViewedComponent (&list, false); view.setScrollBarsShown (true, false); view.setWantsKeyboardFocus (false); addAndMakeVisible (view);
         setSize (540, rec.song.play ? 480 : 420);
 
-        auto* type = dm.getCurrentDeviceTypeObject();
-        if (type != nullptr) { type->scanForDevices(); inputs = type->getDeviceNames (true); }
-        for (int i = 0; i < inputs.size(); ++i) devCombo.addItem (inputs[i], i + 1);
-        if (inputs.isEmpty()) setInfo ("No audio input device was found. Connect a microphone or interface and reopen this window.", true);
-        else
+        input.before = [this] { if (rec.isRecording()) stopRec(); };
+        input.failed = [this] (const juce::String& t) { setInfo (t, true); };
+        input.opened = [this]
         {
-            int sel = inputs.indexOf (origSetup.inputDeviceName);
-            if (sel < 0 && type != nullptr) sel = type->getDefaultDeviceIndex (true);
-            sel = juce::jlimit (0, inputs.size() - 1, sel);
-            devCombo.setSelectedId (sel + 1, juce::dontSendNotification);
-            chooseDevice();
-        }
-        devCombo.onChange = [this] { chooseDevice(); };
-        chanCombo.onChange = [this] { applyChannels(); };
+            setInfo (juce::String (input.channels() == 2 ? "Stereo" : "Mono") + " input ready. Press Record. " + (rec.song.play && playToggle.getToggleState() ? "The song plays along: use headphones, or the microphone hears it too." : "Keep the level below the red."));
+            repaint();
+        };
+        input.start();
 
         recBtn.onClick = [this] { if (rec.isRecording()) stopRec(); else startRec(); };
         useBtn.onClick = [this]
@@ -95,13 +86,7 @@ public:
     {
         stopTimer();
         if (rec.isRecording()) rec.stop (0);
-        dm.removeAudioCallback (this);
-        auto cur = dm.getAudioDeviceSetup();                        // give the device back the way it was (no input open)
-        if (cur.inputDeviceName != origSetup.inputDeviceName || cur.inputChannels != origSetup.inputChannels || cur.useDefaultInputChannels != origSetup.useDefaultInputChannels)
-        {
-            const auto e = dm.setAudioDeviceSetup (origSetup, true);
-            (void) e;
-        }
+        dm.removeAudioCallback (this);   // (the input gives the sound card back)
     }
     static juce::AudioBuffer<float> bufferOf (const RecTake& t)
     {
@@ -109,11 +94,7 @@ public:
         for (int c = 0; c < t.chans; ++c) b.copyFrom (c, 0, t.ch[c].data(), b.getNumSamples());
         return b;
     }
-    void plainNames()   // (the manual's pictures: the same names for everybody, not those of this computer)
-    {
-        devCombo.clear (juce::dontSendNotification); devCombo.addItem ("Microphone (USB audio interface)", 1); devCombo.setSelectedId (1, juce::dontSendNotification);
-        chanCombo.clear (juce::dontSendNotification); chanCombo.addItem ("Mono: Input 1", 1); chanCombo.setSelectedId (1, juce::dontSendNotification);
-    }
+    void plainNames() { input.plainNames(); }   // (the manual's pictures)
     void testTakes (std::vector<RecTake> t)   // (the pictures of the manual)
     {
         rec.takes = std::move (t); rec.chosen = (int) rec.takes.size() - 1;
@@ -127,7 +108,7 @@ public:
         g.fillAll (th.card);
         g.setColour (th.patBg);
         tk::sqFill (g, meter.toFloat(), 4.0f);
-        const int n = juce::jmax (1, chanCount);
+        const int n = juce::jmax (1, input.channels());
         const float rowH = (float) meter.getHeight() / (float) n;
         for (int c = 0; c < n; ++c)
         {
@@ -151,11 +132,8 @@ public:
     void resized() override
     {
         auto r = getLocalBounds().reduced (14, 12);
-        auto row = r.removeFromTop (24);
-        devL.setBounds (row.removeFromLeft (100)); devCombo.setBounds (row);
-        r.removeFromTop (6);
-        row = r.removeFromTop (24);
-        chanL.setBounds (row.removeFromLeft (100)); chanCombo.setBounds (row);
+        input.setBounds (r.removeFromTop (InputPicker::kHeight));
+        juce::Rectangle<int> row;
         if (rec.song.play)
         {
             r.removeFromTop (6); playToggle.setBounds (r.removeFromTop (24));
@@ -236,49 +214,10 @@ private:
         RecordPanel& o;
     };
 
-    struct Opt { int first, count; };
     void setInfo (const juce::String& t, bool bad = false)
     {
         info.setText (t, juce::dontSendNotification);
         info.setColour (juce::Label::textColourId, bad ? juce::Colours::orangered : Config::get().theme().textDim);
-    }
-
-    // A device was picked: open it, list its channels (each one as mono, neighbouring pairs as stereo) and pick a default.
-    void chooseDevice()
-    {
-        if (rec.isRecording()) stopRec();
-        const int i = devCombo.getSelectedId() - 1;
-        if (i < 0 || i >= inputs.size()) return;
-        auto setup = dm.getAudioDeviceSetup();
-        setup.inputDeviceName = inputs[i];
-        setup.useDefaultInputChannels = true;
-        const auto err = dm.setAudioDeviceSetup (setup, true);
-        if (err.isNotEmpty()) { setInfo ("Could not open this input: " + err, true); chanCombo.clear (juce::dontSendNotification); opts.clear(); return; }
-        juce::StringArray names;
-        if (auto* d = dm.getCurrentAudioDevice()) names = d->getInputChannelNames();
-        opts.clear(); chanCombo.clear (juce::dontSendNotification);
-        auto nm = [&] (int c) { return c < names.size() ? names[c] : "Input " + juce::String (c + 1); };
-        for (int c = 0; c + 1 < names.size(); c += 2) { opts.push_back ({ c, 2 }); chanCombo.addItem ("Stereo: " + nm (c) + " + " + nm (c + 1), (int) opts.size()); }
-        for (int c = 0; c < names.size(); ++c) { opts.push_back ({ c, 1 }); chanCombo.addItem ("Mono: " + nm (c), (int) opts.size()); }
-        if (opts.empty()) { setInfo ("This device has no input channels.", true); return; }
-        chanCombo.setSelectedId (1, juce::dontSendNotification);
-        applyChannels();
-    }
-
-    void applyChannels()
-    {
-        if (rec.isRecording()) stopRec();
-        const int i = chanCombo.getSelectedId() - 1;
-        if (i < 0 || i >= (int) opts.size()) return;
-        auto setup = dm.getAudioDeviceSetup();
-        setup.useDefaultInputChannels = false;
-        setup.inputChannels.clear();
-        setup.inputChannels.setRange (opts[(size_t) i].first, opts[(size_t) i].count, true);
-        const auto err = dm.setAudioDeviceSetup (setup, true);
-        if (err.isNotEmpty()) { setInfo ("Could not open these channels: " + err, true); return; }
-        chanCount = opts[(size_t) i].count;
-        setInfo (juce::String (chanCount == 2 ? "Stereo" : "Mono") + " input ready. Press Record. " + (rec.song.play && playToggle.getToggleState() ? "The song plays along: use headphones, or the microphone hears it too." : "Keep the level below the red."));
-        repaint();
     }
 
     juce::String timeText() const
@@ -290,9 +229,9 @@ private:
 
     void startRec()
     {
-        if (chanCount < 1 || ! inputReady.load()) { setInfo ("Choose an input first.", true); return; }
+        if (input.channels() < 1 || ! inputReady.load()) { setInfo ("Choose an input first.", true); return; }
         const bool with = rec.song.play && playToggle.getToggleState(), loop = with && loopToggle.getToggleState();
-        rec.start (rate.load(), chanCount, with, with ? juce::jmax (0, countBox.getSelectedId() - 1) : 0, loop);
+        rec.start (rate.load(), input.channels(), with, with ? juce::jmax (0, countBox.getSelectedId() - 1) : 0, loop);
         setInfo (loop ? "Recording. The pattern goes round: every round is a take. Press Stop when you have a good one." : "Recording...");
         refreshButtons();
     }
@@ -316,9 +255,9 @@ private:
         recBtn.setButtonText (on ? "Stop" : rec.takes.empty() ? "Record" : "Record again");
         recBtn.setColour (juce::TextButton::buttonColourId, on ? juce::Colour (0xffc0392b) : Config::get().theme().raised);
         useBtn.setEnabled (! rec.takes.empty() || on);
-        devCombo.setEnabled (! on); chanCombo.setEnabled (! on);
+        input.lock (on);
         playToggle.setEnabled (! on); countBox.setEnabled (! on && with); loopToggle.setEnabled (! on && with);
-        recBtn.setEnabled (chanCount > 0 && ! opts.empty());
+        recBtn.setEnabled (input.ready());
         list.fit(); list.repaint(); repaint();
     }
 
@@ -337,16 +276,14 @@ private:
     void audioDeviceIOCallbackWithContext (const float* const* in, int nIn, float* const* out, int nOut, int n, const juce::AudioIODeviceCallbackContext&) override
     {
         for (int c = 0; c < nOut; ++c) if (out[c] != nullptr) juce::FloatVectorOperations::clear (out[c], n);   // (added to what the song plays)
-        rec.process (in, nIn, out, nOut, n, rate.load(), chanCount);
+        rec.process (in, nIn, out, nOut, n, rate.load(), input.channels());
     }
 
     juce::AudioDeviceManager& dm;
-    juce::AudioDeviceManager::AudioDeviceSetup origSetup;
+    InputPicker input;
     TakeRecorder rec;
-    juce::StringArray inputs;
-    std::vector<Opt> opts;
-    juce::Label devL, chanL, countL, info;
-    juce::ComboBox devCombo, chanCombo, countBox;
+    juce::Label countL, info;
+    juce::ComboBox countBox;
     juce::TextButton recBtn { "Record" }, useBtn { "Use recording" }, closeBtn { "Close" };
     juce::ToggleButton playToggle { "Play the song while recording, and line the take up with it" }, loopToggle { "Repeat the pattern: every round is a take" }, hearToggle { "Hear yourself (use headphones)" };
     juce::Slider hearLevel;
@@ -354,7 +291,7 @@ private:
     juce::Viewport view;
     List list;
     bool wasShown = false;
-    int chanCount = 0, lastHeard = -1;
+    int lastHeard = -1;
     std::atomic<bool> inputReady { false };
     std::atomic<double> rate { 44100.0 };
 };

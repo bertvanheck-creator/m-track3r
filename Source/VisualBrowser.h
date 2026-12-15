@@ -136,11 +136,11 @@ private:
     std::vector<juce::Rectangle<int>> rows;
 };
 
-// Six variations of the look, and the A <-> B morph
+// Six variations of the look, and the morph into another one (VisMorphPanel)
 class VisVariations : public juce::Component, private juce::ChangeListener
 {
 public:
-    explicit VisVariations (VisualDirector& d) : director (d)
+    explicit VisVariations (VisualDirector& d) : director (d), morph (d, false)
     {
         VisThumbs::get().addChangeListener (this);
         far.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -154,31 +154,18 @@ public:
         keep.setButtonText ("Keep this one");
         keep.setTooltip ("The chosen variation becomes the look (it fades in)");
         keep.onClick = [this] { if (chosen >= 0) { visact::fadeTo (director, variants[(size_t) chosen], 1, 2.0); chosen = -1; base = visact::read (director.getSong()); mutate(); } };
-        morph.setSliderStyle (juce::Slider::LinearHorizontal);
-        morph.setRange (0.0, 1.0, 0.005);
-        morph.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
-        morph.setTooltip ("Slides every setting from A (the look now) to B, and melts the two pictures into each other");
-        morph.onValueChange = [this] { director.setMorph (lookB, (float) morph.getValue()); };
-        morph.onDragEnd = [this] { if (morph.getValue() <= 0.001) director.stopMorph(); };
-        time.setItems ({ "now", "4 bars", "16 bars" });
-        time.setSelected (-1);
-        time.onChange = [this] (int i) { director.morphOver (lookB, i == 0 ? 0.0 : i == 1 ? 16.0 : 64.0); };
-        pickB.setButtonText ("Choose B...");
-        pickB.onClick = [this] { visLookMenu (director, &pickB, false, [this] (const VisualSettings& l, const juce::String& n) { setB (l, n); }); };
-        for (juce::Component* c : { (juce::Component*) &far, (juce::Component*) &again, (juce::Component*) &keep, (juce::Component*) &morph, (juce::Component*) &time, (juce::Component*) &pickB })
-            addAndMakeVisible (*c);
-        director.onMorphDone = [sp = juce::Component::SafePointer<VisVariations> (this)] { if (sp != nullptr) { sp->morph.setValue (0.0, juce::dontSendNotification); sp->time.setSelected (-1); sp->base = visact::read (sp->director.getSong()); sp->mutate(); } };
-        setB (visPreset (27), visPresetName (27));
+        for (juce::Component* c : { (juce::Component*) &far, (juce::Component*) &again, (juce::Component*) &keep, (juce::Component*) &morph }) addAndMakeVisible (*c);
     }
-    ~VisVariations() override { VisThumbs::get().removeChangeListener (this); director.onMorphDone = nullptr; }
+    ~VisVariations() override { VisThumbs::get().removeChangeListener (this); }
     std::function<void (const VisualSettings*)> onPreview;
 
-    void setB (const VisualSettings& l, const juce::String& n) { lookB = l; nameB = n; lookB.set (vpQuality, visact::read (director.getSong()).get (vpQuality)); if (director.live.morphOn) director.setMorph (lookB, (float) morph.getValue()); repaint(); }
+    int wantedHeight (int w) const { return 42 + 2 * ((w - 2 * 8) / 3 * 9 / 16 + 8) + 4 + 32 + 28 + 18 + 36 + morph.wantedHeight (w); }
+    void setB (const VisualSettings& l, const juce::String& n) { director.setMorphLook (l, n); morph.tick(); }
     void tick()
     {
         const auto now = visact::read (director.getSong());
         if (! director.live.morphOn && (now != base || variants.empty()) && ! keep.isMouseButtonDown()) { base = now; nameA = {}; for (int i = 0; i < kNumVisPresets; ++i) if (visPreset (i, now) == now) nameA = visPresetName (i); mutate(); }
-        if (director.isMorphing() || director.live.morphOn) morph.setValue (director.live.morph, juce::dontSendNotification);
+        morph.tick();
     }
     void mutate()
     {
@@ -208,18 +195,6 @@ public:
         const int y = again.getBottom() + 18;
         g.setColour (t.border); g.fillRect (0, y, getWidth(), 1);
         visui::caption (g, "Morph", { 0, y + 12, getWidth(), 18 });
-        const auto a = morphCell (0).toFloat(), b = morphCell (1).toFloat();
-        visDrawThumb (g, VisThumbs::get().of (base), a, 5.0f);
-        visDrawThumb (g, VisThumbs::get().of (lookB), b, 5.0f);
-        g.setColour (t.textDim);
-        g.setFont (uiFont (12.0f));
-        g.drawText ("A" + visDot() + (nameA.isNotEmpty() ? nameA : juce::String ("the look now")), juce::roundToInt (a.getX()), juce::roundToInt (a.getBottom()) + 2, juce::roundToInt (a.getWidth()), 18, juce::Justification::centredLeft, true);
-        g.drawText ("B" + visDot() + nameB, juce::roundToInt (b.getX()), juce::roundToInt (b.getBottom()) + 2, juce::roundToInt (b.getWidth()) - 70, 18, juce::Justification::centredLeft, true);
-        g.drawText ("A <> B", 0, morph.getY(), 70, morph.getHeight(), juce::Justification::centredLeft);
-        g.drawText (visui::percent ((float) morph.getValue()), morph.getRight() + 4, morph.getY(), 50, morph.getHeight(), juce::Justification::centredRight);
-        g.drawText ("Morph time", 0, time.getY(), 90, time.getHeight(), juce::Justification::centredLeft);
-        g.drawFittedText ("Morph slides every setting from A to B (colours, motion, shape) and melts the two pictures, so two presets flow into each other instead of cutting.",
-                          0, time.getBottom() + 12, getWidth(), 50, juce::Justification::topLeft, 3);
     }
     void resized() override
     {
@@ -227,11 +202,7 @@ public:
         far.setBounds (76, y0, getWidth() - 76 - 66, 22);
         again.setBounds (0, y0 + 32, getWidth() / 2 - 5, 28);
         keep.setBounds (getWidth() / 2 + 5, y0 + 32, getWidth() / 2 - 5, 28);
-        const int y = again.getBottom() + 18 + 38;
-        pickB.setBounds (getWidth() - 70, morphCell (1).getBottom() + 1, 70, 20);
-        morph.setBounds (76, morphCell (0).getBottom() + 28, getWidth() - 76 - 56, 22);
-        time.setBounds (96, morph.getBottom() + 10, getWidth() - 96, 26);
-        juce::ignoreUnused (y);
+        morph.setBounds (0, again.getBottom() + 18 + 36, getWidth(), morph.wantedHeight (getWidth()));
     }
     void mouseMove (const juce::MouseEvent& e) override
     {
@@ -244,23 +215,17 @@ public:
     {
         for (int i = 0; i < (int) variants.size(); ++i)
             if (varCell (i).contains (e.getPosition())) { chosen = i; repaint(); if (onPreview) onPreview (&variants[(size_t) i]); return; }
-        if (morphCell (1).contains (e.getPosition())) pickB.triggerClick();
     }
 private:
     int varH() const { return (getWidth() - 2 * 8) / 3 * 9 / 16; }
     juce::Rectangle<int> varCell (int i) const { const int w = (getWidth() - 2 * 8) / 3; return { (i % 3) * (w + 8), 42 + (i / 3) * (varH() + 8), w, varH() }; }
-    juce::Rectangle<int> morphCell (int i) const
-    {
-        const int top = again.getBottom() + 18 + 36, w = (getWidth() - 10) / 2;
-        return { i * (w + 10), top, w, w * 9 / 16 };
-    }
     void changeListenerCallback (juce::ChangeBroadcaster*) override { repaint(); }
     VisualDirector& director;
-    juce::Slider far, morph;
-    juce::TextButton again, keep, pickB;
-    VisChips time;
-    VisualSettings base, lookB;
-    juce::String nameA, nameB;
+    juce::Slider far;
+    juce::TextButton again, keep;
+    VisMorphPanel morph;
+    VisualSettings base;
+    juce::String nameA;
     std::vector<VisualSettings> variants;
     int chosen = -1, hover = -1;
 };
@@ -275,7 +240,7 @@ public:
         search.onTextChange = [this] { refill(); };
         addAndMakeVisible (search);
         save.setButtonText ("Save as preset...");
-        save.setTooltip ("Keep the look as a preset of your own (for every song)");
+        save.setTooltip ("Keep the look as a preset of your own (for every song). During a morph: the mix that is on the screen");
         save.onClick = [this] { saveAs(); };
         addAndMakeVisible (save);
         categories.onSelect = [this] (int) { refill(); };
@@ -283,7 +248,9 @@ public:
         gridScroll.setViewedComponent (&grid, false);
         gridScroll.setScrollBarsShown (true, false);
         addAndMakeVisible (gridScroll);
-        addAndMakeVisible (variations);
+        variationsScroll.setViewedComponent (&variations, false);
+        variationsScroll.setScrollBarsShown (true, false);
+        addAndMakeVisible (variationsScroll);
         grid.onHover = [this] (const VisBrowserItem* it) { preview (it != nullptr ? &it->look : nullptr); };
         grid.onPick = [this] (const VisBrowserItem& it) { visact::fadeTo (director, it.look, 1, 2.0); grid.current = it.name; grid.repaint(); };
         grid.onMenu = [this] (const VisBrowserItem& it) { itemMenu (it); };
@@ -324,7 +291,8 @@ public:
         auto inner = rightBox.reduced (16);
         previewR = inner.removeFromTop (inner.getWidth() * 9 / 16);
         inner.removeFromTop (14);
-        variations.setBounds (inner);
+        variationsScroll.setBounds (inner.withTrimmedRight (-12));   // (a small window: it scrolls)
+        variations.setSize (inner.getWidth(), variations.wantedHeight (inner.getWidth()));
         r.removeFromRight (14);
         gridScroll.setBounds (r);
         grid.setSize (r.getWidth() - gridScroll.getScrollBarThickness(), grid.wantedHeight (r.getWidth() - gridScroll.getScrollBarThickness()));
@@ -395,11 +363,12 @@ private:
         w->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
         w->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
         juce::Component::SafePointer<VisBrowserPage> sp (this);
-        w->enterModalState (true, juce::ModalCallbackFunction::create ([sp, w] (int r)
+        const auto look = director.lookNow();   // (as it is now, also in the middle of a morph)
+        w->enterModalState (true, juce::ModalCallbackFunction::create ([sp, w, look] (int r)
         {
             const auto name = w->getTextEditorContents ("name").trim().substring (0, 40);
             if (sp == nullptr || r != 1 || name.isEmpty()) return;
-            VisUserPresets::get().add (name, visact::read (sp->director.getSong()));
+            VisUserPresets::get().add (name, look);
             sp->categories.selected = 2;
             sp->refill();
         }), true);
@@ -409,6 +378,7 @@ private:
     VisCategoryList categories;
     juce::Viewport gridScroll;
     VisPresetGrid grid;
+    juce::Viewport variationsScroll;
     VisVariations variations;
     juce::Rectangle<int> rightBox, previewR;
 };

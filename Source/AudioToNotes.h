@@ -65,6 +65,40 @@ inline std::vector<float> a2nMono (const juce::AudioBuffer<float>& b)
     return m;
 }
 
+// One frame of YIN: the difference function of p[0 .. W + tauMax) with itself in d, normalised in cm (both tauMax + 2 long), and the lag of its first clear
+// dip (-1: no clear period). Shared by the take as a whole (below) and the voice that plays live (LiveVoice.h). Allocates nothing.
+inline int a2nDip (const float* p, int W, int tauMin, int tauMax, float thr, float* d, float* cm)
+{
+    for (int tau = 1; tau <= tauMax; ++tau)
+    {
+        float s = 0.0f;
+        for (int j = 0; j < W; ++j) { const float v = p[j] - p[j + tau]; s += v * v; }
+        d[tau] = s;
+    }
+    cm[0] = 1.0f;
+    float run = 0.0f;
+    for (int tau = 1; tau <= tauMax; ++tau) { run += d[tau]; cm[tau] = run > 1.0e-12f ? d[tau] * (float) tau / run : 1.0f; }
+    for (int t = tauMin; t < tauMax; ++t)
+        if (cm[t] < thr)
+        {
+            while (t + 1 < tauMax && cm[t + 1] < cm[t]) ++t;
+            return t;
+        }
+    int mn = tauMin;   // no clear dip: the deepest one, when it is nearly clear
+    for (int t = tauMin; t < tauMax; ++t) if (cm[t] < cm[mn]) mn = t;
+    return cm[mn] < thr + 0.08f ? mn : -1;
+}
+inline float a2nLag (const float* cm, int best, int tauMax)   // the bottom of the dip, between the samples
+{
+    float tau = (float) best;
+    if (best > 1 && best < tauMax)
+    {
+        const float a = cm[best - 1], b = cm[best], c = cm[best + 1], den = a - 2.0f * b + c;
+        if (den > 1.0e-9f) tau += juce::jlimit (-0.5f, 0.5f, 0.5f * (a - c) / den);
+    }
+    return tau;
+}
+
 // The fundamental every 10 ms (YIN on a signal reduced to about 11 kHz). Frames below the gate (a level relative to the loud parts) or
 // without a clear periodic dip are unvoiced.
 inline A2NTrack a2nPitchTrack (const std::vector<float>& mono, double sr, float sens, int loNote, int hiNote)
@@ -107,35 +141,9 @@ inline A2NTrack a2nPitchTrack (const std::vector<float>& mono, double sr, float 
     {
         if (lev[(size_t) f] < gate) continue;
         const float* p = x.data() + (size_t) f * (size_t) hop;
-        for (int tau = 1; tau <= tauMax; ++tau)
-        {
-            float s = 0.0f;
-            for (int j = 0; j < W; ++j) { const float v = p[j] - p[j + tau]; s += v * v; }
-            d[(size_t) tau] = s;
-        }
-        cm[0] = 1.0f;
-        float run = 0.0f;
-        for (int tau = 1; tau <= tauMax; ++tau) { run += d[(size_t) tau]; cm[(size_t) tau] = run > 1.0e-12f ? d[(size_t) tau] * (float) tau / run : 1.0f; }
-        int best = -1;
-        for (int t = tauMin; t < tauMax; ++t)
-            if (cm[(size_t) t] < thr)
-            {
-                while (t + 1 < tauMax && cm[(size_t) t + 1] < cm[(size_t) t]) ++t;
-                best = t; break;
-            }
-        if (best < 0)   // no clear dip: the deepest one, when it is nearly clear
-        {
-            int mn = tauMin;
-            for (int t = tauMin; t < tauMax; ++t) if (cm[(size_t) t] < cm[(size_t) mn]) mn = t;
-            if (cm[(size_t) mn] < thr + 0.08f) best = mn;
-        }
+        const int best = a2nDip (p, W, tauMin, tauMax, thr, d.data(), cm.data());
         if (best < 0) continue;
-        float tau = (float) best;
-        if (best > 1 && best < tauMax)
-        {
-            const float a = cm[(size_t) best - 1], b = cm[(size_t) best], c = cm[(size_t) best + 1], den = a - 2.0f * b + c;
-            if (den > 1.0e-9f) tau += juce::jlimit (-0.5f, 0.5f, 0.5f * (a - c) / den);
-        }
+        const float tau = a2nLag (cm.data(), best, tauMax);
         auto& fr = out.f[(size_t) f];
         fr.midi = (float) (69.0 + 12.0 * std::log2 ((rd / (double) tau) / 440.0));
         fr.conf = 1.0f - cm[(size_t) best];

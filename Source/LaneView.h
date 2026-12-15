@@ -1019,7 +1019,8 @@ private:
             }
             song.order = u.order;
             // patterns that the undone step added are only dropped when no slot uses them any more (they are at the end of the list)
-            while ((int) song.patterns.size() > u.numPatterns && std::find (song.order.begin(), song.order.end(), (int) song.patterns.size() - 1) == song.order.end())
+            while ((int) song.patterns.size() > u.numPatterns && std::find (song.order.begin(), song.order.end(), (int) song.patterns.size() - 1) == song.order.end()
+                   && std::find (song.orderB.begin(), song.orderB.end(), (int) song.patterns.size() - 1) == song.orderB.end())
                 song.patterns.pop_back();
             grid.orderIndex = juce::jlimit (0, juce::jmax (0, (int) song.order.size() - 1), u.orderIndex);
         }

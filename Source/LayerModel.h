@@ -26,10 +26,11 @@ inline juce::Colour colour (int k) { static const juce::uint32 c[kMax] = { 0xff6
 // 0.3.213: the same colour on a page (deeper on the light look, so a frame, a bar or a lit button in it reads on white)
 inline juce::Colour colourOn (int k, bool lightPage) { const auto c = colour (k); return lightPage ? c.withMultipliedSaturation (1.15f).withMultipliedBrightness (0.72f) : c; }
 // the models a sound can be (the number is its engine; 5 is a stack of layers, 6 the removed physical engine)
-inline const char* modelName (int e) { static const char* n[] = { "Classic", "Wavetable", "Granular", "Additive", "VA Synth", "Layers", "Classic", "Vowel" }; return n[juce::jlimit (0, 7, e)]; }
+inline const char* modelName (int e) { static const char* n[] = { "Classic", "Wavetable", "Granular", "Additive", "VA Synth", "Layers", "Classic", "Vowel", "Drum Kit" }; return n[juce::jlimit (0, 8, e)]; }
 constexpr int kModels = 6;   // how many models a sound can be chosen from
 inline int modelEngine (int i) { static const int e[kModels] = { 0, 1, 2, 3, 4, 7 }; return e[juce::jlimit (0, kModels - 1, i)]; }
-inline bool isModel (int e) { return (e >= 0 && e <= 4) || e == 7; }
+inline bool isModel (int e) { return (e >= 0 && e <= 4) || e == 7 || e == 8; }
+inline bool isDrum (const Instrument& in) { return in.type == Instrument::Synth && in.engine == 8; }   // the drum synth (0.3.271): a model of a single synth, never a layer
 
 // The sound of layer k (a single synth is its own, one layer)
 inline const Instrument& sound (const Instrument& in, int k)
@@ -73,7 +74,7 @@ inline std::shared_ptr<Instrument> asLayer (const Instrument& s)
 // One sound -> a stack of that one sound. It sounds the same.
 inline void toStack (Instrument& in)
 {
-    if (isStack (in) || in.type != Instrument::Synth) return;
+    if (isStack (in) || in.type != Instrument::Synth || in.engine == 8) return;   // (a drum kit is never stacked)
     std::shared_ptr<const Instrument> s = asLayer (*copyWithoutAudio (in));
     in.engine = 5; in.lyVer = 3; in.gain = kHostGain; in.engStash = {};
     for (int k = 0; k < kMax; ++k) { in.lySnd[(size_t) k] = nullptr; resetMix (in, k); }
@@ -94,7 +95,7 @@ inline int freeSlot (const Instrument& in)
 // Adds a layer with this sound (a single synth becomes a stack first). The slot, or -1 when the synth has five already.
 inline int add (Instrument& in, const Instrument& snd)
 {
-    if (in.type != Instrument::Synth || (isStack (in) && count (in) >= kMax)) return -1;
+    if (in.type != Instrument::Synth || in.engine == 8 || snd.engine == 8 || (isStack (in) && count (in) >= kMax)) return -1;
     std::shared_ptr<const Instrument> s = asLayer (snd);   // (first: `snd` may be the instrument itself)
     toStack (in);
     const int k = freeSlot (in);
@@ -127,7 +128,7 @@ inline bool collapse (Instrument& in)
     Instrument r = *in.lySnd[(size_t) first (in)];
     r.name = in.name; r.type = in.type; r.owner = in.owner; r.rootNote = in.rootNote; r.sampleRate = in.sampleRate; r.outTrack = in.outTrack;
     r.source = in.source; r.sampleEdited = in.sampleEdited; r.loopStart = in.loopStart; r.loopEnd = in.loopEnd; r.loopMode = in.loopMode; r.loopXfade = in.loopXfade; r.loopInRel = in.loopInRel; r.slices = in.slices;
-    r.smpStart = in.smpStart; r.smpVelStart = in.smpVelStart; r.smpFine = in.smpFine; r.smpVelVol = in.smpVelVol; r.smpMono = in.smpMono; r.chokeGroup = in.chokeGroup; r.sliceRunOn = in.sliceRunOn; r.sliceFade = in.sliceFade;
+    r.smpStart = in.smpStart; r.smpVelStart = in.smpVelStart; r.smpFine = in.smpFine; r.smpVelVol = in.smpVelVol; r.smpMono = in.smpMono; r.chokeGroup = in.chokeGroup; r.smpPanOn = in.smpPanOn; r.smpPan = in.smpPan; r.smpVibDepth = in.smpVibDepth; r.smpVibRate = in.smpVibRate; r.smpVibRise = in.smpVibRise; r.sliceRunOn = in.sliceRunOn; r.sliceFade = in.sliceFade;
     r.zonesPreset = in.zonesPreset; r.zonesSource = in.zonesSource; r.playMode = in.playMode; r.playVoices = in.playVoices; r.bendRange = in.bendRange; r.mpeOff = in.mpeOff; r.overs = in.overs;
     for (int s = 0; s < Instrument::kSynFx; ++s)
     {

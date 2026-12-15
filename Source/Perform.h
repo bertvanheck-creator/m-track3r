@@ -1,17 +1,20 @@
 #pragma once
 #include "Engine.h"
 #include "Look.h"
+#include "DeckUi.h"
 
 namespace tk
 {
 // Live performance grid: every pattern is a pad. A pad press queues that pattern; it takes over at the next beat / bar / pattern end
 // (the quantise setting), so the song can be played like clips. The strip at the bottom mutes tracks on the fly. The keys
 // 1-8, Q-I, A-K and Z-, trigger the pads of the first four rows.
+// A song with two decks (0.3.267) has its crossfader here too: the left and right arrow go to deck A and deck B at once, with Shift over the bars of a transition.
 class PerformPanel : public juce::Component, private juce::Timer
 {
 public:
-    PerformPanel (Song& s, Engine& e) : song (s), engine (e)
+    PerformPanel (Song& s, Engine& e) : song (s), engine (e), strip (s, e)
     {
+        addChildComponent (strip);
         quant.addItem ("Next row", 1);
         quant.addItem ("Next beat", 2);
         quant.addItem ("Next bar", 3);
@@ -36,6 +39,8 @@ public:
         quantLbl.setBounds (top.removeFromLeft (80)); quant.setBounds (top.removeFromLeft (180)); top.removeFromLeft (10);
         stopBtn.setBounds (top.removeFromLeft (90));
         r.removeFromTop (8);
+        if (hasDecks()) { deckLine = r.removeFromTop (16); strip.setBounds (r.removeFromTop (34)); r.removeFromTop (8); }
+        strip.setVisible (hasDecks());
         trackStrip = r.removeFromBottom (58);
         r.removeFromBottom (6);
         padArea = r;
@@ -67,6 +72,13 @@ public:
                         r.reduced (8, 5).toNearestInt(), juce::Justification::topLeft);
             g.setFont (uiFont (11.0f));
             g.drawText ((p.name.isEmpty() ? "Pattern" : p.name) + "  -  " + juce::String (p.numRows) + " rows", r.reduced (8, 5).toNearestInt(), juce::Justification::bottomLeft, true);
+        }
+        if (hasDecks())
+        {
+            g.setColour (th.textDim); g.setFont (uiFont (11.0f, true));
+            const auto a = strip.stateOf (0), b = strip.stateOf (1);
+            g.drawText ("DECKS  (left / right arrow = to deck A / B at the switch point, with Shift over " + (song.xfadeBars == 1 ? juce::String ("1 bar") : juce::String (song.xfadeBars) + " bars") + ")"
+                        + (a.isNotEmpty() ? "     A " + a + "     B " + b : juce::String()), deckLine, juce::Justification::centredLeft);
         }
         // track mutes
         g.setColour (th.textDim);
@@ -120,6 +132,13 @@ public:
         const int i = keys.indexOfChar (juce::CharacterFunctions::toLowerCase (k.getTextCharacter()));
         if (i >= 0 && i < (int) song.patterns.size() && ! k.getModifiers().isCtrlDown()) { launch (i); return true; }
         if (k == juce::KeyPress::spaceKey) { engine.stop(); return true; }
+        if (hasDecks() && (k.getKeyCode() == juce::KeyPress::leftKey || k.getKeyCode() == juce::KeyPress::rightKey))
+        {
+            const int d = k.getKeyCode() == juce::KeyPress::leftKey ? 0 : 1;
+            if (k.getModifiers().isShiftDown() && engine.isPlaying() && ! engine.isLive()) strip.go (d, false);
+            else engine.playDeck (d);
+            return true;
+        }
         return false;
     }
 
@@ -129,13 +148,15 @@ private:
         if (! (engine.isPlaying() && engine.liveMode.load())) engine.playLive (pat);
         else engine.liveQueued = pat;
     }
-    void timerCallback() override { repaint(); }
+    bool hasDecks() const { return ! song.orderB.empty(); }
+    void timerCallback() override { if (strip.isVisible() != hasDecks()) resized(); repaint(); }
 
     Song& song;
     Engine& engine;
     juce::ComboBox quant;
     juce::Label quantLbl;
     juce::TextButton stopBtn { "Stop" };
-    juce::Rectangle<int> padArea, trackStrip;
+    juce::Rectangle<int> padArea, trackStrip, deckLine;
+    DeckStrip strip;
 };
 }

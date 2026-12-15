@@ -28,6 +28,7 @@ inline juce::Path modelWave (const Instrument& in, juce::Rectangle<float> r)
             case 2:  { const float g = x * 5.0f, gf = g - std::floor (g); v = std::sin (gf * 26.0f) * std::pow (std::sin (gf * juce::MathConstants<float>::pi), 2.0f); } break;
             case 3:  v = 0.62f * std::sin (w) + 0.30f * std::sin (2.0f * w) + 0.22f * std::sin (5.0f * w) + 0.12f * std::sin (9.0f * w); break;
             case 7:  v = std::exp (-f * 5.0f) * (0.75f * std::sin (f * juce::MathConstants<float>::twoPi * 3.2f) + 0.3f * std::sin (f * juce::MathConstants<float>::twoPi * 9.5f)); break;   // vowel: a pulse that rings in its formants
+            case 8:  v = std::exp (-x * 3.2f) * std::sin (juce::MathConstants<float>::twoPi * (7.0f * x - 4.2f * x * x)); break;   // drum: a kick, its pitch falling
             default:
                 v = shape == 0 ? std::sin (w) : shape == 1 ? 1.0f - 4.0f * std::abs (f - 0.5f) : shape == 2 ? 2.0f * f - 1.0f : shape == 3 ? (f < 0.5f ? 0.8f : -0.8f)
                     : std::sin (w * 13.7f) * std::sin (w * 5.3f + 1.0f);
@@ -309,7 +310,8 @@ private:
         if (in == nullptr) return;
         const int n = layers::count (*in), x = 8, w = juce::jmax (60, getWidth() - 14);
         const int chosen = layers::valid (*in, sel), room = getHeight() - kHead - kFoot;
-        auto need = [&] (int d) { return n * (cardH (d) + kGap) + extraH (d) + (n < layers::kMax ? (d == 0 ? 74 : addMin) + kGap : 0); };
+        const bool canAdd = n < layers::kMax && ! layers::isDrum (*in);   // (the drum synth takes no layers)
+        auto need = [&] (int d) { return n * (cardH (d) + kGap) + extraH (d) + (canAdd ? (d == 0 ? 74 : addMin) + kGap : 0); };
         while (density < 2 && need (density) > room) ++density;
         int y = kHead;
         for (int k = 0; k < layers::kMax; ++k)
@@ -321,7 +323,7 @@ private:
             y = c.getBottom() + kGap;
         }
         const int bottom = getHeight() - kFoot;
-        if (n < layers::kMax)
+        if (canAdd)
         {
             int free = layers::kMax - n - 1;
             const int left = bottom - y;
@@ -510,6 +512,7 @@ private:
         juce::PopupMenu m;
         const int now = layers::sound (*in, layer).engine;
         for (int i = 0; i < layers::kModels; ++i) { const int e = layers::modelEngine (i); m.addItem (e + 1, layers::modelName (e), true, e == now); }
+        if (! layers::isStack (*in)) { m.addSeparator(); m.addItem (8 + 1, layers::modelName (8), true, now == 8); }   // (0.3.271: the drum synth is a whole instrument, never a layer of a stack)
         juce::Component::SafePointer<LayerRack> safe (this);
         m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (part (Model, layer))),
                          [safe, layer] (int r) { if (safe != nullptr && r > 0 && safe->onModel) safe->onModel (layer, r - 1); });

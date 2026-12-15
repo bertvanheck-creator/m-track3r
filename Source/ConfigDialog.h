@@ -2,6 +2,7 @@
 #include "Config.h"
 #include "Shortcuts.h"
 #include "ColourPick.h"
+#include "KeyPressure.h"
 #include <functional>
 
 namespace tk
@@ -208,6 +209,7 @@ public:
         mpeHint.setFont (juce::FontOptions (12.0f)); mpeHint.setJustificationType (juce::Justification::topLeft);
         addAndMakeVisible (mpeHint);
     }
+    void visibilityChanged() override { if (isVisible()) mpePressBox.setSelectedId (Config::get().mpePressure + 1, juce::dontSendNotification); }   // (the Key pressure page has the same box)
 
 protected:
     void layoutExtras (juce::Rectangle<int> r) override
@@ -232,6 +234,143 @@ private:
     juce::Label mpeModeLbl, mpeBendLbl, mpeMasterLbl, mpePressLbl, mpeSlideLbl, mpeHint;
     juce::ComboBox mpeModeBox, mpePressBox, mpeSlideBox;
     juce::Slider mpeBendSl, mpeMasterSl;
+};
+
+// Key pressure of a Hall-effect computer keyboard (0.3.269). The picture at the bottom shows the note key that is held now: how deep it is and what comes out.
+class KeyPressurePage : public OptionsPage, private juce::Timer
+{
+public:
+    KeyPressurePage (KeyPressureReader& r, std::function<void()> changed) : OptionsPage (std::move (changed)), reader (r)
+    {
+        auto& c = Config::get();
+        addToggle ("Velocity from how fast a note key goes down (a note then starts some 5 ms later)", c.keyStrike);
+        auto combo = [this] (juce::Label& l, const juce::String& text, juce::ComboBox& cb, const juce::StringArray& items, int& ref)
+        {
+            l.setText (text, juce::dontSendNotification); addAndMakeVisible (l);
+            cb.addItemList (items, 1); cb.setSelectedId (ref + 1, juce::dontSendNotification);
+            cb.onChange = [this, &cb, &ref] { ref = juce::jmax (0, cb.getSelectedId() - 1); onChanged(); refresh(); };
+            addAndMakeVisible (cb);
+        };
+        auto slider = [this] (juce::Label& l, const juce::String& text, juce::Slider& sl, float& ref, double lo, double hi, double step, const juce::String& suffix, double middle)
+        {
+            l.setText (text, juce::dontSendNotification); addAndMakeVisible (l);
+            sl.setSliderStyle (juce::Slider::LinearHorizontal); sl.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 22);
+            sl.setRange (lo, hi, step); sl.setTextValueSuffix (suffix); sl.setValue (ref, juce::dontSendNotification); sl.setDoubleClickReturnValue (true, middle);
+            sl.onValueChange = [this, &sl, &ref] { ref = (float) sl.getValue(); onChanged(); };
+            addAndMakeVisible (sl);
+        };
+        combo (modeLbl, "Key pressure:", modeBox, { "Off", "After the strike (playing leaves the sound alone)", "Depth of the key (pushed home = full)" }, c.keyPress);
+        slider (startLbl, "Begins at:", startSl, c.keyPressStart, 0.8, 3.0, 0.1, " mm", 1.5);
+        slider (curveLbl, "Curve (1 = straight, higher = later):", curveSl, c.keyPressCurve, 0.4, 2.5, 0.05, {}, 1.0);
+        combo (toLbl, "Pressure controls (also for MPE):", toBox, { "Nothing", "Volume", "Filter" }, c.mpePressure);
+        combo (outLbl, "Plug-ins and hardware get:", outBox, { "Nothing", "Channel aftertouch (the deepest key counts)", "Polyphonic aftertouch (each note its own)" }, c.keyPressOut);
+        hint.setText ("For a Keychron K10 HE (ISO) on its USB cable, on Windows. The note keys of the computer keyboard then have pressure, per note. After the strike: play as always, then let the key up a "
+                      "little and push it down again, or strike it halfway and push on. While recording, the pressure goes into the pattern. Switch Rapid Trigger off for the note keys in the Keychron "
+                      "software: with it on, a key that comes up a little ends its note. Velocity is kept in recorded notes when \"Record velocity into the volume column\" is on (MIDI page). The keyboard is only read; nothing in it is changed.", juce::dontSendNotification);
+        hint.setFont (juce::FontOptions (12.0f)); hint.setJustificationType (juce::Justification::topLeft);
+        addAndMakeVisible (hint);
+        refresh();
+    }
+    ~KeyPressurePage() override { stopTimer(); reader.follow (1, {}); }
+
+    void visibilityChanged() override
+    {
+        if (isVisible()) { toBox.setSelectedId (Config::get().mpePressure + 1, juce::dontSendNotification); startTimerHz (30); }   // (the MIDI page has the same box)
+        else { stopTimer(); reader.follow (1, {}); }
+    }
+    void paint (juce::Graphics& g) override
+    {
+        const auto th = Config::get().theme();
+        auto r = meter.toFloat();
+        g.setColour (th.field); g.fillRoundedRectangle (r, 5.0f);
+        auto top = meter.reduced (12, 8);
+        g.setFont (13.0f); g.setColour (reader.connected() ? th.accent2 : th.textDim);
+        auto head = top.removeFromTop (18);
+        g.drawText (stateText(), head, juce::Justification::centredLeft, true);
+        g.setColour (th.text);
+        g.drawText (key.isEmpty() ? juce::String ("Hold a note key") : key + "   " + juce::String ((float) deep / kKeyUnits, 1) + " mm   pressure " + juce::String (juce::roundToInt (out * 100.0f)) + " %", head, juce::Justification::centredRight, true);
+        top.removeFromTop (8);
+        auto bar = top.removeFromTop (14).toFloat();
+        auto xOf = [&] (float mm) { return bar.getX() + bar.getWidth() * juce::jlimit (0.0f, 1.0f, mm / 4.1f); };
+        g.setColour (th.window); g.fillRoundedRectangle (bar, 3.0f);
+        g.setColour (th.textDim); g.fillRoundedRectangle (bar.withRight (xOf ((float) deep / kKeyUnits)), 3.0f);          // how deep
+        top.removeFromTop (5);
+        auto bar2 = top.removeFromTop (14).toFloat();
+        g.setColour (th.window); g.fillRoundedRectangle (bar2, 3.0f);
+        g.setColour (th.accent); g.fillRoundedRectangle (bar2.withWidth (bar2.getWidth() * out), 3.0f);                   // what comes out
+        g.setColour (th.text); const float x = xOf (Config::get().keyPressStart); g.fillRect (x - 0.75f, bar.getY() - 3.0f, 1.5f, bar.getHeight() + 6.0f);   // where it begins
+        g.setFont (11.0f); g.setColour (th.textDim);
+        g.drawText ("Depth of the key (the mark: where pressure begins), and the pressure that comes out", top.removeFromTop (18), juce::Justification::centredLeft, true);
+    }
+    void testShow (const juce::String& k, int travel, float p) { stopTimer(); key = k; deep = travel; out = p; repaint(); }   // dev: for the pictures of the manual
+
+protected:
+    void layoutExtras (juce::Rectangle<int> r) override
+    {
+        auto row = [&r] (juce::Label& l, juce::Component& c)
+        {
+            auto line = r.removeFromTop (26);
+            l.setBounds (line.removeFromLeft (250)); c.setBounds (line.removeFromLeft (330)); r.removeFromTop (4);
+        };
+        r.removeFromTop (4);
+        row (modeLbl, modeBox); row (startLbl, startSl); row (curveLbl, curveSl); row (toLbl, toBox); row (outLbl, outBox);
+        r.removeFromTop (10);
+        meter = r.removeFromTop (96);
+        r.removeFromTop (10);
+        hint.setBounds (r.removeFromTop (100));
+    }
+
+private:
+    juce::String stateText() const
+    {
+        const auto& c = Config::get();
+       #if ! JUCE_WINDOWS
+        return "Only on Windows for now";
+       #endif
+        if (c.keyPress == 0 && ! c.keyStrike) return "Off: the keyboard is not asked anything";
+        return reader.connected() ? juce::String (KeyPressureReader::model) + " found" : juce::String ("No ") + KeyPressureReader::model + " on a USB cable";
+    }
+    void refresh()
+    {
+        const bool on = Config::get().keyPress != 0;
+        for (juce::Component* c : std::initializer_list<juce::Component*> { &startLbl, &startSl, &curveLbl, &curveSl, &outLbl, &outBox }) { c->setEnabled (on); c->setAlpha (on ? 1.0f : 0.5f); }
+        repaint();
+    }
+    void timerCallback() override
+    {
+        const auto& c = Config::get();
+        std::vector<KeySpot> spots; std::vector<KeyTouch> now;
+        if (reader.running() && juce::Process::isForegroundProcess())
+        {
+            juce::String chars, vks; noteKeys (chars, vks, c.keyLayout);
+            for (int i = 0; i < vks.length() && now.size() < 6; ++i)
+            {
+                const int code = (int) vks[i];
+                if (! juce::KeyPress::isKeyCurrentlyDown (code)) continue;
+                KeyTouch t; t.code = code; t.spot = keySpotOfCode (code);
+                for (auto& o : touches) if (o.code == code) t = o;
+                if (t.spot.ok()) { spots.push_back (t.spot); now.push_back (t); }
+            }
+        }
+        reader.follow (1, spots);
+        touches = std::move (now);
+        key = {}; deep = 0; out = 0.0f;
+        for (auto& t : touches)
+        {
+            const int d = reader.travel (t.spot);
+            t.feed (d, juce::Time::getMillisecondCounterHiRes(), juce::jmax (1, c.keyPress), c.keyPressStart, c.keyPressCurve);
+            if (d >= deep) { deep = d; out = c.keyPress != 0 ? t.value : 0.0f; key = juce::String::charToString (juce::CharacterFunctions::toUpperCase ((juce::juce_wchar) t.code)); }
+        }
+        repaint (meter);
+    }
+
+    KeyPressureReader& reader;
+    juce::Label modeLbl, startLbl, curveLbl, toLbl, outLbl, hint;
+    juce::ComboBox modeBox, toBox, outBox;
+    juce::Slider startSl, curveSl;
+    juce::Rectangle<int> meter;
+    std::vector<KeyTouch> touches;
+    juce::String key; int deep = 0; float out = 0.0f;
 };
 
 class DisplayPage : public OptionsPage
@@ -546,12 +685,13 @@ private:
 class ConfigDialog : public juce::TabbedComponent
 {
 public:
-    ConfigDialog (juce::AudioDeviceManager& dm, std::function<void()> changed) : juce::TabbedComponent (juce::TabbedButtonBar::TabsAtTop)
+    ConfigDialog (juce::AudioDeviceManager& dm, KeyPressureReader& keys, std::function<void()> changed) : juce::TabbedComponent (juce::TabbedButtonBar::TabsAtTop)
     {
         const auto bg = juce::Colours::transparentBlack;
         addTab ("General", bg, new GeneralPage (changed), true);
         addTab ("Audio", bg, new AudioPage (dm, changed), true);
         addTab ("MIDI", bg, new MidiPage (dm, changed), true);
+        addTab ("Key pressure", bg, new KeyPressurePage (keys, changed), true);
         addTab ("Display", bg, new DisplayPage (changed), true);
         addTab ("Shortcuts", bg, new ShortcutsPage (changed), true);
         setSize (640, 620);

@@ -1,7 +1,7 @@
 #pragma once
 #include "Song.h"
 #include "VisualDriver.h"
-#include "VisualRig.h"
+#include "VisualMorph.h"
 
 // The thinking part of the Visual synth (0.3.223): from the sound, the song position, the levels of the tracks and what the user does, it decides
 // which look is shown, how the macros and the routes move it, and when one look goes over into another. Two drivers (VisualDriver) listen, one per
@@ -102,9 +102,10 @@ struct VisLiveState
     double tapBpm = 0.0;                           // the tapped tempo (when the song does not play)
     bool previewOn = false;                        // a look shown in the "B" picture only (the browser: the preset under the mouse)
     VisualSettings preview;
-    bool morphOn = false;                          // A <-> B morph of the browser
+    bool morphOn = false;                          // the morph of the look into another one (VisualMorph.h)
     VisualSettings morphB;
-    float morph = 0.0f;
+    float morph = 0.0f;                            // 0 the look itself .. 1 the other one
+    int morphBlend = kVisFirstMorph;               // the way it goes (TK_VIS_BLENDS)
     bool drawB = false;                            // the live page: deck B is drawn even while the fader is at A
 };
 
@@ -148,6 +149,7 @@ public:
         playSeconds = sinceSection = 0.0;
         modA = VisualSettings {};
         vName.clear();
+        morphPhase = 0; epoch = 0; settleNext = freshB = centreNext = false;
     }
 
     // One step of `in.dt` seconds. `live` may be changed (a fade request is taken)
@@ -229,10 +231,12 @@ public:
         VisualSettings& la = pk.la;
         VisualSettings& lb = pk.lb;
         bool& hasB = pk.hasB;
+        juce::uint64 ageA = epoch;                  // (which reset look A is from: the same look from before a reset is another one)
         float& mix = pk.mix;
         float& energy = pk.energy;
         int& type = pk.type;
         const bool following = rig.mode == 1 && playing && block >= 0 && ! vOn && ! map.blocks.empty();
+        freeNow = rig.mode != 2 && ! following;
         if (rig.mode == 2)
         {
             la = rig.live.deckA; lb = rig.live.deckB;
@@ -259,7 +263,7 @@ public:
         else if (following)
         {
             follow (base, rig, map, block, beat, pk);
-            if (sectPulse) if (const auto* s = rig.sectionLook (map.blocks[(size_t) block].name); s != nullptr && s->transition == 0) cutNow = true;
+            if (sectPulse) if (const auto* s = rig.sectionLook (map.blocks[(size_t) block].name); s != nullptr && s->transition == 0) cutNow = settleNext = true;
         }
         else
         {
@@ -269,24 +273,36 @@ public:
             {
                 ft.p += dt * bpm / 60.0 / juce::jmax (0.25, ft.beats);
                 if (ft.p >= 1.0) ft.on = false;
-                else { lb = la; la = ft.from; hasB = true; mix = visEase ((float) ft.p, ft.curve, ft.beats); type = ft.type; }
+                else { lb = la; la = ft.from; hasB = true; mix = visEase ((float) ft.p, ft.curve, ft.beats); type = ft.type; ageA = ft.epoch; }
             }
         }
         if (rig.mode != 2) { fading = false; faderNow = rig.live.fader; }
         if (rig.mode != 2 && ! following) changeScenes (rig, beat, pk);   // ("Follow the song" counts per section, in follow)
-        if (! hasB && rig.mode != 2 && live.morphOn)
-        {
-            const float m = juce::jlimit (0.0f, 1.0f, live.morph);
-            const auto a0 = la;
-            la = visLerp (a0, live.morphB, m, a0);
-            lb = visLerp (a0, live.morphB, m, live.morphB);
-            hasB = true; mix = m; type = 1; pk.evB = pk.evA;
-            cutNow = true;   // (the morph ends on B itself: no fade after it)
+        const auto idLookA = la, idLookB = lb;      // (the identity of the looks: before everything that moves them, the morph too)
+        {   // the morph: one look that has something of both. Where it can go on without a seam it does, else the picture fades over what has to switch
+            const float m = rig.mode != 2 && live.morphOn ? juce::jlimit (0.0f, 1.0f, live.morph) : 0.0f;
+            const int phase = m <= 0.0f ? (morphPhase > 0 && la == morphTo ? 3 : 0) : m >= 1.0f ? 3 : m < 0.5f ? 1 : 2;
+            if (phase != morphPhase)
+            {
+                const int from = juce::jmin (phase, morphPhase), to = juce::jmax (phase, morphPhase);
+                const auto& a0 = morphPhase == 0 ? la : morphFrom;
+                const auto& b0 = morphPhase == 0 ? live.morphB : morphTo;
+                bool seamless = true;
+                for (int p = from; p < to; ++p) seamless = seamless && visMorphSeamless (a0, b0, p);
+                if (seamless) cutNow = true;
+            }
+            if (phase == 0 || (phase == 3 && m <= 0.0f)) morphPhase = 0;
+            else morphPhase = phase;
+            if (m > 0.0f)
+            {
+                morphFrom = la; morphTo = live.morphB;
+                if (hasB) lb = visHybrid (lb, live.morphB, m, live.morphBlend);   // (a scene change goes on underneath)
+                la = morphed = visHybrid (la, live.morphB, m, live.morphBlend);
+            }
         }
         if (! hasB && live.previewOn) { lb = live.preview; lb.set (vpQuality, base.get (vpQuality)); hasB = true; mix = 0.0f; type = 1; }
         if (type == 0 && hasB && mix < 1.0f && rig.mode != 2) mix = 0.0f;   // (a cut: the old look up to the moment itself)
-        rawA = la;                                  // (the identity of the looks: before everything that moves them)
-        const auto rawB = lb;
+        rawA = la;                                  // (what a transition goes out from)
 
         // ---- what moves the looks by itself: the wandering, the automation lanes, build-up and drop, the reactions to the music
         wander (la, pk.evA, beat);
@@ -373,8 +389,8 @@ public:
         // ---- a list setting that jumps (scene, palette, filter...) fades over instead: the look of before against the new one
         auto idOf = [] (const VisualSettings& raw, const VisualSettings& shown) { return hashOf (raw) ^ (listKeyOf (shown) * 0x9E3779B97F4A7C15ull); };
         const double softBeats = visSoftBeats (rig.soft);
-        auto ida = idOf (rawA, la);
-        auto idb = hasB ? idOf (rawB, lb) : (juce::uint64) 0;
+        auto ida = idOf (idLookA, la) + ageA * 0xD6E8FEB86659FD93ull;
+        auto idb = hasB ? idOf (idLookB, lb) + epoch * 0xD6E8FEB86659FD93ull : (juce::uint64) 0;
         const bool toB = hasB && mix > 0.0f;   // (a preview drawn at 0 is not where the picture goes)
         const VisualSettings dest = toB ? lb : la;
         const auto destKey = listKeyOf (dest);
@@ -411,7 +427,17 @@ public:
 
         // ---- the drivers listen and move (the one of look B becomes the one of A when a transition is done)
         keyA = ida; keyB = hasB ? idb : 0;
-        if (lastHasB && keyA == lastKeyB && keyA != lastKeyA) ai = 1 - ai;
+        const bool swapped = lastHasB && keyA == lastKeyB && keyA != lastKeyA;
+        if (swapped) ai = 1 - ai;
+        // a look that comes in starts in the middle and upright, unless it slides or turns by itself (the picture of before may have slid away)
+        if (hasB && ! softOn && keyB != lastKeyB && ! centreNext)
+        {
+            if (freshB) drv[1 - ai].setMotion ({});
+            else drv[1 - ai].settle (lb);
+        }
+        if (settleNext || (hasB && mix >= 0.999f && ! swapped && keyA != lastKeyA)) drv[ai].settle (la);
+        if (centreNext) { for (size_t i = 0; i < 2; ++i) drv[i].centre (fixedTurn[i]); centreNext = false; }
+        freshB = settleNext = false;
         lastKeyA = keyA; lastKeyB = keyB; lastHasB = hasB;
         const bool frozen = held (2);
         if (held (4))
@@ -459,9 +485,35 @@ public:
     // A transition from `from` to whatever is shown next (a preset picked in the free mode, a Vxx command)
     void startTransition (const VisualSettings& from, int type, double beats, int curve = 1)
     {
-        if (type == 0) { ft.on = false; cutNow = true; return; }
-        ft.on = true; ft.from = from; ft.type = type; ft.beats = beats; ft.p = 0.0; ft.curve = curve;
+        if (type == 0) { ft.on = false; cutNow = settleNext = true; return; }
+        ft.on = true; ft.from = from; ft.type = type; ft.beats = beats; ft.p = 0.0; ft.curve = curve; ft.epoch = epoch;
     }
+    // Reset: the look that comes next begins anew - in the middle, upright, at the start of its movement - and nothing of before works on it any more
+    void restart (double beats = 1.0)
+    {
+        vOn = false;
+        startTransition (modA, 1, beats);   // (as the macros and the routes had it: they are back to normal already)
+        if (! freeNow) ft.on = false;       // (Follow the song or the live decks are on the screen)
+        ++epoch;
+        freshB = true;
+        centreNext = false;
+        acc.fill (0.0f); env.fill (0.0f);
+        autoOrigin = songBeat; autoScene = -1;
+        softOn = false; morphPhase = 0;
+        breakAmt = returnEnv = fillEnv = fillHue = 0.0f;
+    }
+    // Only back to the middle and upright, in a smooth movement. `turned`: the fixed angle (degrees) the look had until now
+    void centre (float turned)
+    {
+        fixedTurn.fill (juce::degreesToRadians (turned));
+        if (softOn || ft.on) fixedTurn[(size_t) ai] = juce::degreesToRadians ((softOn ? softFrom : ft.from).get (vpRotate));   // (during a transition the picture of before has an angle of its own)
+        for (auto* s : { &ft.from, &softFrom, &shownLook, &vLook }) for (int id : { (int) vpRotate, (int) vpSpin, (int) vpDriftX, (int) vpDriftY }) s->set (id, 0.0f);
+        centreNext = true;
+    }
+    bool isCentred() const { return drv[ai].isCentred(); }
+    void forgetCommand() { vOn = false; }                          // the look of a Vxx makes place for what the user does
+    const VisualSettings& morphedLook() const { return morphed; }  // what the morph shows now
+    bool isMorphShown() const { return morphPhase > 0; }
 
     const VisComposite& composite() const { return out; }
     const VisFrame& frame() const { return out.a; }
@@ -734,7 +786,7 @@ private:
         juce::uint64 h = 1469598103934665603ull;
         for (int id : { (int) vpScene, (int) vpLayer2, (int) vpBlend, (int) vpPalette, (int) vpInvert, (int) vpMirrorX, (int) vpMirrorY, (int) vpKaleido, (int) vpTile,
                         (int) vpFx1, (int) vpFx2, (int) vpFx3, (int) vpMask2, (int) vpLayer3, (int) vpBlend3, (int) vpMask3,
-                        (int) vpStreakShape, (int) vpGrade, (int) vpFocusShape, (int) vpCamStyle, (int) vpCamMirror })
+                        (int) vpStreakShape, (int) vpGrade, (int) vpFocusShape, (int) vpCamStyle, (int) vpCamMirror, (int) vpPalette2, (int) vpPalette3 })
             h = (h ^ (juce::uint64) (s.choice (id) + 7)) * 1099511628211ull;
         return h;
     }
@@ -754,7 +806,12 @@ private:
     int lastBlock = -2, currentBlock = -1;
     float beatEnv = 0, barEnv = 0, sectEnv = 0;
     bool beatPulse = false, barPulse = false, sectPulse = false;
-    struct FreeTransition { bool on = false; VisualSettings from; int type = 1; double beats = 4, p = 0; int curve = 1; } ft;
+    struct FreeTransition { bool on = false; VisualSettings from; int type = 1; double beats = 4, p = 0; int curve = 1; juce::uint64 epoch = 0; } ft;
+    int morphPhase = 0;                            // 0 none, 1 the first half of the morph, 2 the second, 3 its end
+    VisualSettings morphFrom, morphTo, morphed;
+    juce::uint64 epoch = 0;                        // counts the resets
+    bool settleNext = false, freshB = false, centreNext = false, freeNow = true;
+    std::array<float, 2> fixedTurn {};   // per driver: the fixed angle that "centre" takes off
     std::array<float, kVisDrifts> driftVal {};
     double autoOrigin = 0, kickBeat = 0;
     int autoScene = -1, lastMode = -1, barHits = 0, barsSeen = 0;

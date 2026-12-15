@@ -108,6 +108,7 @@ void Engine::play (int fromOrder, int fromRow)
     liveMode = false; liveQueued = -1; sessionMode = false;
     orderPos = juce::jmax (0, fromOrder);
     row = juce::jmax (0, fromRow);
+    deckReset();
     samplesToRow = 0.0; rowSpr = 0.0;
     playedSamples = 0;
     for (auto& c : clipVoice) c.on = false;
@@ -204,6 +205,7 @@ void Engine::resetFx (bool rebuildVisited)
 {
     fxTicks = 0; fxTickSec = 0.0;
     for (auto& m : mem) m = fxc::ChanMem {};
+    for (auto& x : lanePan) x = 0.0f;
     for (int t = 0; t < kMaxTracks; ++t) { ledOn[t] = false; ledZ[t][0][0] = ledZ[t][0][1] = ledZ[t][1][0] = ledZ[t][1][1] = 0.0; }
     gvol = gvRowFrom = gvRowTo = 1.0f;
     repeatLeft = 0; skipTrigger = false;
@@ -236,6 +238,7 @@ bool Engine::visit (int order, int rw)
 int Engine::patternAt() const
 {
     if (liveMode.load()) return juce::jlimit (0, (int) song.patterns.size() - 1, liveCur.load());
+    if (deckX > 0.0f && ! song.orderB.empty()) return mixing() && deckCur >= 0 ? kDeckPat : deckPattern (deckX < 0.5f ? 0 : 1, deckX < 0.5f ? orderPos : deckPosB);
     return juce::jlimit (0, (int) song.patterns.size() - 1, song.order[(size_t) orderPos]);
 }
 
@@ -249,7 +252,7 @@ void Engine::stop()
     sessionMode = false; sessReset();
     for (auto& tv : fzv) for (auto& v : tv) if (v.on) v.fading = true;   // frozen slices stop with the transport (they only ring out when the song ends by itself)
     for (int t = 0; t < kMaxTracks; ++t) releaseTrack (t, false);
-    for (auto& v : voices) if (v.active && v.preview && v.gate) beginRelease (v, false);
+    for (auto& v : voices) if (v.active && v.preview && v.gate && ! drumRings (v)) beginRelease (v, false);
     resetFx (false);
     releasePreviewPlugins (-1, 0, true);
     hwPanic();
@@ -264,6 +267,15 @@ void Engine::previewNote (int track, int inst, int note, float vol)
     if (track < 0 || track >= kMaxTracks) return;
     previewOffLocked (track, note);       // a repeated key re-triggers instead of stacking
     startVoice (track, inst, note, vol, 0, 0, true);
+}
+
+void Engine::previewPad (int track, int inst, int pad, float vol)
+{
+    const juce::ScopedLock sl (song.lock);
+    if (track < 0 || track >= kMaxTracks || pad < 0 || pad >= drum::kPads) return;
+    auditionPad = pad;
+    startVoice (track, inst, 48 + pad, vol, 0, 0, true);
+    auditionPad = -1;
 }
 
 void Engine::previewOff (int track, int note)
@@ -281,6 +293,48 @@ void Engine::previewExpression (int track, int note, double bendSemis, float fil
         {
             v.mpeBend = mul; v.mpeFilt = filterOct; v.mpeAmp = ampMul;
         }
+}
+
+// Aftertouch to the plug-in or the hardware behind an instrument: 1 = of the channel, 2 = of one note
+void Engine::sendPressure (int inst, int chan, int note, int val, int out)
+{
+    if (inst < 0 || inst >= kMaxInstruments || inst >= (int) song.instruments.size() || out < 1) return;
+    val = juce::jlimit (0, 127, val); note = juce::jlimit (0, 127, note);
+    const auto& in = song.instruments[(size_t) inst];
+    if (instPlugin[inst] != nullptr) instMidi[(size_t) inst].addEvent (out == 2 ? juce::MidiMessage::aftertouchChange (chan, note, val) : juce::MidiMessage::channelPressureChange (chan, val), 0);
+    else if (hw != nullptr && in.type == Instrument::Hardware && in.hwPort.isNotEmpty())
+    {
+        if (out == 2) hw->send (in.hwPort, 0xA0 | ((chan - 1) & 15), note, val, 3, hwWall (in));
+        else hw->send (in.hwPort, 0xD0 | ((chan - 1) & 15), val, 0, 2, hwWall (in));
+    }
+}
+
+// One live note's pressure changed. Aftertouch of the channel is the note that is pushed deepest there.
+template <typename Held> void Engine::pressLive (Held& notes, typename Held::value_type& n, int val, int out, int key)
+{
+    if (n.press == val) return;
+    auto top = [&] { int m = 0; for (auto& o : notes) if (o.inst == n.inst && o.chan == n.chan && o.pressOut == 1) m = juce::jmax (m, o.press); return m; };
+    const int was = top();
+    n.press = val; n.pressOut = out;
+    if (out == 2) sendPressure (n.inst, n.chan, key, val, 2);
+    else if (const int now = top(); now != was) sendPressure (n.inst, n.chan, 0, now, 1);
+}
+
+void Engine::previewPressure (int track, int note, float filterOct, float ampMul, float pressure, int out)
+{
+    const juce::ScopedLock sl (song.lock);
+    for (auto& v : voices)
+        if (v.active && v.preview && v.gate && v.track == track && v.note == note && (v.mpeFiltTo != filterOct || v.mpeAmpTo != ampMul))
+        {
+            v.mpeFiltTo = filterOct; v.mpeAmpTo = ampMul; v.mpeGlide = true;
+        }
+    if (out < 1) return;
+    const int val = juce::jlimit (0, 127, juce::roundToInt (pressure * 127.0f));
+    for (auto& pn : previewNotes) if (pn.inst >= 0 && pn.track == track && pn.note == note) pressLive (previewNotes, pn, val, out, pn.note);
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    for (auto& h : hwPrev)
+        if (h.inst >= 0 && h.track == track && h.note == note && h.press != val && (now - h.pressAt > 12.0 || val == 0))   // (a MIDI cable carries a thousand messages a second, for all the notes together)
+        { h.pressAt = now; pressLive (hwPrev, h, val, out, h.sent); }
 }
 
 bool Engine::previewMpeOff (int track, int note)
@@ -364,18 +418,55 @@ void Engine::sendWheels()
     }
 }
 
+// The pressure lanes of the pattern for the plug-ins and the hardware (0.3.269): only in a song whose pressure was recorded for them. Called where the wheels are sent, with the lock held.
+void Engine::sendPressures()
+{
+    if (song.pressOut == 0 && ! pressSent) return;
+    const int nt = song.numTracks;
+    auto held = [&] (int t) { PressTold p; if (pluginNote[t].inst >= 0) { p.inst = pluginNote[t].inst; p.note = pluginNote[t].note; p.chan = pluginNote[t].chan; }
+                              else if (hwNote[t].inst >= 0) { p.inst = hwNote[t].inst; p.note = hwNote[t].sent; p.chan = hwNote[t].chan; } return p; };
+    auto same = [] (const PressTold& a, const PressTold& b) { return a.inst == b.inst && a.chan == b.chan; };
+    auto channel = [&] (const PressTold& who) { int m = 0; for (int c = 0; c < nt; ++c) if (pressTold[c].out == 1 && pressTold[c].inst >= 0 && same (pressTold[c], who)) m = juce::jmax (m, pressTold[c].val); return m; };
+    bool any = false;
+    for (int t = 0; t < nt; ++t)
+    {
+        auto& was = pressTold[t];
+        auto now = held (t);
+        now.out = song.pressOut;
+        now.val = now.inst >= 0 && now.out > 0 && (effMpeOn[t] & 2) ? juce::jlimit (0, 127, juce::roundToInt (effMpe[t][1] * 127.0f)) : 0;
+        const bool other = was.inst >= 0 && was.val > 0 && (! same (was, now) || was.note != now.note || was.out != now.out);
+        if (other)   // the note it was for is over
+        {
+            const auto old = was; const int m0 = old.out == 1 ? channel (old) : 0;
+            was = PressTold {};
+            if (old.out == 2) sendPressure (old.inst, old.chan, old.note, 0, 2);
+            else if (const int m = channel (old); m != m0) sendPressure (old.inst, old.chan, 0, m, 1);
+        }
+        if (now.val != was.val)
+        {
+            const int m0 = now.out == 1 ? channel (now) : 0;
+            was = now;
+            if (now.out == 2) sendPressure (now.inst, now.chan, now.note, now.val, 2);
+            else if (const int m = channel (now); m != m0) sendPressure (now.inst, now.chan, 0, m, 1);
+        }
+        else if (now.inst < 0) was = PressTold {};
+        any = any || was.val > 0;
+    }
+    pressSent = any;
+}
+
 void Engine::previewAllOff()
 {
     const juce::ScopedLock sl (song.lock);
     for (auto& v : voices)
-        if (v.active && v.preview && v.gate) beginRelease (v, false);
+        if (v.active && v.preview && v.gate && ! drumRings (v)) beginRelease (v, false);
     releasePreviewPlugins (-1, 0, true);
 }
 
 void Engine::previewOffLocked (int track, int note)
 {
     for (auto& v : voices)
-        if (v.active && v.preview && v.gate && v.track == track && v.note == note)
+        if (v.active && v.preview && v.gate && v.track == track && v.note == note && ! drumRings (v))
             beginRelease (v, false);
     releasePreviewPlugins (track, note, false);
 }
@@ -383,10 +474,11 @@ void Engine::previewOffLocked (int track, int note)
 void Engine::releasePreviewPlugins (int track, int note, bool anyNote)
 {
     for (auto& hp : hwPrev)
-        if (hp.inst >= 0 && (anyNote || (hp.track == track && hp.note == note))) { hwRelease (hp); hp = HwHeld {}; }
+        if (hp.inst >= 0 && (anyNote || (hp.track == track && hp.note == note))) { if (hp.press > 0) pressLive (hwPrev, hp, 0, hp.pressOut, hp.sent); hwRelease (hp); hp = HwHeld {}; }
     for (auto& pn : previewNotes)
         if (pn.inst >= 0 && (anyNote || (pn.track == track && pn.note == note)))
         {
+            if (pn.press > 0) pressLive (previewNotes, pn, 0, pn.pressOut, pn.note);   // (0.3.269: no pressure stays behind)
             instMidi[(size_t) pn.inst].addEvent (juce::MidiMessage::noteOff (pn.chan, pn.note), 0);
             pn = PreviewNote {};
         }
@@ -418,8 +510,15 @@ void Engine::releaseTrack (int t, bool fast)
         pn.inst = -1;
     }
     for (auto& v : voices)
-        if (v.active && v.track == t && v.gate && ! v.preview)
+        if (v.active && v.track == t && v.gate && ! v.preview && ! drumRings (v))   // (a drum hit rings out: a new note or a note off does not stop it)
             beginRelease (v, fast);
+}
+
+bool Engine::drumRings (const Voice& v) const
+{
+    if (v.drPad < 0 || v.drPad >= drum::kPads || v.inst < 0 || v.inst >= (int) song.instruments.size()) return false;
+    const auto& in = song.instruments[(size_t) v.inst];
+    return in.type == Instrument::Synth && in.engine == 8 && in.dPads[(size_t) v.drPad].gate == 0;
 }
 
 void Engine::startVoiceEx (int t, int ii, int note, float vol, char fx, int fxVal, bool preview, int delaySamples, int cutSamples, bool keep)
@@ -431,7 +530,10 @@ void Engine::startVoiceEx (int t, int ii, int note, float vol, char fx, int fxVa
     // The Play page of a synth: a note of this instrument on this lane that is still held when the new one starts decides what mono, legato,
     // the voice limit and "glide: legato only" do. The defaults (poly, no limit, glide always) take none of these paths.
     bool wasHeld = false;
-    if (in.type == Instrument::Synth && t >= 0 && t < kMaxTracks)
+    const bool drumKit = in.type == Instrument::Synth && in.engine == 8;   // the drum synth (0.3.271): every pad a voice of its own, always polyphonic
+    const bool padAudition = drumKit && preview && auditionPad >= 0;   // (previewPad: that pad, as it is built)
+    const int drPad = drumKit ? (padAudition ? auditionPad : in.dkMode == 1 ? juce::jlimit (0, drum::kPads - 1, in.dkPad) : drum::padOf (note)) : -1;
+    if (in.type == Instrument::Synth && ! drumKit && t >= 0 && t < kMaxTracks)
     {
         auto heldBy = [&] (const Voice& x) { return x.active && x.gate && x.track == t && x.inst == ii && x.preview == preview; };
         for (auto& x : voices) if (heldBy (x)) { wasHeld = true; break; }
@@ -480,6 +582,16 @@ void Engine::startVoiceEx (int t, int ii, int note, float vol, char fx, int fxVa
             const auto& xi = song.instruments[(size_t) x.inst];
             if ((in.smpMono != 0 && x.inst == ii) || (in.chokeGroup > 0 && xi.type == Instrument::Sampler && xi.chokeGroup == in.chokeGroup)) beginRelease (x, true);
         }
+    if (drumKit)   // a pad stops its own last hit (unless its hits overlap) and the pads of its choke group, on every track
+    {
+        const auto& pd = in.dPads[(size_t) drPad];
+        for (auto& x : voices)
+        {
+            if (! x.active || x.inst != ii || x.drPad < 0 || x.drPad >= drum::kPads || (x.stage == 3 && x.relFast)) continue;
+            const auto& xp = in.dPads[(size_t) x.drPad];
+            if ((x.drPad == drPad && pd.poly == 0) || (pd.choke > 0 && xp.choke == pd.choke && (x.drPad != drPad || pd.poly == 0))) beginRelease (x, true);
+        }
+    }
     if (! preview && ! keep) releaseTrack (t, true);
     if (in.type == Instrument::Hardware)
     {
@@ -538,12 +650,24 @@ void Engine::startVoiceEx (int t, int ii, int note, float vol, char fx, int fxVa
         v->step = 440.0 * std::pow (2.0, (song.tuning.semis (note) - 9.0) / 12.0) / sr;   // (note 60 = middle C = 9 semitones below A 440, in every tuning)
         if (t >= 0 && t < kMaxTracks)
         {
-            if (! layered && in.glide > 0.0f && glideStep[t] > 0.0 && (in.glideMode == 0 || wasHeld)) v->glideLog = std::log2 (glideStep[t] / v->step);   // start at the previous note's pitch (glide mode "legato only": when that note was still held)
+            if (! layered && ! drumKit && in.glide > 0.0f && glideStep[t] > 0.0 && (in.glideMode == 0 || wasHeld)) v->glideLog = std::log2 (glideStep[t] / v->step);   // start at the previous note's pitch (glide mode "legato only": when that note was still held)
             glideStep[t] = v->step;
         }
     }
     else
         v->step = std::pow (2.0, (song.tuning.semis (note) - song.tuning.semis (in.rootNote) + (double) in.smpFine / 100.0) / 12.0) * in.sampleRate / sr;   // (smpFine: 0.3.216)
+    if (drumKit)   // the pitch of the hit: in a kit the octave moves it as far as the pad follows the keys (C-3 .. B-3 as built); melodic: the note itself,
+    {              // in the octave nearest the pitch of the pad
+        const auto& pd = in.dPads[(size_t) drPad];
+        v->drPad = drPad;
+        if (in.dkMode == 1 && ! padAudition)
+        {
+            const double hz = v->step * sr, hz48 = 440.0 * std::pow (2.0, (song.tuning.semis (48) - 9.0) / 12.0);
+            const double oct = std::round (std::log2 ((double) pd.tFreq / hz48));
+            v->drSemis = (float) (12.0 * std::log2 (hz * std::exp2 (oct) / (double) pd.tFreq));
+        }
+        else v->drSemis = padAudition ? 0.0f : pd.keyTrack * 12.0f * (float) ((note < 0 ? note - 11 : note) / 12 - 4);
+    }
 
     if (in.type == Instrument::Sampler && in.zones && ! in.zones->empty())   // multisample: the zone for this key and velocity (the nearest one when none covers it)
     {
@@ -579,6 +703,12 @@ void Engine::startVoiceEx (int t, int ii, int note, float vol, char fx, int fxVa
     }
 
     setVoicePan (*v, 0.0f);
+    if (in.type == Instrument::Sampler && (in.smpPanOn != 0 || song.trackerFx != 0))   // (0.3.267)
+    {
+        const int ld = t >= 0 && t < kMaxTracks && ! preview ? song.leaderOf (t) : -1;
+        setVoicePan (*v, in.smpPanOn != 0 ? in.smpPan : ld >= 0 ? lanePan[ld] : 0.0f);
+        if (ld >= 0) lanePan[ld] = v->pan;
+    }
     {
         fxc::ChanMem scratch;   // (a preview note has no track memory)
         const NoteCmd nc = fxc::decode (fx, fxVal, t >= 0 && t < kMaxTracks ? mem[t] : scratch, ticksNow());
@@ -652,11 +782,15 @@ static double fxWave (int kind, int pos)
     }
 }
 
+// How far the vibrato and tremolo waves move at a tick, per step of their speed: 1 as always; with Song::trackerFx 4, as in FastTracker 2 (which leaves the first tick
+// of a row out; Impulse Tracker does not)
+int Engine::fxWaveStep (const Voice& v) const { return song.trackerFx == 0 ? 1 : song.trackerFx == 1 && v.tickIdx == 0 ? 0 : 4; }
+
 void Engine::vibStep (Voice& v)
 {
     const int kind = v.track >= 0 && v.track < kMaxTracks ? mem[v.track].vibWave : 0;
     v.fxMul = std::exp2 (fxWave (kind, v.vibPos) * v.tc.vibDepth / 8.0 / 12.0);   // (depth 15 = +-1.9 semitones, as in FastTracker 2)
-    v.vibPos = (v.vibPos + v.tc.vibSpeed) & 255;
+    v.vibPos = (v.vibPos + v.tc.vibSpeed * fxWaveStep (v)) & 255;
 }
 
 void Engine::tremStep (Voice& v)
@@ -664,7 +798,7 @@ void Engine::tremStep (Voice& v)
     const int kind = v.track >= 0 && v.track < kMaxTracks ? mem[v.track].tremWave : 0;
     const float d = (float) (fxWave (kind, v.tremPos) * v.tc.tremDepth * 4.0);   // (depth 15 swings nearly the whole 0..64)
     v.fxAmp = juce::jlimit (0.0f, 64.0f, v.vcur + d) / v.vbase;
-    v.tremPos = (v.tremPos + v.tc.tremSpeed) & 255;
+    v.tremPos = (v.tremPos + v.tc.tremSpeed * fxWaveStep (v)) & 255;
 }
 
 void Engine::portaTick (Voice& v)
@@ -698,11 +832,13 @@ void Engine::applyCmd (Voice& v, const NoteCmd& n, int tickLen, bool fresh)
 
     v.tc = n;
     v.slideRate = 1.0; v.arpMul = 1.0; v.retrigTicks = 0; v.fxMul = 1.0; v.tickLen = 0;   // what lasted for the row before is over
+    if (song.trackerFx != 0) v.tickIdx = 0;
     v.fxAmp = v.vcur / v.vbase;
 
     if (fresh && n.delay > 0) v.delayLeft = tickLen * n.delay;
     if (fresh && n.offset >= 0 && in.type == Instrument::Sampler) v.pos = v.startPos = n.offset * 256.0;
     if (n.pan >= 0) setVoicePan (v, (n.pan - 128) / 128.0f);
+    if (n.pan >= 0 && song.trackerFx != 0 && ! v.preview && v.track >= 0 && v.track < kMaxTracks) lanePan[song.leaderOf (v.track)] = v.pan;
     if (n.volume >= 0)
     {
         const float c = (float) n.volume;
@@ -726,11 +862,11 @@ void Engine::applyCmd (Voice& v, const NoteCmd& n, int tickLen, bool fresh)
         v.cutLeft = v.cutLeft > 0 ? juce::jmin (v.cutLeft, samples) : samples;
     };
     if (n.cutRows >= 0.0) cutAfter ((int) (spr * n.cutRows));
-    if (n.keyOff >= 0 && n.keyOff < ticks) cutAfter (tickLen * n.keyOff);
+    if (n.keyOff >= 0 && n.keyOff < ticks) { cutAfter (tickLen * n.keyOff); v.cutSoft = n.cutRows < 0.0; }
 
     switch (n.tick)
     {
-        case '1': case '2': v.slideRate = std::pow (2.0, (n.tick == '1' ? 1.0 : -1.0) * (n.speed / 16.0) / 12.0 / tickLen); break;
+        case '1': case '2': if (song.trackerFx == 0) v.slideRate = std::pow (2.0, (n.tick == '1' ? 1.0 : -1.0) * (n.speed / 16.0) / 12.0 / tickLen); break;
         case '4': case '6': vibStep (v); break;
         case '7': tremStep (v); break;
         case 'R': v.retrigTicks = n.retrig; break;
@@ -744,6 +880,12 @@ void Engine::rowFx (int t, const Cell& c, bool started)
 {
     if (started || t < 0 || t >= kMaxTracks) return;
     const NoteCmd n = fxc::decode (c.fx, c.fxVal, mem[t], ticksNow());   // (the memory moves on even when nothing sounds)
+    if (song.trackerFx != 0)   // (0.3.267) the track keeps its pan, also when nothing sounds; a volume without a new note changes the note that sounds
+    {
+        if (n.pan >= 0) lanePan[song.leaderOf (t)] = (juce::jmin (255, n.pan) - 128) / 128.0f;
+        if (c.vol >= 0 && c.note != kNoteOff)
+            if (auto* v = trackVoice (t)) forGroup (*v, [&] (Voice& x) { x.vcur = juce::jmin (c.vol, 128) * 0.5f; x.fxAmp = x.vcur / x.vbase; });
+    }
     if (auto* v = trackVoice (t)) forGroup (*v, [&] (Voice& x) { applyCmd (x, n, tickLenNow(), false); });   // (every voice of a Layers note)
 }
 
@@ -760,14 +902,20 @@ void Engine::onTick (Voice& v)
     switch (n.tick)
     {
         case '0': { const int ph = v.tickIdx % 3; v.arpMul = std::exp2 ((ph == 0 ? 0 : ph == 1 ? n.arpA : n.arpB) / 12.0); break; }
-        case '1': case '2': v.pitchMul = juce::jlimit (1.0 / 64.0, 64.0, v.pitchMul); break;
+        case '1': case '2':
+            if (song.trackerFx != 0) v.pitchMul *= std::exp2 ((n.tick == '1' ? 1.0 : -1.0) * n.speed / 192.0);   // (0.3.267: a step at every tick but the first, as the trackers do)
+            v.pitchMul = juce::jlimit (1.0 / 64.0, 64.0, v.pitchMul);
+            break;
         case '3': portaTick (v); break;
         case '5': portaTick (v); volSlide(); break;
         case '4': vibStep (v); break;
         case '6': vibStep (v); volSlide(); break;
         case '7': tremStep (v); break;
         case 'A': volSlide(); break;
-        case 'P': setVoicePan (v, v.pan + (float) (n.panRight - n.panLeft) / 128.0f); break;
+        case 'P':
+            setVoicePan (v, v.pan + (float) (n.panRight - n.panLeft) / 128.0f);
+            if (song.trackerFx != 0 && ! v.preview && v.track >= 0 && v.track < kMaxTracks) lanePan[song.leaderOf (v.track)] = v.pan;
+            break;
         case 'T': { const int per = n.tremorOn + n.tremorOff + 2; v.fxAmp = v.tickIdx % per <= n.tremorOn ? v.vcur / v.vbase : 0.0f; break; }
         default: break;
     }
@@ -781,6 +929,7 @@ void Engine::onTick (Voice& v)
         v.stage = in.attack <= 0.0f ? 1 : 0;
         v.level = in.attack <= 0.0f ? 1.0f : 0.0f;
         v.fenv = v.penv = 1.0f;
+        v.dr.started = false;   // (a hit of the drum synth starts again)
         if (n.tick == 'R' && n.retrigVol != 0)   // Rxy: the volume changes with every retrigger
         {
             float c = v.vcur;
@@ -865,6 +1014,7 @@ void Engine::renderVoicePart (Voice& v, float* l, float* r, int n)
         if (stack != (v.lyIdx >= 0) || (stack && ins->lySnd[(size_t) v.lyIdx] == nullptr)) { v.active = false; return; }   // (its layer was taken away)
     }
     int f = ins != nullptr && ins->type == Instrument::Synth && ins->overs > 0 ? 1 << juce::jmin (2, ins->overs) : 1;
+    if (f == 1 && v.drPad >= 0 && ins != nullptr && ins->type == Instrument::Synth && ins->engine == 8) f = 2;   // (the drum synth always: its squares, clicks and drive stay clean)
     if (song.hqSound && f == 1 && ins != nullptr && ins->type == Instrument::Synth)   // the new sound (0.3.264): what makes new harmonics runs at twice the rate at least
     {
         const auto& sd = soundOf (v);
@@ -924,6 +1074,8 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
     if (v.inst >= (int) song.instruments.size()) { v.active = false; return; }
     const auto& in = soundOf (v);   // (a Layers voice plays the remembered sound of its engine tab)
     if (in.type == Instrument::Synth && in.engine == 4) { renderAnalog (v, in, l, r, n); return; }
+    if (in.type == Instrument::Synth && in.engine == 8) { renderDrum (v, in, l, r, n); return; }
+    if (v.drPad >= 0) { v.active = false; return; }   // (the instrument stopped being a drum synth while the hit rang)
     const float ekm = in.type == Instrument::Synth ? envKeyMul (in, v.note) : 1.0f;
     const float atkStep = in.attack > 0.0f ? (float) (1.0 / (in.attack * ekm * vsr)) : 1.0f;
     const float decStep = (float) ((1.0 - in.sustain) / (juce::jmax (in.decay * ekm, 0.001f) * vsr));
@@ -977,6 +1129,8 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
         }
     const bool mmOn = mmN > 0;
     const bool whOn = v.wheel > 0.0f && ! (syn && wheelInMatrix (in)); const double whInc = kWheelVib / vsr;   // (0.3.266: vibrato, unless the matrix of the synth uses the wheel)
+    const bool svOn = in.type == Instrument::Sampler && in.smpVibDepth > 0.0f;
+    const double svInc = 6.283185307179586 * (double) in.smpVibRate / vsr, svDepth = std::exp2 ((double) in.smpVibDepth / 1200.0) - 1.0;
     const bool mmFollow = (mmSrcMask & (1u << ms::SrcFollow)) != 0;
     float eAtk[3] {}, eDecC[3] {}, eRelC[3] {}, eSus[3] {};
     double lInc[3] {}; float lFadeInc[3] {};
@@ -1277,6 +1431,13 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
         }
         if (v.slideRate != 1.0) v.pitchMul *= v.slideRate;
         double stepNow = v.step * v.pitchMul * v.arpMul * v.mpeBend * v.fxMul * v.lyMul;
+        if (svOn)   // (0.3.267) the vibrato of the sampler
+        {
+            const double rise = in.smpVibRise > 0.0f ? juce::jmin (1.0, v.svT / (double) in.smpVibRise) : 1.0;
+            stepNow *= 1.0 + std::sin (v.svPh) * rise * svDepth;
+            v.svPh += svInc; if (v.svPh > 6.283185307179586) v.svPh -= 6.283185307179586;
+            v.svT += 1.0 / vsr;
+        }
         if (whOn) { stepNow *= wheelVibrato (v); v.whPh += whInc; if (v.whPh > 6.283185307179586) v.whPh -= 6.283185307179586; }
 
         switch (v.stage)
@@ -2456,6 +2617,12 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
         }
 
         if (v.fxAmpS != v.fxAmp) { v.fxAmpS += (v.fxAmp - v.fxAmpS) * (0.02f / (float) osNow); if (std::abs (v.fxAmp - v.fxAmpS) < 1.0e-4f) v.fxAmpS = v.fxAmp; }   // (volume commands move per tick: smoothed, no clicks)
+        if (v.mpeGlide)   // (the pressure of a held Hall-effect key, 0.3.269: there in some 10 ms)
+        {
+            const float k = juce::jmin (1.0f, 250.0f / (float) (sr * osNow));
+            v.mpeAmp += (v.mpeAmpTo - v.mpeAmp) * k; v.mpeFilt += (v.mpeFiltTo - v.mpeFilt) * k;
+            if (std::abs (v.mpeAmpTo - v.mpeAmp) < 1.0e-4f && std::abs (v.mpeFiltTo - v.mpeFilt) < 1.0e-4f) { v.mpeAmp = v.mpeAmpTo; v.mpeFilt = v.mpeFiltTo; v.mpeGlide = false; }
+        }
         const float amp = envOutput (in, v.stage, v.level, v.relRaw, v.relOut, v.relFast) * vVel * in.gain * zGain * ampMod * v.mpeAmp * v.fxAmpS;
         l[i] += sL * amp * v.gl;
         r[i] += sR * amp * v.gr;
@@ -2466,11 +2633,12 @@ void Engine::renderVoiceRaw (Voice& v, float* l, float* r, int n)
         }
 
         if (v.cutLeft > 0 && --v.cutLeft == 0)
-            beginRelease (v, false);
+            beginRelease (v, song.trackerFx != 0 && ! v.cutSoft);   // (the cut of a module does not wait for the release)
     }
 }
 
 #include "AnalogEngine.inc"
+#include "DrumEngine.inc"
 
 //==============================================================================
 // Plug-in hosting
@@ -2651,7 +2819,7 @@ void Engine::remapTracks (const TrackRemap& r, std::vector<std::unique_ptr<juce:
     for (auto& h : hwPrev) if (h.track >= 0) h.track = juce::jmax (0, r.place (h.track));
     for (auto& s : hws->st) if (s.track >= 0) s.track = juce::jmax (-1, r.place (s.track));
     for (auto& t : instTrack) t = juce::jmax (0, r.place (t));
-    turn (lastInst, [] { return -1; }); turn (glideStep, [] { return 0.0; }); turn (nfxHold, [] { return NfxHold {}; }); turn (mem, [] { return fxc::ChanMem {}; });
+    turn (lastInst, [] { return -1; }); turn (glideStep, [] { return 0.0; }); turn (nfxHold, [] { return NfxHold {}; }); turn (mem, [] { return fxc::ChanMem {}; }); turn (lanePan, [] { return 0.0f; });
     turn (ledOn, [] { return false; }); turn (loopRow, [] { return 0; }); turn (loopCnt, [] { return 0; }); turn (sessPass, [] { return 0; }); turn (lastFired, [] { return false; });
     turn (noteFrom, [] { return NoteFrom {}; });
     turnAtomic (sessPlay, -1); turnAtomic (sessQueued, -2); turnAtomic (sessRow, 0); turnAtomic (frozenUse, false);
@@ -3099,13 +3267,13 @@ void Engine::hwRoutes (int n)
                 case HwSrcSong:
                     if (! song.order.empty() && ! song.patterns.empty())
                     {
-                        const auto& pt = song.patterns[(size_t) patternAt()];
+                        const auto& pt = patRef (patternAt());
                         u = (float) juce::jlimit (0.0, 1.0, ((double) orderPos + (double) curRow / (double) juce::jmax (1, pt.numRows)) / (double) song.order.size());
                     }
                     break;
                 case HwSrcPattern:
                     if (! song.order.empty() && ! song.patterns.empty())
-                        u = (float) juce::jlimit (0.0, 1.0, (double) curRow / (double) juce::jmax (1, song.patterns[(size_t) patternAt()].numRows));
+                        u = (float) juce::jlimit (0.0, 1.0, (double) curRow / (double) juce::jmax (1, patRef (patternAt()).numRows));
                     break;
                 default: break;
             }
@@ -3222,9 +3390,23 @@ void Engine::triggerRow()
     if (sessionMode.load()) { triggerSessionRow(); return; }
     if (song.order.empty() || song.patterns.empty()) { playing = false; return; }
     orderPos %= (int) song.order.size();
+    if (deckAdv) { deckAdv = false; advanceDecks(); if (! playing.load()) return; }
+    if (song.orderB.empty()) deckX = 0.0f;
     const int pi = patternAt();
-    auto& p = song.patterns[(size_t) pi];
+    const auto& p = patRef (pi);
     if (row >= p.numRows) row = 0;
+    const bool decks = decksLive() && ! liveMode.load();
+    const auto publish = [&]   // (with decks: the place in deck A for the screens that follow the order list, and the place in both)
+    {
+        pubOrder = orderPos; pubRow = row;
+        if (! decks) return;
+        for (int d = 0; d < 2; ++d)
+        {
+            const int n = juce::jmax (1, song.patterns[(size_t) deckPattern (d, d == 0 ? orderPos : deckPosB)].numRows);
+            pubDeckPos[d] = d == 0 ? orderPos : deckPosB; pubDeckRow[d] = decks::sourceRow (row, p.numRows, n, song.deckInTime);
+        }
+        pubRow = pubDeckRow[0].load(); deckShown = deckX;
+    };
     curPat = pi;
     curRow = row;
     curOrder = orderPos;
@@ -3232,13 +3414,12 @@ void Engine::triggerRow()
     {
         skipTrigger = false;
         gvRowFrom = gvRowTo = gvol;
-        pubOrder = orderPos;
-        pubRow = row;
+        publish();
         return;
     }
     const bool songMode = ! liveMode.load();
     scanRow (p, row, songMode);   // before the notes: a speed / tempo command is part of its own row
-    if (songMode) visit (orderPos, row);
+    if (songMode && deckX <= 0.0f) visit (orderPos, row);
 
     bool faded[kMaxTracks] {};
     const bool anyOff = p.off.any();
@@ -3251,8 +3432,9 @@ void Engine::triggerRow()
     else if (clipsDirty.exchange (false)) resyncClips();
     for (const auto& k : p.clips)
         if (k.row == row && k.track < song.numTracks && ! p.off[(size_t) song.leaderOf (k.track)]) startClip (k, juce::jlimit (0.0, 0.001, -samplesToRow / sr), pi);   // (a row may begin up to 16 samples late: the clip does not)
-    pubOrder = orderPos;
-    pubRow = row;
+    if (pi == kDeckPat)
+        for (const auto& k : deckMix[deckCur].clips) if (k.row == row && k.clip.track < song.numTracks) startClip (k.clip, juce::jlimit (0.0, 0.001, -samplesToRow / sr), k.pat);
+    publish();
 }
 
 // One track's cell of a row: the note, its effects, the note-off. (Shared by the song player and the session player.)
@@ -3313,8 +3495,8 @@ void Engine::wipedNote (int t)
 {
     auto& f = noteFrom[t];
     if (f.pat < 0) return;
-    if (f.pat < (int) song.patterns.size())
-        if (const auto& p = song.patterns[(size_t) f.pat]; f.row < p.numRows && p.at (f.row, t).note == f.note) return;
+    if (f.pat < (int) song.patterns.size() || f.pat == kDeckPat)
+        if (const auto& p = patRef (f.pat); f.row < p.numRows && p.at (f.row, t).note == f.note) return;
     f.pat = -1;
     nfxHold[t].on = false;
     releaseTrack (t, false);
@@ -3408,16 +3590,28 @@ void Engine::nfxRun (int t, const NoteFx& nf, NfxHold& h)
 void Engine::advanceRow()
 {
     if (sessionMode.load()) { advanceSession(); return; }
-    const int pi = patternAt();
     if (liveMode.load())
     {
+        const int pi = patternAt();
         bool wrapped = false;
         if (++row >= song.patterns[(size_t) pi].numRows) { row = 0; ++passCount; wrapped = true; clipChase = true; }
         const int q = liveQuant.load(), want = liveQueued.load();
+        if (const int d = liveToDeck.load(); d >= 0)   // (0.3.267) from a pad to a deck: the arrangement goes on from where that deck stands
+        {
+            if (! decksLive()) liveToDeck = -1;
+            else if (quantHit (q, wrapped))
+            {
+                liveToDeck = -1; liveQueued = -1; liveMode = false; clipChase = true; row = 0;
+                deckTarget = (float) d; deckX = (float) d; deckHome = d; deckGlide = 0;
+                orderPos = juce::jmax (0, deckCue[0].exchange (-1)) % (int) song.order.size();
+                deckPosB = juce::jmax (0, deckCue[1].exchange (-1)) % (int) song.orderB.size();
+                resetLoops();
+                return;
+            }
+        }
         if (want >= 0 && want < (int) song.patterns.size())
         {
-            const bool at = q == 0 || (q == 1 && row % juce::jmax (1, song.lpb) == 0) || (q == 2 && song.isBarRow (row)) || (q >= 3 && wrapped);
-            if (at)
+            if (quantHit (q, wrapped))
             {
                 liveCur = want; liveQueued = -1; clipChase = true;
                 if (row >= song.patterns[(size_t) want].numRows) row = 0;
@@ -3425,20 +3619,28 @@ void Engine::advanceRow()
         }
         return;
     }
+    if (decksLive()) { deckAdv = true; return; }   // (worked out when the row begins: until then the automation still reads the mix that plays)
+    advanceSong (song.order, orderPos, true);
+}
+
+// The next row of an order list: `pos` is the place in it. (deckA: the order list of the song, which has the loop brace of the lane view.)
+void Engine::advanceSong (const std::vector<int>& ord, int& pos, bool deckA)
+{
+    const int pi = juce::jlimit (0, (int) song.patterns.size() - 1, ord[(size_t) pos]);
     if (repeatLeft > 0) { --repeatLeft; skipTrigger = true; return; }   // EEx: the same row again
     if (jumpOrder >= 0 || breakRow >= 0)                                // Bxx / Dxx: on to another order and row
     {
-        const int n = (int) song.order.size();
-        int no = jumpOrder >= 0 ? jumpOrder : orderPos + 1;
+        const int n = (int) ord.size();
+        int no = jumpOrder >= 0 ? jumpOrder : pos + 1;
         int nr = breakRow >= 0 ? breakRow : 0;
         jumpOrder = breakRow = -1; loopJump = false;
         resetLoops();
         if (no >= n) { no = 0; if (endOnWrap.load()) songEnding = true; }   // (off the end of the order list: as the end of the song)
-        const int np = juce::jlimit (0, (int) song.patterns.size() - 1, song.order[(size_t) no]);
+        const int np = juce::jlimit (0, (int) song.patterns.size() - 1, ord[(size_t) no]);
         if (nr >= song.patterns[(size_t) np].numRows) nr = 0;
-        if (endOnWrap.load() && visit (no, nr)) songEnding = true;           // back to a row that has played: the song would go round for ever
-        clipChase = ! (no == orderPos + 1 && nr == 0) || clipChase;
-        orderPos = no; row = nr; ++passCount;
+        if (deckA && endOnWrap.load() && visit (no, nr)) songEnding = true;           // back to a row that has played: the song would go round for ever
+        clipChase = ! (no == pos + 1 && nr == 0) || clipChase;
+        pos = no; row = nr; ++passCount;
         return;
     }
     if (loopJump)                                                       // E6x: back to the start of the loop
@@ -3455,17 +3657,20 @@ void Engine::advanceRow()
         if (! loopPattern.load())
         {
             const int lf = loopFrom.load(), lt = loopTo.load();
-            if (lf >= 0 && lt >= lf && orderPos == lt && lt < (int) song.order.size()) { orderPos = lf; clipChase = true; }   // the loop brace of the lane view
+            if (deckA && lf >= 0 && lt >= lf && pos == lt && lt < (int) ord.size()) { pos = lf; clipChase = true; }   // the loop brace of the lane view
             else
             {
-                orderPos = (orderPos + 1) % (int) song.order.size();
-                if (orderPos == 0 && endOnWrap.load()) songEnding = true; // the row that is sounding now was the last one: let it play out, then stop
-                else if (orderPos == 0) clipChase = true;
+                pos = (pos + 1) % (int) ord.size();
+                if (pos == 0 && endOnWrap.load()) songEnding = true; // the row that is sounding now was the last one: let it play out, then stop
+                else if (pos == 0) clipChase = true;
             }
         }
         else clipChase = true;
     }
 }
+
+#include "DeckPlay.inc"
+#include "VoicePlay.inc"
 
 static float evalLane (const AutoLane& l, float pos)
 {
@@ -3557,14 +3762,14 @@ void Engine::computeEffective (double rowFrac)
             for (const auto& lane : song.patterns[(size_t) pi].lanes)
                 if (lane.track < 0 || lane.track >= nt || song.leaderOf (lane.track) == ld) applyLane (lane, spos);
         }
-        sendWheels(); applyMods();
+        sendWheels(); sendPressures(); applyMods();
         return;
     }
-    if (! playing.load() || curPat < 0 || curPat >= (int) song.patterns.size()) { sendWheels(); applyMods(); return; }
-    const auto& pat = song.patterns[(size_t) curPat];
+    if (! playing.load() || curPat < 0 || (curPat != kDeckPat && curPat >= (int) song.patterns.size())) { sendWheels(); sendPressures(); applyMods(); return; }
+    const auto& pat = patRef (curPat);
     const float pos = (float) (curRow + rowFrac);
     for (const auto& lane : pat.lanes) applyLane (lane, pos);
-    sendWheels(); applyMods();
+    sendWheels(); sendPressures(); applyMods();
 }
 
 // Modulation matrix: track level followers and tempo-synced LFOs move mixer / effect parameters on top of the automation.
@@ -4230,6 +4435,7 @@ void Engine::startClip (const AudioClip& k, double at, int pat)
 // (resync: after an edit while the song plays. A clip that plays already just goes on; one that is new here, or stands somewhere else now, takes the place of what plays.)
 void Engine::chaseClips (bool resync)
 {
+    if (deckX > 0.0f && ! liveMode.load() && ! song.orderB.empty()) { chaseDecks (resync); return; }
     if (! resync) for (auto& c : clipVoice) endClip (c);
     if (song.order.empty()) return;
     bool seen[kMaxTracks] {};
@@ -4470,6 +4676,7 @@ void Engine::publishSynth (int n)
         if (! v.active || watch < 0 || v.inst != watch || v.delayLeft > 0) continue;
         v.wAge += secs;
         if (! v.gate || v.stage >= 3) v.wRel += secs;
+        if (v.drPad >= 0 && v.drPad < 12) s.pad[v.drPad] = juce::jmax (s.pad[v.drPad], juce::jlimit (0.0f, 1.0f, v.level));
         if (v.lyIdx >= 0 && v.lyIdx < Instrument::kLayers && v.inst < (int) song.instruments.size()) s.layer[v.lyIdx] = juce::jmax (s.layer[v.lyIdx], juce::jlimit (0.0f, 1.0f, envOutput (soundOf (v), v.stage, v.level, v.relRaw, v.relOut, v.relFast)));
         if (const int ly = watchLayer.load (std::memory_order_relaxed); ly >= 0 && v.lyIdx >= 0 && v.lyIdx != ly) continue;   // (the pictures show one layer; the meters above count them all)
         int at = nv;
@@ -4589,6 +4796,7 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
     std::fill_n (mixL.data(), total, 0.0f);
     std::fill_n (mixR.data(), total, 0.0f);
 
+    playVoice();
     int done = 0;
     while (done < total)
     {
@@ -4644,6 +4852,7 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
                 frac = juce::jlimit (0.0, 1.0, 1.0 - samplesToRow / samplesPerRow());
             }
         }
+        if (voiceLeft > 0) { if (chunk > 80) chunk = 64; moveVoice (chunk); }   // (the live voice slides to its note)
         hostTransport.playing.store (playing.load());
         hostTransport.ppq.store (ppqPos);
         hostTransport.samples.store (transportSamples);
@@ -4652,6 +4861,7 @@ void Engine::getNextAudioBlock (const juce::AudioSourceChannelInfo& info)
         if (playing.load()) { samplesToRow -= chunk; playedSamples += chunk; }
         done += chunk;
     }
+    voiceClock += total;
 
     publishGrains();
     publishSlices();

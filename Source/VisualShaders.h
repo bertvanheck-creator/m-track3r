@@ -746,12 +746,38 @@ varying vec2 vUv;
 uniform sampler2D uA, uB, uC, uPrev;
 uniform vec2 uRes;
 uniform float uHasB, uMix, uBlend, uMask, uHasC, uMix3, uBlend3, uMask3, uDecay, uEchoZoom, uEchoTurn, uEchoHue, uFade;
+uniform float uClock, uBeat;
 vec3 hueTurn (vec3 c, float h)
 {
     float a = h * 6.2831853;
     vec3 k = vec3 (0.57735);
     return c * cos (a) + cross (k, c) * sin (a) + k * dot (k, c) * (1.0 - cos (a));
 }
+float lumOf (vec3 c) { return dot (c, vec3 (0.2126, 0.7152, 0.0722)); }
+float topOf (vec3 c) { return max (c.r, max (c.g, c.b)); }
+// the colour of c with the light l (its hue stays, also when it would go past white)
+vec3 withLight (vec3 c, float l)
+{
+    c += l - lumOf (c);
+    float y = lumOf (c), lo = min (c.r, min (c.g, c.b)), hi = topOf (c);
+    if (lo < 0.0) c = y + (c - y) * y / max (y - lo, 0.0001);
+    if (hi > 1.0) c = y + (c - y) * (1.0 - y) / max (hi - y, 0.0001);
+    return c;
+}
+vec3 crossBits (vec3 a, vec3 b)
+{
+    vec3 r = vec3 (0.0);
+    float w = 0.5;
+    for (int i = 0; i < 5; ++i)
+    {
+        vec3 x = step (vec3 (w), a), y = step (vec3 (w), b);
+        a -= x * w; b -= y * w;
+        r += abs (x - y) * w;
+        w *= 0.5;
+    }
+    return r;
+}
+// the ways that look at one point of both pictures (TK_VIS_BLENDS 0..19)
 vec3 blend (vec3 a, vec3 b, float m, float how)
 {
     vec3 r;
@@ -759,27 +785,193 @@ vec3 blend (vec3 a, vec3 b, float m, float how)
     else if (how < 1.5) r = a + b * m * 1.5;
     else if (how < 2.5) r = mix (a, a * b * 2.0, m);
     else if (how < 3.5) r = mix (a, abs (a - b), m);
-    else                r = mix (a, 1.0 - (1.0 - a) * (1.0 - b), min (m * 1.5, 1.0));
+    else if (how < 4.5) r = mix (a, 1.0 - (1.0 - a) * (1.0 - b), min (m * 1.5, 1.0));
+    else if (how < 5.5) r = mix (a, mix (2.0 * a * b, 1.0 - 2.0 * (1.0 - a) * (1.0 - b), step (vec3 (0.5), a)), m);
+    else if (how < 6.5) r = mix (a, (1.0 - 2.0 * b) * a * a + 2.0 * b * a + b * 0.12, m);
+    else if (how < 7.5) r = mix (a, a / max (1.0 - b * 0.96, 0.04), m);
+    else if (how < 8.5) r = mix (a, 1.0 - (1.0 - a) / (0.35 + 0.65 * b), m);
+    else if (how < 9.5) r = mix (a, max (a, b), m);
+    else if (how < 10.5) r = mix (a, min (a, b), m);
+    else if (how < 11.5) r = mix (a, a + b - 2.0 * a * b, m);
+    else if (how < 12.5) r = a - b * m;
+    else if (how < 13.5) r = mix (a, 0.5 - 0.5 * cos (3.1415927 * (a + b)), m);
+    else if (how < 14.5) r = mix (a, withLight (b, lumOf (a)), m * smoothstep (0.03, 0.22, topOf (b)));
+    else if (how < 15.5)
+    {
+        vec3 colour = mix (vec3 (1.0), a / max (topOf (a), 0.001), smoothstep (0.0, 0.15, topOf (a)));
+        r = mix (a, colour * topOf (b) * 1.1, m);
+    }
+    else if (how < 16.5) r = hueTurn (a, topOf (b) * m);
+    else if (how < 17.5) r = mix (a, 1.0 - a, smoothstep (0.12, 0.5, topOf (b)) * m);
+    else if (how < 18.5) r = mix (a, vec3 (topOf (a), (topOf (a) + topOf (b)) * 0.4, topOf (b)), m);
+    else                r = mix (a, crossBits (a, b), m);
     return clamp (r, 0.0, 1.0);
 }
+// a place outside the picture is the picture mirrored at its edge
+vec2 inside (vec2 uv) { return 1.0 - abs (1.0 - mod (uv, 2.0)); }
+float hash (vec2 p) { return fract (sin (dot (p, vec2 (127.1, 311.7))) * 43758.5453); }
+float noise (vec2 p)
+{
+    vec2 i = floor (p), f = fract (p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix (mix (hash (i), hash (i + vec2 (1.0, 0.0)), f.x), mix (hash (i + vec2 (0.0, 1.0)), hash (i + vec2 (1.0, 1.0)), f.x), f.y);
+}
+float fbm (vec2 p) { return noise (p) * 0.55 + noise (p * 2.13 + 7.3) * 0.3 + noise (p * 4.41 + 19.1) * 0.15; }
+vec2 turned (vec2 p, float a) { float s = sin (a), c = cos (a); return vec2 (c * p.x - s * p.y, s * p.x + c * p.y); }
 // where a layer is seen (TK_VIS_MASKS): 1 there, 0 not
-float where (float mask, vec3 under)
+float where (float mask, vec3 under, vec2 uv)
 {
     if (mask < 0.5) return 1.0;
-    vec2 d = (vUv - 0.5) * vec2 (uRes.x / uRes.y, 1.0);
+    vec2 d = (uv - 0.5) * vec2 (uRes.x / uRes.y, 1.0);
     if (mask < 1.5) return 1.0 - smoothstep (0.22, 0.46, length (d));
     if (mask < 2.5) return smoothstep (0.22, 0.46, length (d));
-    if (mask < 3.5) return smoothstep (0.4, 0.6, vUv.x);
-    if (mask < 4.5) return smoothstep (-0.25, 0.25, sin (vUv.y * 31.4159265));
+    if (mask < 3.5) return smoothstep (0.4, 0.6, uv.x);
+    if (mask < 4.5) return smoothstep (-0.25, 0.25, sin (uv.y * 31.4159265));
     float lum = dot (under, vec3 (0.2126, 0.7152, 0.0722));
     if (mask < 5.5) return 1.0 - smoothstep (0.08, 0.35, lum);
     return smoothstep (0.15, 0.45, lum);
 }
+vec3 sceneA (vec2 uv) { return texture2D (uA, uv).rgb; }
+)GLSL";
+
+// One layer on what is under it, as a function of the place (so that a layer can bend what is under it, also when that is made of two scenes).
+// The text is put in the shader twice: NAME withB over UNDER sceneA with TOP uB, and withC over withB with uC. (GLSL 1.20 knows no function as an argument.)
+// The clock goes round in 600 seconds: everything that moves by it makes a whole number of turns in that time.
+inline const char* const kMixLayer = R"GLSL(
+vec3 NAME (vec2 uv, float mixed, float how, float mask)
+{
+    vec3 a = UNDER (uv), b = texture2D (TOP, uv).rgb;
+    float m = mixed * where (mask, a, uv);
+    if (how < 19.5) return blend (a, b, m, how);
+    vec2 shape = vec2 (uRes.x / uRes.y, 1.0);
+    if (how < 24.5)
+    {
+        // the slope of the light of the layer
+        vec2 e = vec2 (0.0045) / shape;
+        vec2 g = vec2 (lumOf (texture2D (TOP, uv + vec2 (e.x, 0.0)).rgb) - lumOf (texture2D (TOP, uv - vec2 (e.x, 0.0)).rgb),
+                       lumOf (texture2D (TOP, uv + vec2 (0.0, e.y)).rgb) - lumOf (texture2D (TOP, uv - vec2 (0.0, e.y)).rgb));
+        float steep = length (g);
+        if (how < 20.5)   // push: every colour of the layer pushes another way
+            return UNDER (inside (uv + ((b.rg - b.gb) * 0.16 + g * 0.12) * m));
+        if (how < 21.5)   // glass: refraction with a little colour at the edges, and a glint
+        {
+            vec2 off = -g * 0.3 * m;
+            vec3 c = vec3 (UNDER (inside (uv + off * 0.8)).r, UNDER (inside (uv + off)).g, UNDER (inside (uv + off * 1.2)).b);
+            vec3 n = normalize (vec3 (-g * 5.0, 1.0));
+            float glint = pow (max (dot (n, vec3 (-0.42, 0.55, 0.722)), 0.0), 22.0) * smoothstep (0.02, 0.12, steep);
+            return clamp (c * (1.0 - 0.45 * m * (1.0 - n.z)) + (0.5 + 0.5 * b) * glint * 0.9 * m, 0.0, 1.0);
+        }
+        if (how < 22.5)   // relief: lit from the top left
+        {
+            float lit = dot (g, vec2 (0.6, -0.8));
+            return clamp (a * (1.0 + clamp (lit * 7.0, -0.9, 2.0) * m) + max (lit, 0.0) * 0.9 * m * (0.25 + a), 0.0, 1.0);
+        }
+        if (how < 23.5)   // outlines: the picture dims a little behind them
+        {
+            float line = smoothstep (0.03, 0.22, steep);
+            return clamp (a * (1.0 - 0.35 * m) + b / max (topOf (b), 0.15) * line * m, 0.0, 1.0);
+        }
+        return clamp (mix (a, b * 1.3, smoothstep (0.08, 0.4, topOf (a)) * m), 0.0, 1.0);   // stencil
+    }
+
+    // the morphs: 0 is what is under it, 1 the layer, and every point between is a picture of its own
+    if (m <= 0.0005) return a;
+    if (m >= 0.9995) return b;
+    vec2 p = (uv - 0.5) * shape;
+    float bell = 4.0 * m * (1.0 - m), s = m * m * (3.0 - 2.0 * m), slow = uClock * 0.0837758;
+    vec3 r;
+    if (how < 25.5)   // melt: both sag in drips, the brighter one lies on top
+    {
+        float drip = noise (vec2 (p.x * 6.0 + 3.0, 1.5 + sin (slow))) * 0.6 + noise (vec2 (p.x * 17.0, 8.0)) * 0.4;
+        vec3 c = UNDER (inside (uv + vec2 (0.0, drip * 0.34 * m)));
+        vec3 d = texture2D (TOP, inside (uv - vec2 (0.0, drip * 0.34 * (1.0 - m)))).rgb;
+        float w = smoothstep (-0.16, 0.16, lumOf (d) - lumOf (c) + (m * 2.0 - 1.0) * 1.16);
+        r = mix (c, d, w) + max (c, d) * 2.0 * w * (1.0 - w) * bell;
+    }
+    else if (how < 26.5)   // liquid
+    {
+        vec2 q = p * 2.6 + 4.0, orbit = 1.6 * vec2 (cos (slow), sin (slow));
+        vec2 flow = vec2 (fbm (q + orbit), fbm (q + 11.0 - orbit)) - 0.5;
+        float w = smoothstep (-0.09, 0.09, fbm (q * 0.9 + flow * 1.8 + 7.0) - 0.5 + (s * 2.0 - 1.0) * 0.59);
+        vec3 c = UNDER (inside (uv + flow * 0.32 * s)), d = texture2D (TOP, inside (uv - flow * 0.32 * (1.0 - s))).rgb;
+        r = mix (c, d, w) * (1.0 - 0.5 * bell * w * (1.0 - w)) + (c + d) * pow (4.0 * w * (1.0 - w), 4.0) * 0.45 * bell;
+    }
+    else if (how < 27.5)   // dissolve: spots that grow, with a glowing rim
+    {
+        float n = fbm (p * 6.0 + 3.0 + 0.5 * vec2 (cos (slow), sin (slow))) * 0.8 + hash (floor (uv * vec2 (shape.x * 270.0, 270.0))) * 0.2;
+        n = clamp ((n - 0.2) / 0.6, 0.0, 1.0);
+        float edge = m * 1.2 - 0.1;
+        float w = 1.0 - smoothstep (edge - 0.03, edge + 0.03, n), rim = 1.0 - smoothstep (0.0, 0.08, abs (n - edge));
+        r = mix (a, b, w) + (0.12 + max (a, b)) * rim * 0.8 * bell;
+    }
+    else if (how < 28.5)   // the bright parts first
+    {
+        float w = smoothstep (-0.14, 0.14, topOf (b) - (1.0 - m * 1.28)) * smoothstep (0.0, 0.08, m);
+        r = mix (a, b, max (w, smoothstep (0.8, 1.0, m)));
+    }
+    else if (how < 29.5)   // weave: bands that go over and under each other
+    {
+        vec2 g = p * 9.0, f = fract (g);
+        float odd = mod (floor (g.x) + floor (g.y), 2.0);
+        float d = abs ((odd > 0.5 ? f.x : f.y) - 0.5) * 2.0, along = abs ((odd > 0.5 ? f.y : f.x) - 0.5) * 2.0;
+        float x = m * 1.1 - 0.05;
+        float w = 1.0 - smoothstep (x - 0.05, x + 0.05, d);
+        r = mix (a, b, w) * (1.0 - bell * (0.5 * (1.0 - smoothstep (0.0, 0.2, abs (d - x))) + 0.35 * along * along));
+    }
+    else if (how < 30.5)   // cells: a mosaic whose pieces turn over one by one
+    {
+        vec2 q = p * 5.0, cell = floor (q), best = cell, at = q;
+        float d1 = 9.0, d2 = 9.0;
+        for (int j = -1; j <= 1; ++j)
+            for (int i = -1; i <= 1; ++i)
+            {
+                vec2 c = cell + vec2 (float (i), float (j));
+                vec2 o = c + 0.5 + 0.38 * sin (6.2831853 * vec2 (hash (c), hash (c + 3.7)) + uClock * 0.2094395);
+                float d = distance (q, o);
+                if (d < d1) { d2 = d1; d1 = d; best = c; at = o; }
+                else if (d < d2) d2 = d;
+            }
+        float h = hash (best + 1.3) * 0.75;
+        float w = smoothstep (h, h + 0.25, m);
+        vec2 from = mix (uv, at / 5.0 / shape + 0.5, 3.0 * w * (1.0 - w));
+        float seam = smoothstep (0.0, 0.09, d2 - d1);
+        r = mix (UNDER (inside (from)), texture2D (TOP, inside (from)).rgb, smoothstep (0.35, 0.65, w)) * mix (1.0, 0.2 + 0.8 * seam, min (1.0, bell * 1.5));
+    }
+    else if (how < 31.5)   // ripples: rings from the middle, by turns the one and the other
+    {
+        float d = length (p), wave = d * 34.0 - uClock * 1.2566371;
+        vec2 off = p / max (d, 0.001) * cos (wave) * 0.014 * bell / shape;
+        float w = smoothstep (-0.2, 0.2, 0.5 + 0.5 * sin (wave) - 1.2 + m * 1.4);
+        r = mix (UNDER (inside (uv + off)), texture2D (TOP, inside (uv - off)).rgb, w);
+    }
+    else if (how < 32.5)   // swirl: twisted into each other in a spiral
+    {
+        float d = length (p), pull = 5.0 * exp (-d * 2.2);
+        float arm = abs (p.x) + abs (p.y) < 0.0001 ? 0.0 : atan (p.y, p.x);
+        float w = smoothstep (-0.25, 0.25, 0.5 * sin (arm * 3.0 + d * 9.0 - uClock * 0.6283185) + (m * 2.0 - 1.0) * 0.75);
+        r = mix (UNDER (inside (turned (p, s * pull) / shape + 0.5)), texture2D (TOP, inside (turned (p, (s - 1.0) * pull) / shape + 0.5)).rgb, w);
+    }
+    else if (how < 33.5)   // blocks: each one becomes a single colour as it turns over
+    {
+        vec2 g = vec2 (floor (18.0 * shape.x + 0.5), 18.0), cell = floor (uv * g);
+        float h = hash (cell + 9.1) * 0.86 + 0.07;
+        vec2 from = mix (uv, (cell + 0.5) / g, 1.0 - smoothstep (0.02, 0.14, abs (m - h)));
+        r = m > h ? texture2D (TOP, from).rgb : UNDER (from);
+    }
+    else   // pulse: the layer jumps through on the beats
+    {
+        float hit = uBeat * bell;
+        vec2 from = 0.5 + (uv - 0.5) * (1.0 - 0.09 * hit);
+        r = mix (UNDER (from), texture2D (TOP, from).rgb, clamp (m + hit * 0.8, 0.0, 1.0));
+    }
+    return clamp (r, 0.0, 1.0);
+}
+)GLSL";
+
+inline const char* const kMixTail = R"GLSL(
 void main()
 {
-    vec3 a = texture2D (uA, vUv).rgb;
-    if (uHasB > 0.5) a = blend (a, texture2D (uB, vUv).rgb, uMix * where (uMask, a), uBlend);
-    if (uHasC > 0.5) a = blend (a, texture2D (uC, vUv).rgb, uMix3 * where (uMask3, a), uBlend3);
+    vec3 a = withC (vUv);
     vec2 shape = vec2 (uRes.x / uRes.y, 1.0);
     vec2 q = (vUv - 0.5) * shape;
     float s = sin (uEchoTurn), c = cos (uEchoTurn);
@@ -791,6 +983,17 @@ void main()
     gl_FragColor = vec4 (max (a, max (old, vec3 (0.0))), 1.0);
 }
 )GLSL";
+inline juce::String mixShader()
+{
+    auto layer = [] (const char* name, const char* under, const char* top)
+    {
+        return juce::String (kMixLayer).replace ("NAME", name).replace ("UNDER", under).replace ("TOP", top);
+    };
+    return juce::String (kMixShader)
+         + layer ("layerB", "sceneA", "uB") + "vec3 withB (vec2 uv) { return uHasB > 0.5 ? layerB (uv, uMix, uBlend, uMask) : sceneA (uv); }\n"
+         + layer ("layerC", "withB", "uC")  + "vec3 withC (vec2 uv) { return uHasC > 0.5 ? layerC (uv, uMix3, uBlend3, uMask3) : withB (uv); }\n"
+         + kMixTail;
+}
 
 inline const char* const kFinishShader = R"GLSL(#version 120
 varying vec2 vUv;

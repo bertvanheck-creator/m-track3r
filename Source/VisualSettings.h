@@ -21,6 +21,7 @@ enum VisParamId
     vpStreaks, vpStreakShape, vpRays, vpFilm, vpGrade, vpMist, vpDust, vpFocus, vpFocusShape,   // (0.3.233: light, film and atmosphere: VisualPost.h)
     vpCamStyle, vpCamMirror,   // (0.3.234: how the live camera is drawn: the Camera scene)
     vpKnobA1, vpKnobA2, vpKnobA3, vpKnobA4, vpKnobB1, vpKnobB2, vpKnobB3, vpKnobB4, vpKnobC1, vpKnobC2, vpKnobC3, vpKnobC4,   // (0.3.260: four settings of its own per scene, per layer)
+    vpPalette2, vpPalette3,   // (0.3.268: the second and third layer in colours of their own)
     kNumVisParams
 };
 
@@ -47,7 +48,12 @@ struct VisParam
         { "fx" key "Amount", "Amount",     group, 0, 1, amount, nullptr, 0.01f, "How hard the filter hits (0 is off)" }, \
         { "fx" key "Beat",   "On the beat", group, 0, 1, 0.3f, nullptr, 0.01f, "0: the filter is always there. 1: it only strikes on the beats" }
 
-#define TK_VIS_BLENDS "Crossfade|Add|Multiply|Difference|Screen"
+// How a layer is put on what is under it. The first five are from before 0.3.268 (their numbers stay). From kVisFirstMorph on a mix of 0 is the picture
+// under it and a mix of 1 is the layer alone, as with Crossfade: those are the ways to morph one scene into another (VisualMorph.h).
+#define TK_VIS_BLENDS "Crossfade|Add|Multiply|Difference|Screen|Overlay|Soft light|Dodge|Burn|Lighten|Darken|Exclusion|Subtract|Solarize|Tint|Relight|Hue turn|Negative|Channel split|Bitwise|Push|Glass|Relief|Outlines|Stencil|Melt|Liquid|Dissolve|Bright first|Weave|Cells|Ripples|Swirl|Blocks|Pulse"
+constexpr int kNumVisBlends = 35, kVisFirstMorph = 25;
+inline bool visBlendMorphs (int blend) { return blend == 0 || blend >= kVisFirstMorph; }
+#define TK_VIS_PALETTES "Aurora|Neon|Fire|Ocean|Sunset|Toxic|Ice|Candy|Monochrome|Gold|Vapor|Rainbow"
 #define TK_VIS_MASKS "Everywhere|Middle|Edges|Left / right|Bands|Dark parts|Bright parts"
 #define TK_VIS_SCENES "Tunnel|Spectrum ring|Spectrum bars|Oscilloscope|Plasma|Star flight|Neon horizon|Fractal|Liquid orbs|Hex pulse|Vortex|Lissajous|Mountains|Mandelbulb|Fractal temple|Spectrum city|Gyroid cave|Liquid metal|Galaxy|Ink marble|Coral growth|Spiral waves|Smoke flow|Kaleidoscope|Ridge lines|Fireworks|Aurora|Ocean|Sound blob|Truchet maze|Cells|Lightning|Bonfire|Radar|Gyroscope|Moire|Mandala|Nebula|Wire terrain|Bubbles|Circuit|DNA helix|Spectrogram|Camera"
 
@@ -58,10 +64,10 @@ inline const std::array<VisParam, kNumVisParams>& visParams()
         { "scene",      "Scene",           "Scene",    0, kNumVisScenes - 1, 0, TK_VIS_SCENES, 1, "The picture that is drawn" },
         { "layer2",     "Second layer",    "Scene",    0, kNumVisScenes, 0, "Off|" TK_VIS_SCENES, 1, "A second scene on top of the first" },
         { "mix",        "Layer mix",       "Scene",    0, 1, 0.5f, nullptr, 0.01f, "How much of the second layer is seen" },
-        { "blend",      "Layer blend",     "Scene",    0, 4, 4, "Crossfade|Add|Multiply|Difference|Screen", 1, "How the second layer is put on the first" },
+        { "blend",      "Layer blend",     "Scene",    0, kNumVisBlends - 1, 4, TK_VIS_BLENDS, 1, "How the second layer is put on the first" },
         { "auto",       "Change scene",    "Scene",    0, 4, 0, "Never|Every 4 bars|Every 8 bars|Every 16 bars|Every 32 bars", 1, "Go to the next scene by itself, counted in bars of the song" },
 
-        { "palette",    "Palette",         "Colour",   0, kNumVisPalettes - 1, 0, "Aurora|Neon|Fire|Ocean|Sunset|Toxic|Ice|Candy|Monochrome|Gold|Vapor|Rainbow", 1, "The colours the scene is painted with" },
+        { "palette",    "Palette",         "Colour",   0, kNumVisPalettes - 1, 0, TK_VIS_PALETTES, 1, "The colours the scene is painted with" },
         { "hue",        "Hue shift",       "Colour",   0, 1, 0, nullptr, 0.005f, "Turns all colours round the colour wheel" },
         { "hueCycle",   "Hue cycle",       "Colour",   0, 1, 0.05f, nullptr, 0.005f, "How fast the colours keep turning by themselves" },
         { "saturation", "Saturation",      "Colour",   0, 2, 1, nullptr, 0.01f, "0 is black and white, 1 is normal" },
@@ -115,7 +121,7 @@ inline const std::array<VisParam, kNumVisParams>& visParams()
         { "mask2",      "Layer where",     "Scene",    0, 6, 0, TK_VIS_MASKS, 1, "The part of the picture the second layer is seen in" },
         { "layer3",     "Third layer",     "Scene",    0, kNumVisScenes, 0, "Off|" TK_VIS_SCENES, 1, "A third scene on top of the other two" },
         { "mix3",       "Third mix",       "Scene",    0, 1, 0.5f, nullptr, 0.01f, "How much of the third layer is seen" },
-        { "blend3",     "Third blend",     "Scene",    0, 4, 1, TK_VIS_BLENDS, 1, "How the third layer is put on the others" },
+        { "blend3",     "Third blend",     "Scene",    0, kNumVisBlends - 1, 1, TK_VIS_BLENDS, 1, "How the third layer is put on the others" },
         { "mask3",      "Third where",     "Scene",    0, 6, 0, TK_VIS_MASKS, 1, "The part of the picture the third layer is seen in" },
 
         { "streaks",    "Light streaks",   "Finish",   0, 1, 0, nullptr, 0.01f, "Long streaks of light from the bright parts, as through a film lens" },
@@ -135,8 +141,29 @@ inline const std::array<VisParam, kNumVisParams>& visParams()
         TK_VIS_KNOB ("knobB1", "Scene B 1", "Scene settings"), TK_VIS_KNOB ("knobB2", "Scene B 2", "Scene settings"), TK_VIS_KNOB ("knobB3", "Scene B 3", "Scene settings"), TK_VIS_KNOB ("knobB4", "Scene B 4", "Scene settings"),
         TK_VIS_KNOB ("knobC1", "Scene C 1", "Scene settings"), TK_VIS_KNOB ("knobC2", "Scene C 2", "Scene settings"), TK_VIS_KNOB ("knobC3", "Scene C 3", "Scene settings"), TK_VIS_KNOB ("knobC4", "Scene C 4", "Scene settings"),
 #undef TK_VIS_KNOB
+        { "palette2",   "Layer palette",   "Scene",    0, kNumVisPalettes, 0, "As scene A|" TK_VIS_PALETTES, 1, "The colours of the second layer: those of the first scene, or colours of its own" },
+        { "palette3",   "Third palette",   "Scene",    0, kNumVisPalettes, 0, "As scene A|" TK_VIS_PALETTES, 1, "The colours of the third layer: those of the first scene, or colours of its own" },
     } };
     return p;
+}
+
+// What every way to put a layer on the picture does, and the groups they are listed in
+inline const char* visBlendTip (int blend)
+{
+    static const char* const t[kNumVisBlends] = {
+        "fades from the picture to the layer", "the light of both together", "the layer darkens the picture, its bright parts lift it", "what differs between the two: colours turn round", "both at once, softer than Add",
+        "dark parts get darker and bright parts brighter, in the shape of the layer", "a gentle Overlay", "the layer burns holes of light into the picture", "the dark parts of the layer eat into the picture",
+        "the brighter of the two, colour by colour", "the darker of the two, colour by colour", "a softer Difference", "the layer is taken away from the picture", "where both are bright the light folds over into dark rings",
+        "the picture in the colours of the layer", "the light of the layer in the colours of the picture", "the light of the layer turns the colours of the picture round", "the picture is a negative wherever the layer is bright",
+        "red from the picture, blue from the layer, green from both", "the two pictures crossed bit by bit: hard digital patterns",
+        "the colours of the layer push the picture aside", "the picture seen through glass in the shape of the layer", "the layer pressed into the picture as a relief", "only the outlines of the layer, glowing", "the layer is seen through the bright parts of the picture",
+        "both melt: the brighter part flows over the other", "they flow into each other as two liquids", "the layer eats through in glowing spots", "the brightest parts of the layer come through first", "woven through each other like cloth",
+        "a mosaic of cells that turn over one by one", "rings from the middle, by turns the one and the other", "twisted into each other in a spiral", "blocks that turn over one by one", "on every beat the layer jumps through" };
+    return t[blend >= 0 && blend < kNumVisBlends ? blend : 0];
+}
+inline const char* visBlendGroupAt (int blend)   // the caption above this one in the list, or null
+{
+    return blend == 0 ? "Simple" : blend == 5 ? "Light" : blend == 14 ? "Colour" : blend == 20 ? "The layer bends the picture" : blend == kVisFirstMorph ? "Morph: mix 0 is the scene, 1 the layer" : nullptr;
 }
 
 inline int visNumChoices (int id)
@@ -357,11 +384,17 @@ inline VisualSettings visRandom (juce::Random& r, const VisualSettings& keep = {
     }
     s.set (vpLayer2, r.nextFloat() < 0.3f ? (float) (1 + r.nextInt (kNumVisDrawnScenes)) : 0.0f);
     range (vpMix, 0.25f, 0.75f);
-    pick (vpBlend);
+    auto pickBlend = [&] (int id)
+    {
+        int b = r.nextInt (kNumVisBlends);
+        if (b == 8 || b == 10 || b == 12) b = 4;   // (Burn, Darken and Subtract of two dark scenes leave little to see)
+        s.set (id, (float) b);
+    };
+    pickBlend (vpBlend);
     s.set (vpMask2, r.nextFloat() < 0.25f ? (float) (1 + r.nextInt (6)) : 0.0f);
     s.set (vpLayer3, s.choice (vpLayer2) > 0 && r.nextFloat() < 0.2f ? (float) (1 + r.nextInt (kNumVisDrawnScenes)) : 0.0f);
     range (vpMix3, 0.2f, 0.6f);
-    pick (vpBlend3);
+    pickBlend (vpBlend3);
     s.set (vpMask3, r.nextFloat() < 0.5f ? (float) (1 + r.nextInt (6)) : 0.0f);
     pick (vpPalette);
     range (vpHue, 0, 1);
@@ -408,6 +441,7 @@ inline VisualSettings visRandom (juce::Random& r, const VisualSettings& keep = {
     pick (vpFocusShape);
     for (int layer = 0; layer < 3; ++layer) visResetKnobs (s, layer);
     for (int k = 0; k < 4; ++k) maybe (vpKnobA1 + k, 0.45f, 0.2f, 0.8f);   // (the scene's own settings, now and then a little off the middle)
+    for (int id : { (int) vpPalette2, (int) vpPalette3 }) s.set (id, r.nextFloat() < 0.5f ? (float) (1 + r.nextInt (kNumVisPalettes)) : 0.0f);
     return s;
 }
 

@@ -6,6 +6,13 @@ namespace tk
 // Pattern morphing: every cell position gets a fixed random threshold, so at amount x a cell shows pattern B when its threshold
 // is below x and pattern A otherwise. Going from 0 to 1 therefore turns A into B cell by cell and never flips a cell back, which
 // makes a chain of morphs a smooth transition (breakdowns, build-ups). The length is interpolated too.
+inline float morphThreshold (unsigned seed, int r, int t)
+{
+    unsigned h = seed * 2654435761u + (unsigned) r * 40503u + (unsigned) t * 9973u;
+    h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; h *= 3266489917u; h ^= h >> 16;
+    return (float) (h & 0xffffff) / 16777216.0f;
+}
+
 inline Pattern morphPatterns (const Pattern& a, const Pattern& b, float amount, unsigned seed)
 {
     const int rows = juce::jlimit (1, 512, juce::roundToInt (a.numRows + (b.numRows - a.numRows) * amount));
@@ -15,12 +22,7 @@ inline Pattern morphPatterns (const Pattern& a, const Pattern& b, float amount, 
     {
         const int ra = juce::jmin (a.numRows - 1, r * a.numRows / rows), rb = juce::jmin (b.numRows - 1, r * b.numRows / rows);
         for (int t = 0; t < kMaxTracks; ++t)
-        {
-            unsigned h = seed * 2654435761u + (unsigned) r * 40503u + (unsigned) t * 9973u;
-            h ^= h >> 15; h *= 2246822519u; h ^= h >> 13; h *= 3266489917u; h ^= h >> 16;
-            const float thr = (float) (h & 0xffffff) / 16777216.0f;
-            out.at (r, t) = thr < amount ? b.at (rb, t) : a.at (ra, t);
-        }
+            out.at (r, t) = morphThreshold (seed, r, t) < amount ? b.at (rb, t) : a.at (ra, t);
     }
     out.lanes = amount < 0.5f ? a.lanes : b.lanes;
     return out;

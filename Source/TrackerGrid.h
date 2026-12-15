@@ -522,6 +522,27 @@ public:
         }
     }
 
+    // The pressure of a held computer key (0.3.269, a Hall-effect keyboard) into the pattern, like recordExpression: the pressure lane of the note's column. A note that is never pushed leaves no lane.
+    bool recordKeyPressure (int code, int note, float pressure)
+    {
+        for (auto& h : heldKeys)
+        {
+            if (h.code != code || h.note != note) continue;
+            auto* p = pat();
+            if (! h.fill || ! h.live || p == nullptr || h.ord != orderIndex || (! h.pushed && pressure < 0.01f)) return false;
+            if (! (engine.isPlaying() && ! engine.isLive() && follow && lastPlayFocus >= 0 && lastPlayOrder == orderIndex)) return false;
+            h.pushed = true;
+            const float row = (float) juce::jlimit (0.0, (double) p->numRows - 0.01, (double) lastPlayFocus + juce::jlimit (0.0, 0.99, lastPlayFrac));
+            const int lead = song.leaderOf (h.track);
+            const juce::ScopedLock sl (song.lock);
+            putLanePoint (*p, lead, mpeLaneParam (juce::jlimit (0, kMpeLaneCols - 1, h.track - lead), 1), juce::jmax (row, (float) h.row), juce::jlimit (0.0f, 1.0f, pressure), 0.0f);
+            return true;
+        }
+        return false;
+    }
+    const auto& heldKeyNotes() const { return heldKeys; }
+    std::function<int (int)> onKeyStrike;   // a note key went down: how hard, 1 .. 127 (-1: not known, the note plays at full as always)
+
     // 0.3.266: the sustain pedal holds a note whose key came up. Entered step by step, it counts no longer as a note of the chord.
     void midiPedalHolds (int note) { for (auto& h : heldMidi) if (h.note == note) { h.pedal = true; if (! h.live) h.fill = false; } }
     // Where a movement that is recorded now goes (record mode on, the song plays and the pattern follows it)
@@ -1518,6 +1539,7 @@ public:
     // it goes to the next free note column of the track (see chordColumn), so a chord played on the keys is recorded as a chord.
     void keyNote (int code, int note, int forceInst)
     {
+        const int strike = onKeyStrike ? onKeyStrike (code) : -1;
         const bool rec = editMode && field == 0;
         const bool recPlaying = rec && engine.isPlaying() && ! engine.isLive() && follow && lastPlayFocus >= 0 && lastPlayOrder == orderIndex;
         if (recPlaying) { cursorRow = lastPlayFocus; fillRow = lastPlayFocus; }
@@ -1527,7 +1549,7 @@ public:
         heldKeys.back().row = cursorRow; heldKeys.back().ord = orderIndex; heldKeys.back().live = recPlaying;
         fillMs = juce::Time::getMillisecondCounterHiRes();
         cursorTrack = track;
-        enterNote (note, -1, forceInst);
+        enterNote (note, strike, forceInst);
         cursorTrack = origTrack;   // (the cursor stays in its column; the chord's other notes are in the columns beside it)
     }
 
@@ -1593,8 +1615,9 @@ public:
         const int trackInst = song.tracks[song.leaderOf (cursorTrack)].inst;
         if (forceInst >= 0 && trackInst != forceInst)
         {
+            const float vol = strikeVol (code);
             heldKeys.push_back ({ code, cursorTrack, note, false });
-            engine.previewNote (cursorTrack, forceInst, note, 1.0f);
+            engine.previewNote (cursorTrack, forceInst, note, vol);
             return;
         }
         keyNote (code, note, forceInst);
@@ -1616,10 +1639,12 @@ public:
         if (! Config::get().keyjazz && ! editMode) return false;
         const int note = juce::jlimit (0, 119, (octave + 1) * 12 + off);
         const int track = juce::jlimit (0, juce::jmax (0, song.numTracks - 1), cursorTrack);
+        const float vol = strikeVol (code);
         heldKeys.push_back ({ code, track, note, false });
-        engine.previewNote (track, currentInst, note, 1.0f);
+        engine.previewNote (track, currentInst, note, vol);
         return true;
     }
+    float strikeVol (int code) const { const int v = onKeyStrike ? onKeyStrike (code) : -1; return v > 0 ? juce::jlimit (0.05f, 1.0f, (float) v / 127.0f) : 1.0f; }
 
     //Called once per display refresh (v-sync) while playing: tracks when the playing row changes so the rows can glide in between
     void vblank()
@@ -1853,7 +1878,7 @@ private:
     int lastEnsuredTrack = -1;
     bool selActive = false;
     int selR1 = 0, selT1 = 0, selR2 = 0, selT2 = 0;
-    struct HeldNote { int code, track, note; bool fill = false; int row = -1, ord = -1; bool live = false, pedal = false; }; // row / ord: where the note was recorded
+    struct HeldNote { int code, track, note; bool fill = false; int row = -1, ord = -1; bool live = false, pedal = false, pushed = false; }; // row / ord: where the note was recorded
     int fillRow = -1;
     double fillMs = 0.0;
     std::vector<HeldNote> heldKeys, heldMidi; // live notes currently sounding (polyphonic keyjazz)

@@ -8,7 +8,7 @@ Open it with right-click (or Ctrl-click) > Open > Open, or run this in Terminal:
 
     xattr -dr com.apple.quarantine /Applications/M-Track3r.app
 
-Not in the Mac version: the webcam scene of the visual synth, VST2 plug-ins and Steam co-op.
+Not in the Mac version: the webcam scene of the visual synth, VST2 plug-ins, Steam co-op and key pressure of a Hall-effect keyboard.
 VST3 plug-ins are looked for in ~/Library/Audio/Plug-Ins/VST3 and /Library/Audio/Plug-Ins/VST3
 (more folders in the options).
 

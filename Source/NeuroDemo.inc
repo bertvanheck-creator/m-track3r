@@ -504,6 +504,6 @@ void Song::initNeuroDemo()
 
         patterns.push_back (std::move (p));
     }
-    order.clear();
+    order.clear(); orderB.clear();
     for (int i = 0; i < 17; ++i) order.push_back (i);
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "AnalogParams.h"
+#include "DrumKits.h"
 
 // The 200 factory presets of the analog engine, and the init sound a new synth instrument starts with (0.3.72). Presets the user imports from AN1x banks (0.3.76) come after them.
 // (0.3.75 also had 708 built-in presets from the WCOG AN1x banks; 0.3.77 took them out again: the same banks can be imported with IMPORT..., the old tables are kept in tools/an1x_import/archive_0.3.76.)
@@ -73,8 +74,9 @@ inline Instrument defaultSynth (int engine)
 {
     if (engine == 4) return vaInit();
     Instrument in;
-    in.type = Instrument::Synth; in.engine = engine == 5 || engine == 7 ? engine : juce::jlimit (0, 3, engine);
+    in.type = Instrument::Synth; in.engine = engine == 5 || engine == 7 || engine == 8 ? engine : juce::jlimit (0, 3, engine);
     in.name = "Synth";
+    if (in.engine == 8) { drum::applyKit (in.dPads, 0); in.name = "Drum Kit"; }   // (the drum synth starts as the 808 kit)
     if (in.engine == 5) { Instrument first; first.type = Instrument::Synth; first.engine = 1; first.name = "Synth"; in.lySnd[0] = std::make_shared<const Instrument> (first); }
     return in;
 }
@@ -82,8 +84,8 @@ inline Instrument defaultSynth (int engine)
 // The default synth of every model (0 Classic .. 4 Analog VA, 7 Vowel), made once.
 inline const Instrument& layerDefaultSound (int engine)
 {
-    static const std::array<Instrument, 8> d = [] { std::array<Instrument, 8> a; for (int e = 0; e < 8; ++e) a[(size_t) e] = defaultSynth (e == 5 || e == 6 ? 0 : e); return a; }();
-    return d[(size_t) juce::jlimit (0, 7, engine)];   // (7: the vowel engine)
+    static const std::array<Instrument, 9> d = [] { std::array<Instrument, 9> a; for (int e = 0; e < 9; ++e) a[(size_t) e] = defaultSynth (e == 5 || e == 6 ? 0 : e); return a; }();
+    return d[(size_t) juce::jlimit (0, 8, engine)];   // (7: the vowel engine, 8: the drum synth)
 }
 
 // "key=value key=value ..." on top of `in`; returns false (and says which) when a key is unknown or a value is outside its range

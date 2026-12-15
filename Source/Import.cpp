@@ -41,6 +41,7 @@ void commit (Song& song, const juce::String& title, float bpm, int lpb, int tick
     if (instruments.empty()) instruments.push_back (Instrument {});
     song.patterns = std::move (patterns);
     song.order = std::move (order);
+    song.orderB.clear();
     song.instruments = std::move (instruments);
 }
 
@@ -61,10 +62,35 @@ void makeSampler (Instrument& in, juce::AudioBuffer<float>&& buf, double rate, i
 } // namespace tk
 
 #include "RenoiseImport.h"
+#include "ModuleLoad.h"
+#include "ModuleConvert.h"
 
 namespace tk
 {
 bool importRenoise (const juce::File& file, Song& song, juce::String& err) { return importRenoiseSong (file, song, err); }
+
+bool isModuleFile (const juce::File& file) { return file.hasFileExtension ("mod;xm;it") || file.getFileName().startsWithIgnoreCase ("mod."); }
+
+bool importModule (const juce::File& file, Song& song, juce::String& err, ImportReport* report)
+{
+    juce::MemoryBlock mb;
+    if (file.getSize() > 512 * 1024 * 1024 || ! file.loadFileAsData (mb)) { err = "Could not read " + file.getFileName(); return false; }
+    return importModule (mb.getData(), mb.getSize(), file.getFileNameWithoutExtension(), song, err, report);
+}
+
+bool importModule (const void* data, size_t size, const juce::String& name, Song& song, juce::String& err, ImportReport* report)
+{
+    modimp::Module m;
+    ImportReport own;
+    m.rep = report != nullptr ? report : &own;
+    const modimp::Bytes b (data, size);
+    const bool ok = b.is (0, "IMPM") ? modimp::loadIt (b, m, err) : b.is (0, "Extended Module: ") ? modimp::loadXm (b, m, err) : modimp::loadMod (b, m, err);
+    if (! ok) { err = "Could not open " + name + ": " + err; return false; }
+    m.rep->kind = m.kind;
+    if (! modimp::Converter (m).run (song, name)) return false;
+    if (const auto l = m.rep->lines(); ! l.isEmpty()) song.notes << "\n\nNot, or not quite, as it was in the module:\n- " << l.joinIntoString ("\n- ");   // (so that it is still known after saving)
+    return true;
+}
 
 //==============================================================================
 // MadTracker 2 (format as documented by OpenMPT's MT2 loader)
@@ -707,6 +733,7 @@ bool importMadTracker (const juce::File& file, Song& song, juce::String& err)
     }
 
     // The title of the song is the name of the file. The text field of MadTracker (what the file calls the song name) is a note, not a title.
+    song.initEmpty();   // (0.3.267: as with Renoise songs: the racks, modulation and scenes of the song that was open do not belong to the imported one)
     commit (song, file.getFileNameWithoutExtension(), bpm, lpb, ticks, juce::jmin (totalChannels, kMaxTracks),
             std::move (patterns), std::move (order), std::move (instruments), names, vols);
 

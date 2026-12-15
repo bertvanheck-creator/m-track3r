@@ -53,6 +53,7 @@
 #include "CpuView.h"
 #include "Palette.h"
 #include "MidiImport.h"
+#include "KeyPressure.h"
 
 namespace tk
 {
@@ -128,13 +129,21 @@ private:
         SampSilence, SampInvert, SampGainUp, SampGainDown, SampDc, SampMono, SampTrim, SampOctUp, SampOctDown, SampRepeat, SampLoopSel, SampLoopClear,
         WinPattern, WinMixer, WinSample, WinAuto, HelpKeys,
         InstPlugin, InstShowPlugin, InstPluginList, PluginScan, PluginRescan, ModuleShortcuts, HelpEffects, InstChangePlugin, InstTrackMenu, ModulePlugins, ModAddColumn, ModRemoveColumn, ModPianoRoll, ModFxRack, ModNotes, InstRecord, InstRemove, HelpLog, HelpManual, WinLanes, WinColours, InstHardware, InstLibrary, InstLoadMulti, WinSession, InstFatten, InstFattenAll, WinVisuals, FileDemoElectro, FileDemoTrap, FileDemoDeep, WinFloatMixer, WinFloatAuto, WinFloatLanes, WinFloatSession, WinPalette, WinPerformance, PatGroove, FileDemoGlitch, HelpAbout, FileDemoVictory, LastCmd,
-        TrigProbBase = 3000, TrigCondBase = 3100, PatMorph = 3200, EditHistory = 3300, ModMatrixCmd = 3400, PerformCmd = 3500, ResampleCmd = 3600, AnalyserCmd = 3700, EvolveCmd = 3800, ChordsCmd = 3900, LearnCmd = 4000, SongMapCmd = 4100, CoopCmd = 4200, NoteFxCmd = 4300, AudioToNotesCmd = 4500, TuningCmd = 4600, RiffCmd = 4700, MidiMapCmd = 4790, FixRhythmBase = 4800, StartupBase = 5000, TemplateDeleteBase = 5200, RecentBase = 5300, RecentClear = 5390, HelpVersion = 5391, HelpVersionWeekly = 5392 };
+        ModImportReport = 4520, ModFxRules = 4521,   // (4521 .. 4523: Song::trackerFx 0 .. 2)
+        TrigProbBase = 3000, TrigCondBase = 3100, PatMorph = 3200, EditHistory = 3300, ModMatrixCmd = 3400, PerformCmd = 3500, ResampleCmd = 3600, AnalyserCmd = 3700, EvolveCmd = 3800, ChordsCmd = 3900, LearnCmd = 4000, SongMapCmd = 4100, CoopCmd = 4200, NoteFxCmd = 4300, AudioToNotesCmd = 4500, VoiceCmdId = 4510, TuningCmd = 4600, RiffCmd = 4700, MidiMapCmd = 4790, FixRhythmBase = 4800, StartupBase = 5000, TemplateDeleteBase = 5200, RecentBase = 5300, RecentClear = 5390, HelpVersion = 5391, HelpVersionWeekly = 5392, InstNewDrum = 5393 };
     enum class View { Pattern, Mixer, Auto, Lanes, Session };   // (the sample / synth editor is a floating window of its own since 0.3.120)
 
     void timerCallback() override;
     void handleIncomingMidiMessage (juce::MidiInput*, const juce::MidiMessage&) override;
     void onMidiMessage (const juce::MidiMessage&);   // message thread: notes, and MPE / pitch wheel expression
     void applyMpeExpression();
+    // 0.3.269: the pressure of the note keys of a Hall-effect computer keyboard, every 5 ms while it is on (KeyPressure.h, Configuration > Key pressure)
+    void keyPressureTick (double ms);
+    juce::String keyPressureTests();
+    juce::Image keyPressurePicture();
+    KeyPressureReader keyReader;
+    struct KeyTick : juce::Timer { MainComponent& m; explicit KeyTick (MainComponent& o) : m (o) {} ~KeyTick() override { stopTimer(); } void timerCallback() override { m.keyPressureTick (juce::Time::getMillisecondCounterHiRes()); } } keyTick { *this };
+    std::vector<KeyTouch> keyTouches; double keySaidMs = 0.0;
     // 0.3.266: the sustain pedal, the modulation wheel and the other controllers for what is played live, and the knobs that were learned (MidiLearn.h)
     void liveControl (const juce::MidiMessage&);
     void releasePedal();
@@ -195,6 +204,8 @@ private:
     void saveAudioState();
     void openSong();
     void loadFile (const juce::File&);
+    ImportReport lastImport; juce::String lastImportName;   // (0.3.267) what the module that was opened last could not bring along
+    void showImportReport();
     void exportWav();
     struct ExportOptions { int format = 0, bits = 24, rate = 44100, kbps = 256; bool dither = true; }; // format: 0 = WAV, 1 = MP3
     static ExportOptions exportOptionsFromConfig();
@@ -205,6 +216,7 @@ private:
     void makeFilm (const juce::File& dir);     // dev (PromoFilm.inc): --shot-film <dir>, the raw material of the fourth film
     void makeLesson (const juce::File& dir);   // dev (LessonFilm.inc): --shot-lesson <dir>, the raw material of the tutorial film
     void lessonCutoff (int inst, float norm);
+    void makeTechno (const juce::File& dir, const juce::File& script);   // dev (TechnoFilm.inc): --shot-techno <dir> --techno-script <file>
     std::function<void (double)> lessonTurn; double lessonFrom = 0.0, lessonTo = 1.0;
     void makePlates (const juce::File& dir);   // dev (PromoPlates.inc): --shot-plates <dir>, the raw material of the second film
     std::function<void (VisExportAudio&)> promoAudioHook;
@@ -292,6 +304,7 @@ private:
     juce::AudioDeviceManager deviceManager;
     juce::AudioSourcePlayer player;
     Diag diag;
+    float shownDeck = -1.0f;
     int shownPluginFaults = 0; juce::String shownFaultName;                                   // trouble log: stalls of the window / the audio device
     ModernLookAndFeel laf;
     PluginHost plugins;
@@ -303,7 +316,7 @@ private:
     bool openEffectWindow (int track, int slot, juce::Rectangle<int> anchor, AutomateFn automate);
     bool effectWindowKey (const juce::KeyPress&);
     int bridgeHits = 0; // dev counter
-    std::unique_ptr<juce::DialogWindow> recWin, beatWin, coloursWin;
+    std::unique_ptr<juce::DialogWindow> recWin, voiceWin, beatWin, coloursWin;
     void showBeatGenerator();
     void showColours();
     std::unique_ptr<juce::DialogWindow> morphWin;
@@ -386,6 +399,8 @@ private:
     void editClipSound();
     juce::String workTests();
     void workShots (const juce::File&);
+    void showVoice();                                         // hum, sing or beatbox: the instrument plays along (VoicePanel.h)
+    void newShots (const juce::File&);
     void dragOperationStarted (const juce::DragAndDropTarget::SourceDetails&) override;
     void dragOperationEnded (const juce::DragAndDropTarget::SourceDetails&) override;
     int viewBeforeDrag = -1;

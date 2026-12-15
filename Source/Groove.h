@@ -213,6 +213,7 @@ public:
             }
     }
     int heightFor (int w) { layout (w); return chips.empty() ? 30 : chips.back().r.getBottom(); }
+    juce::Rectangle<int> filmChip (int track) { layout(); for (const auto& c : chips) if (c.track == track) return c.r; return {}; }   // dev (TechnoFilm.inc)
 
 private:
     struct Chip { int track = 0, num = 0; juce::String label; juce::Rectangle<int> r; };

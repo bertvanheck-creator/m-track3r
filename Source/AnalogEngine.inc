@@ -413,6 +413,12 @@ void Engine::renderAnalog (Voice& v, const Instrument& in, float* l, float* r, i
         }
 
         if (v.fxAmpS != v.fxAmp) { v.fxAmpS += (v.fxAmp - v.fxAmpS) * (0.02f / (float) osNow); if (std::abs (v.fxAmp - v.fxAmpS) < 1.0e-4f) v.fxAmpS = v.fxAmp; }
+        if (v.mpeGlide)   // (the pressure of a held Hall-effect key, 0.3.269: there in some 10 ms)
+        {
+            const float k = juce::jmin (1.0f, 250.0f / (float) (sr * osNow));
+            v.mpeAmp += (v.mpeAmpTo - v.mpeAmp) * k; v.mpeFilt += (v.mpeFiltTo - v.mpeFilt) * k;
+            if (std::abs (v.mpeAmpTo - v.mpeAmp) < 1.0e-4f && std::abs (v.mpeFiltTo - v.mpeFilt) < 1.0e-4f) { v.mpeAmp = v.mpeAmpTo; v.mpeFilt = v.mpeFiltTo; v.mpeGlide = false; }
+        }
         const float amp = envOutput (in, v.stage, v.level, v.relRaw, v.relOut, v.relFast) * vVel * in.gain * ampModC * S.tolLvl * v.mpeAmp * v.fxAmpS;
         l[i] += sL * amp * v.gl;
         r[i] += sR * amp * v.gr;

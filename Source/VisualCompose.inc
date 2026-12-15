@@ -213,6 +213,12 @@ public:
         const double passed = lastMs > 0.0 ? (now - lastMs) / 1000.0 : 1.0 / 60.0;
         if (passed < 0.008) return;
         lastMs = now;
+        // a morph that goes by itself (before the look is read: at its end the other look is the look)
+        if (morphing && live.morphOn)
+        {
+            live.morph = juce::jmin (1.0f, live.morph + (float) (passed * brain.bpm() / 60.0 / juce::jmax (0.01, morphBeats)));
+            if (live.morph >= 1.0f) finishMorph();
+        }
         engine.copyMasterScopeLR (left.data(), right.data(), VisualDriver::kSamples);
         VisInputs in;
         VisualSettings base;
@@ -229,12 +235,6 @@ public:
         in.l = left.data(); in.r = right.data();
         in.sampleRate = engine.getSampleRate();
         in.dt = (float) passed;
-        // the browser's morph, when it was given a time
-        if (morphing && live.morphOn)
-        {
-            live.morph = juce::jmin (1.0f, live.morph + (float) (passed * brain.bpm() / 60.0 / juce::jmax (0.01, morphBeats)));
-            if (live.morph >= 1.0f) finishMorph();
-        }
         brain.step (base, rig, map, in, live);
         float f;
         if (brain.takeFaderDone (f)) { const juce::ScopedLock sl (song.lock); song.visualRig.live.fader = f; }
@@ -256,18 +256,114 @@ public:
     void startTransition (const VisualSettings& from, int type, double beats) { brain.startTransition (from, type, beats); }
     void rebuildMap() { const juce::ScopedLock sl (song.lock); map = VisSongMap::build (song); mapAge = 0; }
 
-    // The A <-> B morph of the browser: by hand (`setMorph`), or over a time in beats (`morphOver`); at the end B becomes the look
-    void setMorph (const VisualSettings& b, float amount) { live.morphOn = true; live.morphB = b; live.morph = juce::jlimit (0.0f, 1.0f, amount); morphing = false; }
-    void morphOver (const VisualSettings& b, double beats)
+    // The morph of the look into another one (VisualMorph.h): into a look (a preset), or into one scene with the colours and settings the look has.
+    // By hand (`setMorph`) or over a time in beats (`morphOver`); at the end the other one is the look. `keepMorph` makes what is shown now the look.
+    void setMorphLook (const VisualSettings& b, const juce::String& name) { morphScene = -1; morphLook = b; morphName = name; if (live.morphOn) live.morphB = morphTarget(); }
+    void setMorphScene (int scene) { morphScene = juce::jlimit (0, kNumVisScenes - 1, scene); morphName = juce::StringArray::fromTokens (visParams()[vpScene].choices, "|", "")[morphScene]; if (live.morphOn) live.morphB = morphTarget(); }
+    int getMorphScene() const { return morphScene; }              // -1: a whole look
+    const juce::String& getMorphName() const { return morphName; }
+    VisualSettings morphTarget() const
     {
-        if (! live.morphOn) { live.morphB = b; live.morph = 0.0f; }
-        live.morphOn = true; live.morphB = b;
-        if (beats <= 0.0) { live.morph = 1.0f; finishMorph(); return; }
+        const juce::ScopedLock sl (song.lock);
+        auto t = morphScene >= 0 ? visOnlyScene (song.visual, morphScene) : morphLook;
+        t.set (vpQuality, song.visual.get (vpQuality));
+        return t;
+    }
+    void setMorph (float amount)
+    {
+        if (! live.morphOn) { live.morphB = morphTarget(); live.morphOn = true; brain.forgetCommand(); }
+        live.morph = juce::jlimit (0.0f, 1.0f, amount);
+        morphing = false;
+    }
+    void morphOver (double beats)
+    {
+        setMorph (live.morphOn ? live.morph : 0.0f);
+        if (beats <= 0.0) { finishMorph(); return; }
         morphing = true; morphBeats = beats;
     }
-    void stopMorph() { live.morphOn = false; live.morph = 0.0f; morphing = false; }
+    // What the morph shows now is the look from here on: the picture does not change. Returns false when there is nothing to keep
+    bool keepMorph()
+    {
+        if (! live.morphOn || live.morph <= 0.0f) return false;
+        if (live.morph >= 1.0f) { finishMorph(); return true; }
+        remember();
+        auto look = brain.morphedLook();
+        if (! brain.isMorphShown()) { const juce::ScopedLock sl (song.lock); look = visHybrid (song.visual, live.morphB, live.morph, live.morphBlend); }   // (nothing was drawn yet)
+        { const juce::ScopedLock sl (song.lock); look.set (vpQuality, song.visual.get (vpQuality)); song.visual = look; }
+        endMorph();
+        return true;
+    }
+    // The look as it is on the screen: the mix while a morph is on (what "Save as preset" keeps)
+    VisualSettings lookNow() const
+    {
+        const juce::ScopedLock sl (song.lock);
+        return live.morphOn && live.morph > 0.0f ? visHybrid (song.visual, live.morphB, live.morph, live.morphBlend) : song.visual;
+    }
+    // Back to the look itself
+    void stopMorph()
+    {
+        if (live.morphOn && live.morph > 0.0f && brain.isMorphShown()) brain.startTransition (brain.morphedLook(), 1, 1.0);
+        endMorph();
+    }
     bool isMorphing() const { return morphing; }
-    std::function<void()> onMorphDone;
+
+    // ---- the step back: the look from before a preset, Random, Mutate, Reset or a morph (with the macros and the routes, when those were changed too)
+    void remember (bool withMoves = false)
+    {
+        const juce::ScopedLock sl (song.lock);
+        Step s { song.visual, withMoves, song.visualRig.macros, song.visualRig.routes, song.visualRig.evolve };
+        if (! steps.empty() && ! withMoves && ! steps.back().moves && steps.back().look == s.look) return;
+        steps.push_back (std::move (s));
+        if (steps.size() > 40) steps.erase (steps.begin());
+    }
+    bool canStepBack() const { return ! steps.empty(); }
+    void forgetSteps() { steps.clear(); }
+    void newSong() { steps.clear(); endMorph(); }
+    bool stepBack()
+    {
+        if (steps.empty()) return false;
+        stopMorph();
+        const auto s = steps.back();
+        steps.pop_back();
+        const juce::ScopedLock sl (song.lock);
+        brain.forgetCommand();
+        brain.startTransition (song.visual, 1, 1.0);
+        const float q = song.visual.get (vpQuality);
+        song.visual = s.look;
+        song.visual.set (vpQuality, q);
+        if (s.moves) { song.visualRig.macros = s.macros; song.visualRig.routes = s.routes; song.visualRig.evolve = s.evolve; }
+        return true;
+    }
+
+    // Reset: the scene that is on the screen as it was made - every setting back to normal, the other layers, the filters, the macros, the routes, the
+    // wandering, a morph and all movement of before gone - in the middle and upright. What stays: the picture quality, and what belongs to the song (the
+    // sections, the curves, the text). `scene`: another scene than the one that is on.
+    void resetScene (int scene = -1)
+    {
+        remember (true);
+        endMorph();
+        const bool moved = scenesMove();
+        const int shown = shownScene();
+        {
+            const juce::ScopedLock sl (song.lock);
+            song.visual = visResetLook (song.visual, scene >= 0 ? scene : moved ? shown : song.visual.choice (vpScene));
+            for (auto& m : song.visualRig.macros) m.value = 0.5f;
+            song.visualRig.routes.clear();
+            song.visualRig.evolve = 0.0f;
+        }
+        brain.restart();
+    }
+    // Only back to the middle: upright, not sliding and not turning. Everything else stays
+    void centreScene()
+    {
+        remember();
+        const juce::ScopedLock sl (song.lock);
+        auto& s = song.visual;
+        brain.centre (s.get (vpRotate));
+        for (int id : { (int) vpRotate, (int) vpSpin, (int) vpDriftX, (int) vpDriftY }) s.set (id, 0.0f);
+    }
+    // Curves of the Song page that move a setting or a macro while the song plays (Reset leaves them: they belong to the song)
+    int curvesOn() const { const juce::ScopedLock sl (song.lock); int n = 0; for (auto& l : song.visualRig.lanes) n += l.points.empty() ? 0 : 1; return n; }
 
     // The live mode: the hold effects come from the keys, the mouse and a MIDI controller (0, 1, 2); tap tempo
     void setHolds (int from, unsigned bits) { holdsFrom[juce::jlimit (0, 2, from)] = bits; live.holds = holdsFrom[0] | holdsFrom[1] | holdsFrom[2]; }
@@ -296,11 +392,24 @@ public:
     void fade() { live.fadeRequest = true; }
 
 private:
+    struct Step { VisualSettings look; bool moves; std::array<VisMacro, kVisMacros> macros; std::vector<VisRoute> routes; float evolve; };
     void finishMorph()
     {
+        remember();
         { const juce::ScopedLock sl (song.lock); const float q = song.visual.get (vpQuality); song.visual = live.morphB; song.visual.set (vpQuality, q); }
+        endMorph();
+    }
+    void endMorph()
+    {
         live.morphOn = false; live.morph = 0.0f; morphing = false;
-        if (onMorphDone) onMorphDone();
+    }
+    // "Change scene", or a route that steps through the scenes: the scene on the screen is not the one in the settings
+    bool scenesMove() const
+    {
+        const juce::ScopedLock sl (song.lock);
+        if (song.visualRig.mode != 0) return false;
+        for (auto& r : song.visualRig.routes) if (r.param == vpScene) return true;
+        return song.visual.choice (vpAuto) > 0;
     }
 
     Song& song;
@@ -317,6 +426,10 @@ private:
     double lastMs = 0.0;
     bool morphing = false;
     double morphBeats = 4.0;
+    int morphScene = -1;
+    VisualSettings morphLook = visPreset (27);
+    juce::String morphName = visPresetName (27);
+    std::vector<Step> steps;
     unsigned holdsFrom[3] {};
     std::vector<double> taps;
 };

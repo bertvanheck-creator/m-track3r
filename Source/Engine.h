@@ -7,8 +7,11 @@
 #include "Loudness.h"
 #include "HardwareMidi.h"
 #include "AnalogSynth.h"
+#include "DrumSynth.h"
 #include "Oversample.h"
 #include "FxCmd.h"
+#include "Decks.h"
+#include "VoiceEvents.h"
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <array>
 #include <atomic>
@@ -38,6 +41,23 @@ public:
     int getLiveQueued() const { return liveQueued.load(); }
     std::atomic<bool> liveMode { false };
     std::atomic<int> liveCur { 0 }, liveQueued { -1 }, liveQuant { 3 }; // quantise: 0 row, 1 beat, 2 bar, 3 end of the pattern
+
+    // Decks (0.3.267): while the song plays, deck B (Song::orderB) can take over from the order list (deck A), or back, at a bar line. Both decks have their own place in their own
+    // list. deckFade (to, bars): 0 = all A, 1 = all B; bars: how many bars of mix the way there takes (0 = jump at the next bar line; the fader dragged by hand does that).
+    // Only the engine that plays for the user does this (setLive); an export plays deck A.
+    void deckFade (float to, int bars);
+    float getDeckTarget() const { return deckTarget.load(); }
+    float getDeckNow() const { return deckShown.load(); }               // what plays: 0 = A .. 1 = B
+    int getDeckPos (int deck) const { return pubDeckPos[deck & 1].load(); }   // the slot of that deck's list that plays (or would play)
+    int getDeckRow (int deck) const { return pubDeckRow[deck & 1].load(); }   // and the row of its pattern
+    void cueDeck (int deck, int slot);                                  // the slot that deck goes on from: when its pattern ends, or when it comes in
+    int getDeckCue (int deck) const { return deckCue[(size_t) (deck & 1)].load(); }
+    void forgetCues() { deckCue[0] = deckCue[1] = -1; }
+    void playDeck (int deck);                                           // from the performance grid: to that deck (from a pad: at the quantise point; stopped: start there)
+    void swapDecks();                                                   // the two arrangements change places, what you hear goes on
+    void prepareDecks();                                                // message thread, many times a second: makes the mixes the next bar line can need
+    bool decksLive() const { return liveEngine && ! song.orderB.empty(); }
+    int testDeckMisses() const { return deckMisses; }                   // (tests) bar lines that found no mix ready
 
     // Session mode (0.3.82): every track plays a clip of its own (the notes of one track in a pattern), launched on its own and looping on its own
     // length, as in the session view. A launch waits for the quantise point (Song::sessionQuant); the first launch starts the transport.
@@ -107,14 +127,28 @@ public:
     // Live (keyboard) notes are polyphonic: every key gets its own voice / MIDI note, released by (track, note).
     void previewNote (int track, int inst, int note, float vol = 1.0f);
     void previewOff (int track, int note);
+    void previewPad (int track, int inst, int pad, float vol = 1.0f);   // the drum synth (0.3.271): one pad as it is built, whatever the notes of the kit play
     void previewAllOff();
     // Live expression of a sounding keyboard note (MPE: per-note pitch bend, pressure, slide; or the pitch wheel): pitch in semitones, filter offset in
     // octaves (synth instruments), volume factor. Plug-in instruments get the raw MIDI instead (previewMidi / previewMidiAll).
     void previewExpression (int track, int note, double bendSemis, float filterOct, float ampMul);
+    // The pressure of a held computer key (0.3.269, KeyPressure.h): filter offset and volume factor, reached in some 10 ms, for the built-in instruments; plug-ins and hardware get `pressure`
+    // (0 .. 1) as aftertouch: out 1 = of the channel (the key that is pushed deepest), 2 = of the note itself, 0 = nothing.
+    void previewPressure (int track, int note, float filterOct, float ampMul, float pressure, int out);
     int previewBendRange (int track, int note);
     bool previewMpeOff (int track, int note);   // the synth that plays this held keyboard note has MPE switched off
     void previewMidi (int track, int note, const juce::MidiMessage&);   // to the plug-in playing that live note
     void previewMidiAll (const juce::MidiMessage&);                      // to every plug-in with a live note (master channel messages)
+    // The live voice (0.3.267, VoicePlay.inc): the tracker on the audio input sends what it heard, the next block plays it, and says where the song was. Nobody waits.
+    bool voiceSend (const VoiceCmd& c) { return voiceIn.push (c); }      // the audio thread (one at a time)
+    bool voiceHeard (VoiceMark& m) { return voiceOut.pop (m); }          // the message thread
+    std::atomic<int> voiceLate { 0 };                                    // samples between what the sound card plays and what it hears back
+    // Tests: the note that sounds on a track: its level (0 .. 64) and how far its pitch has moved from its key (semitones, without vibrato and arpeggio)
+    struct TestNote { bool on = false; int note = 0; double vol = 0.0, shift = 0.0, pan = 0.0; };
+    TestNote testNote (int t) { if (auto* v = trackVoice (t)) return { true, v->note, (double) v->vcur, 12.0 * std::log2 (v->pitchMul), (double) v->pan }; return {}; }
+    float testVoiceBend() const { return voiceBend; }
+    struct TestPress { bool on = false; float amp = 1.0f, filt = 0.0f, vol = 0.0f; };   // (0.3.269) where the pressure of a live note is going
+    TestPress testPressure (int track, int note) const { for (auto& v : voices) if (v.active && v.preview && v.gate && v.track == track && v.note == note) return { true, v.mpeAmpTo, v.mpeFiltTo, v.vol }; return {}; }
     // 0.3.266: the modulation wheel (0..1) of the notes that are played live, and any controller / channel pressure (status 0xB0 / 0xD0) for the plug-in or the hardware instrument
     // that plays on the track and for the ones that sound live
     void setLiveWheel (float v) { liveWheel = juce::jlimit (0.0f, 1.0f, v); }
@@ -200,6 +234,7 @@ public:
         float wtPos = -1.0f;                               // newest voice: the place in the wavetable (-1: no wavetable)
         float vw[3] { -1.0f, -1.0f, -1.0f };                // newest voice of the vowel engine: where the vowel stands now (front / back, open, rounding; -1: no vowel)
         float layer[Instrument::kLayers] {};               // Layers: the loudest voice of every layer
+        float pad[12] {};                                  // the drum synth (0.3.271): how loud every pad sounds now
     };
     std::atomic<int> synthWatch { -1 };
     std::atomic<int> watchLayer { -1 };   // a layered synth: the layer the pictures show (-1: all)
@@ -292,6 +327,7 @@ public:
     float limiterReduction() const { return outLim.reduction.load (std::memory_order_relaxed); }   // dB the output limiter takes off now
     void setLive (bool b)                 // this engine plays for the user now (it does not render a file): long calculations go to another thread
     {
+        liveEngine = b;
         for (auto& t : fxProc) for (auto& p : t) p.setLive (b);
         for (auto& p : masterProc) p.setLive (b);
         for (auto& r : rackProc) for (auto& p : r) p.setLive (b);
@@ -368,7 +404,10 @@ private:
     float mmKey[16] {};   // 0.3.258: per row of the matrix that moves a setting by its key: what the row adds now (source x amount; read by renderVoice)
     bool mmKeyRnd = false;   // (the analog engine: the random value of the note is drawn)
     float o1Prev = 0.0f, o2Prev = 0.0f;   // FM between the oscillators (0.3.126): the last output of oscillator 1 and 2
+    bool cutSoft = false;                    // the cut that waits is a key off (Kxx): the note ends with its release
+    double svPh = 0.0, svT = 0.0;            // the vibrato of the sampler (0.3.267): its phase, the seconds since the note began
     float wheel = 0.0f; double whPh = 0.0;   // the modulation wheel (0.3.266): its smoothed value, the phase of its vibrato
+    bool mpeGlide = false; float mpeFiltTo = 0.0f, mpeAmpTo = 1.0f;   // (0.3.269: the pressure of a Hall-effect key moves the two below smoothly)
     double mpeBend = 1.0; float mpeFilt = 0.0f, mpeAmp = 1.0f;   // live expression (MPE controller, pitch wheel): pitch factor, filter offset in octaves, volume factor
         // synth state
         double uph[16] {}, ph2 = 0.0, phSub = 0.0, lfoPh = 0.0;
@@ -430,6 +469,7 @@ private:
         ovs::Half dec[2][2];                     // oversampling: the filters that bring the voice back down ([4x -> 2x, 2x -> 1x][left, right])
         int osTail = 0;                          // ... and, after the voice has ended, the samples its filters still need to run out
         int nzLeft = 0; float nzHeld = 0.0f;     // ... noise keeps the colour it has without oversampling: a new value once per ordinary sample
+        int drPad = -1; float drSemis = 0.0f; drum::Hit dr;   // the drum synth (0.3.271): the pad this voice plays (-1: not a drum), its pitch, the hit
         bool relFast = false;                    // the release was asked to be quick (a new note on the track, a cut): a short linear fade instead of the instrument's release
         // Layers (0.3.128): a note of a Layers instrument starts one voice per layer that is on. Each plays the remembered sound of its engine tab (lyIdx = the layer, -1 = an ordinary voice),
         // the voices of one note share `id` and `grp` (the id of the first one); the first is the leader (the lane commands find it), the others are followers (fol) that get the same commands.
@@ -458,6 +498,7 @@ private:
     double fxTickSec = 0.0;    // F: seconds per tick (0: the song's)
     // FastTracker-style effects
     fxc::ChanMem mem[kMaxTracks];
+    float lanePan[kMaxTracks] {};         // Song::trackerFx: where the last pan command put a track (by its first note column)
     bool ledOn[kMaxTracks] {};                       // E0x: the lane's 3.3 kHz low-pass
     double ledZ[kMaxTracks][2][2] {};
     float gvol = 1.0f, gvRowFrom = 1.0f, gvRowTo = 1.0f;   // G / H: global volume now, and its ramp over the row that is sounding
@@ -475,6 +516,7 @@ private:
     bool startPorta (int track, int note);
     void applyCmd (Voice&, const NoteCmd&, int tickLen, bool fresh);
     void setVoicePan (Voice&, float pan);
+    int fxWaveStep (const Voice&) const;
     void vibStep (Voice&);
     void tremStep (Voice&);
     void portaTick (Voice&);
@@ -493,6 +535,33 @@ private:
     int patternAt() const;
     bool passesTrigger (const Cell&, int track);
     void advanceRow();
+    void advanceSong (const std::vector<int>& ord, int& pos, bool deckA);
+    bool quantHit (int q, bool wrapped) const   // is the row that comes now a place where a queued pattern or deck may take over? (q: 0 row, 1 beat, 2 bar, 3 end of the pattern)
+    { return q == 0 || (q == 1 && row % juce::jmax (1, song.lpb) == 0) || (q == 2 && song.isBarRow (row)) || (q >= 3 && wrapped); }
+    // --- decks
+    static constexpr int kDeckPat = 0x7fff0000;   // the number of "the mix that plays" where a pattern number is kept
+    bool liveEngine = false;
+    std::atomic<float> deckTarget { 0.0f }, deckShown { 0.0f };
+    std::atomic<int> deckGlide { 0 }, liveToDeck { -1 };
+    std::array<std::atomic<int>, 2> deckCue { { { -1 }, { -1 } } };
+    std::atomic<int> pubDeckPos[2] { { 0 }, { 0 } }, pubDeckRow[2] { { 0 }, { 0 } };
+    DeckMix deckMix[4];                 // the one that plays (deckCur: nobody writes it while it does, but for an edit under the lock) and the ones the next bar line may need
+    int deckCur = -1, deckPosB = 0, deckHome = 0, deckMisses = 0, deckAge = 0;
+    float deckX = 0.0f, deckWant = 0.0f;
+    bool deckAdv = false, deckLate = false;   // deckAdv: the next row still has to be worked out; deckLate: a mix was not ready at the bar line, the next rows look again
+    const Pattern& patRef (int pi) const { return pi == kDeckPat ? deckMix[deckCur < 0 ? 0 : deckCur].pat : song.patterns[(size_t) pi]; }
+    bool mixing() const { return deckX > 0.0f && deckX < 1.0f; }
+    float deckNext (float x) const;     // where the fader stands after the next bar line
+    int deckNextPos (int deck) const;   // where a deck stands after the pattern that plays
+    int deckPattern (int deck, int pos) const
+    {
+        const auto& o = deck == 0 ? song.order : song.orderB;
+        return o.empty() ? 0 : juce::jlimit (0, (int) song.patterns.size() - 1, o[(size_t) (pos % (int) o.size())]);
+    }
+    void advanceDecks();
+    void deckChanged (int oldPat);
+    void chaseDecks (bool resync);
+    void deckReset();
     void startVoice (int track, int inst, int note, float vol, char fx, int fxVal, bool preview = false)
     { startVoiceEx (track, inst, note, vol, fx, fxVal, preview, 0, 0, false); }
     // delaySamples: start that much later; cutSamples > 0: let go of the note that long after it starts; keep: do not release what the track plays now
@@ -513,6 +582,9 @@ private:
     int osNow = 1;                                              // the oversampling of the voice that is rendering (1 everywhere else)
     float osBuf[2][kOsBlock * 4] {};
     void renderAnalog (Voice&, const Instrument&, float* l, float* r, int n);   // engine 4 (AnalogEngine.inc)
+    void renderDrum (Voice&, const Instrument&, float* l, float* r, int n);     // engine 8, the drum synth (DrumEngine.inc)
+    bool drumRings (const Voice&) const;   // a hit of the drum synth that a note off or a new note on its track does not stop
+    int auditionPad = -1;                  // (previewPad: the pad the next preview voice plays)
     // The instrument whose settings a voice plays: its own, or (a Layers voice) the remembered sound of the engine tab of its layer.
     const Instrument& soundOf (const Voice& v) const;
     template <class F> void forGroup (Voice& v, F&& f)   // v and the other voices of its Layers note
@@ -540,7 +612,7 @@ private:
 
     // ext.Hardware
     HardwareMidi* hw = nullptr;
-    struct HwHeld { int track = -1, inst = -1, note = 0, sent = 0, chan = 1; };   // sent: the MIDI note (transposed)
+    struct HwHeld { int track = -1, inst = -1, note = 0, sent = 0, chan = 1, press = 0, pressOut = 0; double pressAt = 0.0; };   // sent: the MIDI note (transposed); press: its aftertouch
     HwHeld hwNote[kMaxTracks];
     std::array<HwHeld, 32> hwPrev;
     struct HwInstState { int track = -1; int sentKey[16]; int lastVel = 100, lastKey = 60; double noteWall = -1.0e9; HwInstState() { for (auto& k : sentKey) k = -1; } };
@@ -682,6 +754,12 @@ private:
     int wheelSent[kMaxTracks] {};                         // what the plug-in / hardware of the track got last (CC 1)
     std::vector<std::array<int, 3>> pedalsDown;           // plug-ins (instrument, channel, controller) that were told a pedal is down: they hear it when it comes up
     void sendWheels();
+    // The recorded pressure of a song that says so (Song::pressOut), for the plug-ins and the hardware: what every note column was told last
+    struct PressTold { int inst = -1, note = 0, chan = 1, val = 0, out = 0; };
+    PressTold pressTold[kMaxTracks]; bool pressSent = false;
+    void sendPressures();
+    void sendPressure (int inst, int chan, int note, int val, int out);
+    template <typename Held> void pressLive (Held& notes, typename Held::value_type& n, int val, int out, int key);
     unsigned char effMpeOn[kMaxTracks] {};   // which of them have a lane (bit 0 bend, 1 pressure, 2 slide)
     float effVol[kMaxTracks] {}, effPan[kMaxTracks] {}, lastGL[kMaxTracks] {}, lastGR[kMaxTracks] {};
     float lastRouteGain[kMaxTracks] {};   // the fader of a routed track at the end of the last chunk (it is ramped like the others); -1 = none yet
@@ -706,8 +784,13 @@ private:
     std::vector<juce::MidiBuffer> instMidi = std::vector<juce::MidiBuffer> (kMaxInstruments);
     int instTrack[kMaxInstruments] {};
     PluginNote pluginNote[kMaxTracks];
-    struct PreviewNote { int track = -1, inst = -1, note = 0, chan = 1; };
+    struct PreviewNote { int track = -1, inst = -1, note = 0, chan = 1, press = 0, pressOut = 0; };
     std::array<PreviewNote, 64> previewNotes;
+    VoiceQueue<VoiceCmd, 256> voiceIn; VoiceQueue<VoiceMark, 1024> voiceOut;   // the live voice (VoicePlay.inc): the note that sounds now, and where its pitch goes
+    int voiceTrack = -1, voiceLast = 0, voiceNote = 0, voiceInst = -1, voiceId = 0, voiceLeft = 0, voiceWheel = 8192, voiceDrum[3] = { -1, -1, -1 };
+    float voiceBend = 0.0f, voiceTo = 0.0f, voiceAmp = 1.0f, voiceAmpTo = 1.0f;
+    juce::int64 voiceClock = 0;
+    void playVoice(); void moveVoice (int n); void bendVoice(); void wheelForVoice(); void endVoice();
     bool mpeSent[kMaxInstruments] {};   // this plug-in was told about the MPE zone
     static constexpr int kPluginChans = 128;   // most channels a plug-in may have (after its extra outputs are switched off)
     juce::AudioBuffer<float> pluginBuf { kPluginChans, 2048 };

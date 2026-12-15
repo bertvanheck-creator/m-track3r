@@ -44,7 +44,7 @@ struct VisPrograms
     }
     bool basics()
     {
-        if (mixer == nullptr) mixer = compile (vis::kMixShader);
+        if (mixer == nullptr) mixer = compile (vis::mixShader());
         if (finish == nullptr) finish = compile (vis::kFinishShader);
         if (copy == nullptr) copy = compile (vis::kCopyShader);
         if (bloomDown == nullptr) bloomDown = compile (vis::kBloomDownShader);
@@ -170,11 +170,19 @@ public:
         // 1: the layers
         const int first = s.choice (vpScene), second = s.choice (vpLayer2) - 1;
         const bool two = second >= 0 && s.get (vpMix) > 0.001f;
-        bool ok = drawScene (first, f, layerA, sims[0], 0);
-        if (two) ok = drawScene (second, f, layerB, sims[1], 1) && ok;
+        // an evolving scene that moves to another layer (at the end of a morph) takes what it has grown with it
         const int third = s.choice (vpLayer3) - 1;
         const bool three = third >= 0 && s.get (vpMix3) > 0.001f;
-        if (three) ok = drawScene (third, f, layerC, sims[2], 2) && ok;
+        const std::array<int, 3> wanted { first, two ? second : -1, three ? third : -1 };
+        for (size_t k = 0; k < 3; ++k)
+        {
+            if (wanted[k] < 0 || sims[simAt[k]].scene == wanted[k]) continue;
+            for (size_t j = 0; j < 3; ++j)
+                if (j != k && sims[simAt[j]].scene == wanted[k] && wanted[j] != wanted[k]) { std::swap (simAt[k], simAt[j]); break; }
+        }
+        bool ok = drawScene (first, f, layerA, sims[simAt[0]], 0);
+        if (two) ok = drawScene (second, f, layerB, sims[simAt[1]], 1) && ok;
+        if (three) ok = drawScene (third, f, layerC, sims[simAt[2]], 2) && ok;
         if (! ok) { restore (target, outW, outH); return false; }
 
         // 2: mixed, over the trails of the frame before
@@ -189,6 +197,8 @@ public:
         bindTexture (3, from.getTextureID()); progs->mixer->setUniform ("uPrev", 3);
         bindTexture (4, three ? layerC.getTextureID() : layerA.getTextureID()); progs->mixer->setUniform ("uC", 4);
         progs->mixer->setUniform ("uHasC", three ? 1.0f : 0.0f);
+        progs->mixer->setUniform ("uClock", f.clock);
+        progs->mixer->setUniform ("uBeat", f.beat);
         progs->mixer->setUniform ("uMix3", s.get (vpMix3));
         progs->mixer->setUniform ("uBlend3", (float) s.choice (vpBlend3));
         progs->mixer->setUniform ("uMask", (float) s.choice (vpMask2));
@@ -412,7 +422,8 @@ private:
         p->setUniform ("uHue", f.hue);
         p->setUniform ("uDrift", f.driftX, f.driftY);
         p->setUniform ("uMirror", s.get (vpMirrorX), s.get (vpMirrorY));
-        const auto& pal = vis::palette (s.choice (vpPalette));
+        const int own = layer == 0 ? 0 : s.choice (layer == 1 ? vpPalette2 : vpPalette3);
+        const auto& pal = vis::palette (own > 0 ? own - 1 : s.choice (vpPalette));
         p->setUniform ("uPalA", pal.a[0], pal.a[1], pal.a[2]);
         p->setUniform ("uPalB", pal.b[0], pal.b[1], pal.b[2]);
         p->setUniform ("uPalC", pal.c[0], pal.c[1], pal.c[2]);
@@ -582,6 +593,7 @@ private:
     juce::OpenGLContext* context = nullptr;
     VisPrograms* progs = nullptr;
     Sim sims[3];
+    std::array<size_t, 3> simAt { 0, 1, 2 };   // which of them belongs to which layer
     VisPostBuffers post;
     int streakAt = 2;
     juce::OpenGLFrameBuffer layerA, layerB, layerC, echo[2], finished, work[2], held[2];

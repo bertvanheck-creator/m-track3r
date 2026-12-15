@@ -671,13 +671,14 @@ void Song::initEmpty()
     ticks = 6;
     sigNum = sigDen = 4;
     hqSound = false;
+    trackerFx = 0; pressOut = 0;
     numTracks = 16;
     masterVol = 0.8f;
     visual.reset();
     visualRig.reset();
     instruments.clear();
     patterns.clear();
-    order.clear();
+    order.clear(); orderB.clear();
     resetTrackNames();
     for (auto& f : masterFx) f = EffectSlot {};
     resetRacks();
@@ -771,7 +772,7 @@ void Song::initDemo()
     p.lanes.push_back (sweep);
     patterns.clear();
     patterns.push_back (std::move (p));
-    order.clear();
+    order.clear(); orderB.clear();
     order.push_back (0);
 }
 
@@ -805,6 +806,8 @@ juce::var Song::metaToVar() const
     root->setProperty ("ticks", ticks);
     if (sigNum != 4 || sigDen != 4) { juce::Array<juce::var> m; m.add (sigNum); m.add (sigDen); root->setProperty ("meter", m); }
     if (hqSound) root->setProperty ("hq", 1);
+    if (trackerFx != 0) root->setProperty ("tfx", trackerFx);
+    if (pressOut != 0) root->setProperty ("pressOut", pressOut);
     root->setProperty ("numTracks", numTracks);
     root->setProperty ("master", masterVol);
     if (! visual.isDefault()) root->setProperty ("visual", visual.toVar());
@@ -886,6 +889,15 @@ juce::var Song::metaToVar() const
     juce::Array<juce::var> ord;
     for (int o : order) ord.add (o);
     root->setProperty ("order", ord);
+    if (! orderB.empty())   // (0.3.267) deck B
+    {
+        juce::Array<juce::var> ob;
+        for (int o : orderB) ob.add (o);
+        root->setProperty ("orderB", ob);
+        root->setProperty ("xfadeBars", xfadeBars);
+        if (deckSeed != 7) root->setProperty ("deckSeed", deckSeed);
+        if (deckInTime) root->setProperty ("deckInTime", 1);
+    }
     if (! scenes.empty())
     {
         juce::Array<juce::var> sa;
@@ -1198,6 +1210,13 @@ juce::var Song::instrumentToVar (const Instrument& i, bool withPcm, bool embedFi
             af ("vwli", i.vwLip, def.vwLip); af ("vwja", i.vwJaw, def.vwJaw); af ("vwti", i.vwTip, def.vwTip); af ("vwts", i.vwTeeth, def.vwTeeth);   // the mouth (0.3.254)
             af ("vwpa", i.vwPalate, def.vwPalate); af ("vwna", i.vwNasal, def.vwNasal); af ("vwtr", i.vwThroat, def.vwThroat);
             af ("vwvi", i.vwVib, def.vwVib); af ("vwvr", i.vwVibRate, def.vwVibRate);
+            if (i.engine == 8)   // the drum synth (0.3.271): its twelve pads (each only with what differs from a plain pad) and how the notes pick them
+            {
+                juce::Array<juce::var> dk;
+                for (const auto& pd : i.dPads) dk.add (drum::toVar (pd));
+                o->setProperty ("dk", dk);
+                ai ("dkm", i.dkMode, def.dkMode); ai ("dkp", i.dkPad, def.dkPad);
+            }
             for (int k = 0; k < Instrument::kLayers; ++k)   // the layers (0.3.124), again only when they differ
             {
                 const juce::String ks (k);
@@ -1284,6 +1303,8 @@ juce::var Song::instrumentToVar (const Instrument& i, bool withPcm, bool embedFi
             if (i.smpVelVol != 1.0f) o->setProperty ("svv", (double) i.smpVelVol);
             if (i.smpMono != 0) o->setProperty ("smo", 1);
             if (i.chokeGroup != 0) o->setProperty ("chk", i.chokeGroup);
+            if (i.smpPanOn != 0) o->setProperty ("span", (double) i.smpPan);
+            if (i.smpVibDepth > 0.0f) { o->setProperty ("svd", (double) i.smpVibDepth); o->setProperty ("svr", (double) i.smpVibRate); if (i.smpVibRise > 0.0f) o->setProperty ("svi", (double) i.smpVibRise); }
             if (i.sliceRunOn != 0) o->setProperty ("sro", 1);
             if (i.sliceFade > 0.0f) o->setProperty ("sfd", i.sliceFade);
         }
@@ -1554,7 +1575,7 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                 in.octave = (int) o["oct"]; in.wave2 = (Instrument::Wave) (int) o["w2"]; in.uniVoices = juce::jlimit (1, 16, (int) o["uv"]);
                 in.filtType = (Instrument::FilterType) (int) o["ft"]; in.lfoShape = (int) o["lsh"]; in.lfoTarget = (Instrument::LfoTarget) juce::jlimit (0, (int) Instrument::LfoMixB, (int) o["lt"]);
                 auto n = [&] (const char* k, int& dst, int lo, int hi) { if (o.hasProperty (k)) dst = juce::jlimit (lo, hi, (int) o[k]); };
-                if (o.hasProperty ("eng")) { const int e = (int) o["eng"]; in.engine = e == 6 ? 0 : e == 7 ? 7 : juce::jlimit (0, 5, e); }   // (7: the vowel engine, 0.3.247)   // (6: the physical engine of 0.3.176-0.3.179, removed in 0.3.180: such an instrument plays the Classic engine)
+                if (o.hasProperty ("eng")) { const int e = (int) o["eng"]; in.engine = e == 6 ? 0 : e == 7 || e == 8 ? e : juce::jlimit (0, 5, e); }   // (7: the vowel engine, 0.3.247)   // (6: the physical engine of 0.3.176-0.3.179, removed in 0.3.180: such an instrument plays the Classic engine)
                 n ("wtt", in.wtTable, 0, 63); n ("wtw", in.wtWarpMode, 0, 13); n ("grs", in.grSource, 0, 63); n ("grsh", in.grShape, 0, 4);
                 n ("l2s", in.lfo2Shape, 0, 6); n ("l2t", in.lfo2Target, 0, 10);
                 f ("wtp", in.wtPos); f ("wte", in.wtEnv); f ("wtet", in.wtEnvTime); f ("wtwa", in.wtWarp);
@@ -1593,6 +1614,9 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                     f ("vwx", in.vwX); f ("vwy", in.vwY); f ("vwr", in.vwRound); f ("vwxb", in.vwXB); f ("vwyb", in.vwYB); f ("vwrb", in.vwRoundB); f ("vwm", in.vwMorph);
                     n ("vwmo", in.vwMotion, 0, 3); f ("vwra", in.vwRate); f ("vwsh", in.vwShift); f ("vwre", in.vwReso); f ("vwbr", in.vwBreath); f ("vwte", in.vwTension);
                     n ("vwso", in.vwSource, 0, 3); f ("vwvi", in.vwVib); f ("vwvr", in.vwVibRate);
+                    if (auto* dk = o["dk"].getArray())   // the drum synth (0.3.271)
+                        for (int k = 0; k < juce::jmin ((int) in.dPads.size(), dk->size()); ++k) in.dPads[(size_t) k] = drum::fromVar ((*dk)[k]);
+                    n ("dkm", in.dkMode, 0, 1); n ("dkp", in.dkPad, 0, 11);
                     f ("vwli", in.vwLip); f ("vwja", in.vwJaw); f ("vwti", in.vwTip); f ("vwts", in.vwTeeth); f ("vwpa", in.vwPalate); f ("vwna", in.vwNasal); f ("vwtr", in.vwThroat);
                     for (float* u : { &in.vwLip, &in.vwJaw, &in.vwPalate, &in.vwThroat })
                         *u = std::isfinite (*u) ? juce::jlimit (-1.0f, 1.0f, *u) : 0.0f;
@@ -1653,7 +1677,7 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                 f ("fmba", in.fmB2A); f ("fmab", in.fmA2B); in.fmB2A = juce::jlimit (0.0f, 1.0f, in.fmB2A); in.fmA2B = juce::jlimit (0.0f, 1.0f, in.fmA2B);
                 if (auto* sa = o["stash"].getArray())   // the sounds of the other engine tabs (0.3.127); a snapshot of a snapshot is dropped
                     for (const auto& e : *sa)
-                        if (e.hasProperty ("d") && e.hasProperty ("e") && (int) e["e"] >= 0 && ((int) e["e"] <= 5 || (int) e["e"] == 7))   // (6: the removed physical engine's tab; 7: the vowel engine)
+                        if (e.hasProperty ("d") && e.hasProperty ("e") && (int) e["e"] >= 0 && ((int) e["e"] <= 5 || (int) e["e"] == 7 || (int) e["e"] == 8))   // (6: the removed physical engine's tab; 7: the vowel engine; 8: the drum synth)
                         {
                             const int eng = (int) e["e"];
                             auto snap = std::make_shared<Instrument> (instrumentFromVar (e["d"], false));
@@ -1665,7 +1689,7 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
                         if (e.hasProperty ("d") && e.hasProperty ("k") && (int) e["k"] >= 0 && (int) e["k"] < Instrument::kLayers)
                         {
                             auto snd = std::make_shared<Instrument> (instrumentFromVar (e["d"], false));
-                            if (snd->engine == 5) continue;   // (a layer is never a stack itself)
+                            if (snd->engine == 5 || snd->engine == 8) continue;   // (a layer is never a stack itself, nor a drum kit)
                             snd->type = Instrument::Synth;
                             in.lySnd[(size_t) (int) e["k"]] = snd;
                         }
@@ -1728,6 +1752,11 @@ Instrument Song::instrumentFromVar (const juce::var& o, bool convertLayers)
             in.smpVelVol = o.hasProperty ("svv") ? juce::jlimit (0.0f, 1.0f, (float) (double) o["svv"]) : 1.0f;
             in.smpMono = (int) o["smo"] != 0 ? 1 : 0;
             in.chokeGroup = juce::jlimit (0, 4, (int) o["chk"]);
+            in.smpPanOn = o.hasProperty ("span") ? 1 : 0;
+            in.smpPan = juce::jlimit (-1.0f, 1.0f, (float) (double) o["span"]);
+            in.smpVibDepth = juce::jlimit (0.0f, 200.0f, (float) (double) o["svd"]);
+            in.smpVibRate = o.hasProperty ("svr") ? juce::jlimit (0.05f, 50.0f, (float) (double) o["svr"]) : 5.0f;
+            in.smpVibRise = juce::jlimit (0.0f, 20.0f, (float) (double) o["svi"]);
             in.sliceRunOn = (int) o["sro"] != 0 ? 1 : 0;
             in.sliceFade = juce::jlimit (0.0f, 50.0f, (float) (double) o["sfd"]);
             if (auto* sa = o["slices"].getArray()) for (auto& x : *sa) if (in.slices.size() < 4096) in.slices.push_back (juce::jmax (0, (int) x));
@@ -1901,6 +1930,8 @@ void Song::applyMeta (const juce::var& v)
         const int d = (int) (*m)[1]; sigDen = d == 1 || d == 2 || d == 8 || d == 16 ? d : 4;
     }
     hqSound = (int) v["hq"] != 0;
+    trackerFx = juce::jlimit (0, 2, (int) v["tfx"]);
+    pressOut = juce::jlimit (0, 2, (int) v["pressOut"]);
     ticks = v.hasProperty ("ticks") ? juce::jlimit (1, 32, (int) v["ticks"]) : 6;
     masterVol = levelFromVar (v["master"], volumeDef().min, volumeDef().max, 0.8f);
     visual.fromVar (v["visual"]);
@@ -1994,10 +2025,16 @@ void Song::applyMeta (const juce::var& v)
             }
         }
 
-    order.clear();
+    order.clear(); orderB.clear();
     for (auto& o : *v["order"].getArray())
         order.push_back (juce::jlimit (0, (int) patterns.size() - 1, (int) o));
     if (order.empty()) order.push_back (0);
+    orderB.clear();
+    if (const auto* ob = v["orderB"].getArray())
+        for (const auto& o : *ob) if (orderB.size() < 4096) orderB.push_back (juce::jlimit (0, juce::jmax (0, (int) patterns.size() - 1), (int) o));
+    xfadeBars = v.hasProperty ("xfadeBars") ? juce::jlimit (0, 64, (int) v["xfadeBars"]) : 4;
+    deckSeed = v.hasProperty ("deckSeed") ? juce::jlimit (1, 9999, (int) v["deckSeed"]) : 7;
+    deckInTime = (int) v["deckInTime"] != 0;
     scenes.clear();
     sessionQuant = juce::jlimit (0, 5, v.hasProperty ("squant") ? (int) v["squant"] : 2);
     if (auto* sa = v["scenes"].getArray())

@@ -858,7 +858,7 @@ private:
                 for (auto& k : keep) *k.first = k.second;
                 dropForeignPluginSlots (song, keep);
             }
-            else for (auto& o : song.order) o = juce::jlimit (0, (int) song.patterns.size() - 1, o);
+            else for (auto* ord : { &song.order, &song.orderB }) for (auto& o : *ord) o = juce::jlimit (0, (int) song.patterns.size() - 1, o);
         }
         // what we now hold is what the network holds: do not echo it back (but keep local edits of other components pending)
         if (whole) snapshotKnown();

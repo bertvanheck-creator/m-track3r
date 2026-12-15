@@ -241,7 +241,7 @@ struct KnobLook : public juce::LookAndFeel_V4
 inline void drawWaveGlyph (juce::Graphics& g, int kind, juce::Rectangle<float> r, juce::Colour c, bool lfo)
 {
     // wave: 0 sine, 1 triangle, 2 saw, 3 square, 4 noise;  lfo: 0 sine, 1 triangle, 2 square, 3 random steps, 4 saw up, 5 saw down, 6 smooth random
-    const int k = lfo ? (kind == 0 ? 0 : kind == 1 ? 1 : kind == 2 ? 3 : kind == 3 ? 5 : kind == 4 ? 2 : kind == 5 ? 6 : 7) : kind;
+    const int k = lfo ? (kind == 0 ? 0 : kind == 1 ? 1 : kind == 2 ? 3 : kind == 3 ? 5 : kind == 4 ? 2 : kind == 5 ? 7 : 6) : kind;   // (the pictures of saw down and smooth random were the wrong way round)
     r = r.reduced (r.getWidth() * 0.2f, r.getHeight() * 0.26f);
     juce::Path p;
     const float x0 = r.getX(), x1 = r.getRight(), y0 = r.getY(), y1 = r.getBottom(), ym = r.getCentreY(), w = r.getWidth();
@@ -279,10 +279,10 @@ public:
     {
         const int n = (int) items.size();
         if (n == 0) return;
-        const float w = (float) getWidth(), h = (float) getHeight(), sc = h / (vertical ? (float) n * kSelH * 0.92f : kSelH);
+        const float w = (float) getWidth(), h = (float) getHeight(), sc = h / (stacked() ? (float) n * kSelH * 0.92f : kSelH);
         for (int i = 0; i < n; ++i)
         {
-            const auto cell = vertical ? juce::Rectangle<float> (0.0f, h * (float) i / (float) n, w, h / (float) n) : juce::Rectangle<float> (w * (float) i / (float) n, 0.0f, w / (float) n, h);
+            const auto cell = stacked() ? juce::Rectangle<float> (0.0f, h * (float) i / (float) n, w, h / (float) n) : juce::Rectangle<float> (w * (float) i / (float) n, 0.0f, w / (float) n, h);
             const bool on = i == idx;
             const auto c = cell.reduced (1.5f);
             if (on) g.setGradientFill (synfx::across (synfx::accent (st->hue), c.getX(), c.getRight() + 30.0f)); else g.setColour (st->selOff.withAlpha (hover == i ? 0.95f : 0.55f));
@@ -306,11 +306,12 @@ public:
     int numItems() const { return (int) items.size(); }
     void choose (int i) { if (i >= 0 && i < (int) items.size() && i != idx) { idx = i; repaint(); if (onChange) onChange (i); } }   // (what a click does)
 private:
+    bool stacked() const { return vertical && getHeight() * 2 >= getWidth(); }   // on a low, wide row (the cards of Orbit Desk) the choices stand next to each other: MIX / RING / SYNC was three unreadable lines there
     int at (juce::Point<int> p) const
     {
         const int n = (int) items.size();
         if (n == 0 || ! getLocalBounds().contains (p)) return -1;
-        return juce::jlimit (0, n - 1, vertical ? p.y * n / juce::jmax (1, getHeight()) : p.x * n / juce::jmax (1, getWidth()));
+        return juce::jlimit (0, n - 1, stacked() ? p.y * n / juce::jmax (1, getHeight()) : p.x * n / juce::jmax (1, getWidth()));
     }
     std::vector<juce::String> items;
     Glyph glyph; bool vertical;

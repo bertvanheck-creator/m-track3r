@@ -42,7 +42,7 @@ public:
         history.fill (0);
         for (int row = 1; row < 4; ++row) std::fill_n (out.audio.begin() + row * kVisTexW, kVisTexW, (juce::uint8) 128);
         bassSlow = pulse = sinceBeat = waveGain = time = spin = hueTurned = driftX = driftY = historyDue = autoBars = transition = clock = 0.0;
-        sceneStep = 0; lastScene = -1; heard = false;
+        sceneStep = 0; lastScene = -1; heard = false; centring = 0.0;
     }
     const VisFrame& frame() const { return out; }
     bool kicked() const { return heard; }   // the low end jumped in the last step
@@ -50,6 +50,18 @@ public:
     struct Motion { double time = 0, spin = 0, hue = 0, driftX = 0, driftY = 0; };
     Motion getMotion() const { return { time, spin, hueTurned, driftX, driftY }; }
     void setMotion (const Motion& m) { time = m.time; spin = m.spin; hueTurned = m.hue; driftX = m.driftX; driftY = m.driftY; }
+    // A look that does not slide or turn (or cycle its colours) by itself starts in the middle, upright and in its own colours, not where an earlier look
+    // left off (0.3.268)
+    void settle (const VisualSettings& s)
+    {
+        if (s.get (vpDriftX) == 0.0f) driftX = 0.0;
+        if (s.get (vpDriftY) == 0.0f) driftY = 0.0;
+        if (s.get (vpSpin) == 0.0f) spin = 0.0;
+        if (s.get (vpHueCycle) == 0.0f) hueTurned = 0.0;
+    }
+    // Glides back to the middle and upright; `turnedBy` (radians) is a fixed angle that was just taken off the look: it glides away too
+    void centre (double turnedBy = 0.0) { spin += turnedBy; centring = 1.6; }
+    bool isCentred() const { return std::abs (wrapped (spin, juce::MathConstants<double>::twoPi)) < 1.0e-3 && std::abs (wrapped (driftX, 2.0)) < 1.0e-3 && std::abs (wrapped (driftY, 2.0)) < 1.0e-3; }
     int shownScene() const { return out.settings.choice (vpScene); }
     void restartSceneChange() { autoBars = 0.0; sceneStep = 0; }
 
@@ -169,6 +181,13 @@ public:
         hueTurned = std::fmod (hueTurned + dt * s.get (vpHueCycle) * 0.25, 1.0);
         driftX = std::fmod (driftX + dt * s.get (vpDriftX) * 0.3, 2.0);
         driftY = std::fmod (driftY + dt * s.get (vpDriftY) * 0.3, 2.0);
+        if (centring > 0.0)
+        {
+            centring -= dt;
+            const double keep = centring <= 0.0 ? 0.0 : std::exp (-dt / 0.2);
+            spin = wrapped (spin, juce::MathConstants<double>::twoPi) * keep;
+            driftX = wrapped (driftX, 2.0) * keep; driftY = wrapped (driftY, 2.0) * keep;   // (the picture repeats every 2: the nearest middle)
+        }
         clock = std::fmod (clock + dt, 600.0);
         out.clock = (float) clock;
         out.time = (float) time;
@@ -193,12 +212,13 @@ public:
     static double bandHz (int b) { return 30.0 * std::pow (16000.0 / 30.0, (double) b / (double) kVisTexW); }
 
 private:
+    static double wrapped (double v, double period) { return v - period * std::round (v / period); }
     static juce::uint8 byteOf (float v) { return (juce::uint8) juce::jlimit (0, 255, juce::roundToInt (v * 255.0f)); }
 
     VisFrame out;
     std::array<float, kVisTexW> bands {};
     std::array<juce::uint8, (size_t) (kVisTexW * kVisHistRows)> history {};
-    double bassSlow = 0, pulse = 0, sinceBeat = 0, waveGain = 0, time = 0, spin = 0, hueTurned = 0, driftX = 0, driftY = 0, historyDue = 0, autoBars = 0, transition = 0, clock = 0;
+    double bassSlow = 0, pulse = 0, sinceBeat = 0, waveGain = 0, time = 0, spin = 0, hueTurned = 0, driftX = 0, driftY = 0, historyDue = 0, autoBars = 0, transition = 0, clock = 0, centring = 0;
     int sceneStep = 0, lastScene = -1;
     bool heard = false;
     juce::Random random { 7 };

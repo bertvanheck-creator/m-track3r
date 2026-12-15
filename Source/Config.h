@@ -321,6 +321,7 @@ struct Config
     bool metronome = false;    // click on every beat while playing (to the speakers only, never in an export)
     float metroVol = 0.5f;     // its volume, 0 - 1
     int recCount = 1;          // the count-in of a recording onto a track, in bars (0.3.266)
+    struct Voice { int mode = 0, range = 1, sens = 50, glide = 35, octave = 0, grid = 1; bool exact = true, tune = true, key = false, dynamics = false, velocity = true, withSong = true; } voice;   // the live voice (0.3.267)
     int outMode = 0;           // the last stage of songs with the new sound (0.3.264): 0 limiter, 1 soft clipping, 2 hard clipping
     bool topHidden = false;   // 0.3.264: the order / song / instruments panels above the view are folded away
     bool loopSong = false; // Play starts over at the first pattern after the last one instead of stopping
@@ -380,6 +381,9 @@ struct Config
     // MPE controllers (Configuration > MIDI): zone mode (0 off, 1 auto: follow the controller, 2 lower zone, 3 upper zone), the pitch bend range of a note and
     // of the master channel in semitones, and what pressure (0 none, 1 volume, 2 filter) and slide / CC 74 (0 none, 1 filter, 2 volume) do to a note.
     int mpeMode = 1, mpeBend = 48, mpeMaster = 2, mpePressure = 1, mpeSlide = 1;
+    // Key pressure of a Hall-effect computer keyboard (0.3.269, KeyPressure.h): 0 off, 1 after the strike, 2 the depth of the key; where it begins (mm) and its curve (1 = straight); what plug-ins and
+    // hardware get (0 nothing, 1 channel aftertouch, 2 polyphonic aftertouch); velocity from how fast the key went down
+    int keyPress = 0, keyPressOut = 1; float keyPressStart = 1.5f, keyPressCurve = 1.0f; bool keyStrike = false;
     // Beat generator: the user's own drum samples per kit (909, 808, acoustic, lofi, hard) and voice (kick, snare, hat, rim, open hat, clap);
     // an empty entry = the built-in synthesised drum.
     juce::String beatSamples[5][6];
@@ -499,6 +503,13 @@ struct Config
                     for (auto& kv : so->getProperties()) colours[sch.name.toString()][kv.name.toString()] = (juce::uint32) (juce::int64) kv.value;
         b ("metronome", metronome);
         if (v.hasProperty ("recCount")) recCount = juce::jlimit (0, 4, (int) v["recCount"]);
+        if (const auto& q = v["voice"]; q.isObject())
+        {
+            auto n = [&q] (const char* k, int& d, int lo, int hi) { if (q.hasProperty (k)) d = juce::jlimit (lo, hi, (int) q[k]); };
+            auto t = [&q] (const char* k, bool& d) { if (q.hasProperty (k)) d = (bool) q[k]; };
+            n ("mode", voice.mode, 0, 1); n ("range", voice.range, 0, 2); n ("sens", voice.sens, 0, 100); n ("glide", voice.glide, 0, 200); n ("octave", voice.octave, -3, 3); n ("grid", voice.grid, 0, 3);
+            t ("exact", voice.exact); t ("tune", voice.tune); t ("key", voice.key); t ("dynamics", voice.dynamics); t ("velocity", voice.velocity); t ("withSong", voice.withSong);
+        }
         if (v.hasProperty ("metroVol")) metroVol = juce::jlimit (0.0f, 1.0f, (float) (double) v["metroVol"]);
         if (v.hasProperty ("outMode")) outMode = juce::jlimit (0, 2, (int) v["outMode"]);
         if (v.hasProperty ("topFont")) topFont = juce::jlimit (0.7f, 2.0f, (float) (double) v["topFont"]);
@@ -536,6 +547,10 @@ struct Config
         if (v.hasProperty ("mpeMaster")) mpeMaster = juce::jlimit (1, 96, (int) v["mpeMaster"]);
         if (v.hasProperty ("mpePressure")) mpePressure = juce::jlimit (0, 2, (int) v["mpePressure"]);
         if (v.hasProperty ("mpeSlide")) mpeSlide = juce::jlimit (0, 2, (int) v["mpeSlide"]);
+        keyPress = juce::jlimit (0, 2, (int) v["keyPress"]); b ("keyStrike", keyStrike);
+        if (v.hasProperty ("keyPressOut")) keyPressOut = juce::jlimit (0, 2, (int) v["keyPressOut"]);
+        if (v.hasProperty ("keyPressStart")) keyPressStart = juce::jlimit (0.8f, 3.0f, (float) (double) v["keyPressStart"]);
+        if (v.hasProperty ("keyPressCurve")) keyPressCurve = juce::jlimit (0.4f, 2.5f, (float) (double) v["keyPressCurve"]);
         if (auto* bs = v["beatSamples"].getArray())
             for (int i = 0; i < juce::jmin (30, bs->size()); ++i) beatSamples[i / 6][i % 6] = (*bs)[i].toString();
         visMidi = v["visMidi"].toString();
@@ -565,6 +580,13 @@ struct Config
         o->setProperty ("conScroll", conScroll); o->setProperty ("topHidden", topHidden); o->setProperty ("softStep", softStep); o->setProperty ("sampleSort", sampleSort); o->setProperty ("browserSort", browserSort); o->setProperty ("browserMode", browserMode); o->setProperty ("exportKbps", exportKbps); o->setProperty ("instPanelW", instPanelW); o->setProperty ("scrollStep", scrollStep); o->setProperty ("uiScale", uiScale); o->setProperty ("synthZoom", synthZoom); o->setProperty ("topScale", topScale); o->setProperty ("topFont", topFont); o->setProperty ("rowScale", rowScale); o->setProperty ("patFont", patFont); o->setProperty ("rowColour", (juce::int64) rowColour); o->setProperty ("beatColour", (juce::int64) beatColour); o->setProperty ("exportDither", exportDither); o->setProperty ("smoothScroll", smoothScroll); o->setProperty ("loopSong", loopSong); o->setProperty ("dcFilter", dcFilter);
         o->setProperty ("chordColour", (juce::int64) chordColour); o->setProperty ("patternBg", patternBg);
         if (recCount != 1) o->setProperty ("recCount", recCount);
+        {   // (only what differs from the standard settings; nothing at all when the voice was never used)
+            auto* q = new juce::DynamicObject(); juce::var qv (q); const Voice d; const auto& w = voice;
+            auto n = [q] (const char* k, auto x, auto std) { if (x != std) q->setProperty (k, x); };
+            n ("mode", w.mode, d.mode); n ("range", w.range, d.range); n ("sens", w.sens, d.sens); n ("glide", w.glide, d.glide); n ("octave", w.octave, d.octave); n ("grid", w.grid, d.grid);
+            n ("exact", w.exact, d.exact); n ("tune", w.tune, d.tune); n ("key", w.key, d.key); n ("dynamics", w.dynamics, d.dynamics); n ("velocity", w.velocity, d.velocity); n ("withSong", w.withSong, d.withSong);
+            if (q->getProperties().size() > 0) o->setProperty ("voice", qv);
+        }
         o->setProperty ("metronome", metronome); o->setProperty ("metroVol", (double) metroVol); o->setProperty ("outMode", outMode);
         {
             auto* co = new juce::DynamicObject();
@@ -596,6 +618,11 @@ struct Config
         o->setProperty ("midi", m);
         o->setProperty ("mpeMode", mpeMode); o->setProperty ("mpeBend", mpeBend); o->setProperty ("mpeMaster", mpeMaster);
         o->setProperty ("mpePressure", mpePressure); o->setProperty ("mpeSlide", mpeSlide);
+        if (keyPress != 0 || keyStrike || keyPressOut != 1 || std::abs (keyPressStart - 1.5f) > 0.001f || std::abs (keyPressCurve - 1.0f) > 0.001f)
+        {
+            o->setProperty ("keyPress", keyPress); o->setProperty ("keyStrike", keyStrike); o->setProperty ("keyPressOut", keyPressOut);
+            o->setProperty ("keyPressStart", keyPressStart); o->setProperty ("keyPressCurve", keyPressCurve);
+        }
         juce::Array<juce::var> bs;
         for (auto& kit : beatSamples) for (auto& s : kit) bs.add (s);
         o->setProperty ("beatSamples", bs);

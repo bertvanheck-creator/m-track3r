@@ -102,7 +102,6 @@ inline VisualRig readRig (Song& song) { const juce::ScopedLock sl (song.lock); r
 inline void editRig (Song& song, const std::function<void (VisualRig&)>& fn) { const juce::ScopedLock sl (song.lock); fn (song.visualRig); }
 inline void preset (Song& song, int i) { apply (song, visPreset ((i % kNumVisPresets + kNumVisPresets) % kNumVisPresets, read (song))); }
 inline void random (Song& song) { auto& r = juce::Random::getSystemRandom(); apply (song, visRandom (r, read (song))); }
-inline void reset (Song& song) { preset (song, 0); }
 inline void randomFilters (Song& song) { auto& r = juce::Random::getSystemRandom(); apply (song, visRandomFilters (r, read (song))); }
 inline juce::String filterNames (const VisualSettings& s)
 {
@@ -127,6 +126,7 @@ inline void fadeTo (VisualDirector& d, VisualSettings look, int type = 1, double
     const auto old = read (song);
     look.set (vpQuality, old.get (vpQuality));
     if (look == old) return;
+    d.remember();
     d.startTransition (old, type, beats);
     apply (song, look);
 }
@@ -157,7 +157,7 @@ inline void addRoute (Song& song, int src, int param)
 
 //==============================================================================
 // Small pills to choose one of a few things (the transitions, lengths, formats)
-class VisChips : public juce::Component
+class VisChips : public juce::Component, public juce::SettableTooltipClient
 {
 public:
     static constexpr int kRowH = 28;
@@ -337,6 +337,12 @@ public:
                     box->addSeparator();
                     for (int n = off; n < items.size() - 1; ++n) box->addItem (items[n], n + 1);
                 }
+                else if (i == vpBlend || i == vpBlend3)
+                    for (int n = 0; n < items.size(); ++n)
+                    {
+                        if (const auto* group = visBlendGroupAt (n)) box->addSectionHeading (group);
+                        box->addItem (items[n], n + 1);
+                    }
                 else box->addItemList (items, 1);
                 box->setTooltip (p.tip);
                 box->setWantsKeyboardFocus (false);
@@ -404,15 +410,20 @@ public:
         for (int i = 0; i < kNumVisParams; ++i)
         {
             if (! all && now.get (i) == shown.get (i)) continue;
-            if (auto* b = boxes[(size_t) i].get()) b->setSelectedId (now.choice (i) + 1, juce::dontSendNotification);
+            if (auto* b = boxes[(size_t) i].get())
+            {
+                b->setSelectedId (now.choice (i) + 1, juce::dontSendNotification);
+                if (i == vpBlend || i == vpBlend3)
+                    b->setTooltip (visui::choiceName (i, now.choice (i)) + ": " + visBlendTip (now.choice (i)) + (visBlendMorphs (now.choice (i)) ? ". The mix goes from the scene under it (0) to this layer (1)" : ""));
+            }
             if (auto* x = sliders[(size_t) i].get()) x->setValue (now.get (i), juce::dontSendNotification);
         }
         shown = now;
         // what does nothing at the moment is greyed
         const bool layered = now.choice (vpLayer2) > 0;
-        for (int i : { (int) vpMix, (int) vpBlend, (int) vpMask2 }) { labels[(size_t) i].setEnabled (layered); control (i)->setEnabled (layered); }
+        for (int i : { (int) vpMix, (int) vpBlend, (int) vpMask2, (int) vpPalette2 }) { labels[(size_t) i].setEnabled (layered); control (i)->setEnabled (layered); }
         const bool third = now.choice (vpLayer3) > 0;
-        for (int i : { (int) vpMix3, (int) vpBlend3, (int) vpMask3 }) { labels[(size_t) i].setEnabled (third); control (i)->setEnabled (third); }
+        for (int i : { (int) vpMix3, (int) vpBlend3, (int) vpMask3, (int) vpPalette3 }) { labels[(size_t) i].setEnabled (third); control (i)->setEnabled (third); }
         for (int layer = 0; layer < 3; ++layer)
         {
             const int scene = visLayerScene (now, layer);
@@ -627,12 +638,13 @@ protected:
 
 //==============================================================================
 // The blocks of the rack: the picture from its sources to the screen, as the synth rack shows a sound
-struct VisBlock { const char* title; const char* group; std::vector<int> params; int kind; };   // kind: 0 settings, 1 text, 2 colour (swatches), 3 scene
+struct VisBlock { const char* title; const char* group; std::vector<int> params; int kind; };   // kind: 0 settings, 1 text, 2 colour (swatches), 3 scene, 4 morph
 inline const std::vector<VisBlock>& visBlocks()
 {
     static const std::vector<VisBlock> b {
         { "Scene A", "Sources", { vpScene, vpKnobA1, vpKnobA2, vpKnobA3, vpKnobA4, vpAuto, vpCamStyle, vpCamMirror }, 3 },
-        { "Scenes B + C", "Sources", { vpLayer2, vpKnobB1, vpKnobB2, vpKnobB3, vpKnobB4, vpMix, vpBlend, vpMask2, vpLayer3, vpKnobC1, vpKnobC2, vpKnobC3, vpKnobC4, vpMix3, vpBlend3, vpMask3 }, 3 },
+        { "Scenes B + C", "Sources", { vpLayer2, vpKnobB1, vpKnobB2, vpKnobB3, vpKnobB4, vpMix, vpBlend, vpMask2, vpPalette2, vpLayer3, vpKnobC1, vpKnobC2, vpKnobC3, vpKnobC4, vpMix3, vpBlend3, vpMask3, vpPalette3 }, 3 },
+        { "Morph", "Sources", {}, 4 },
         { "Text", "Sources", {}, 1 },
         { "Shape", "Shape & motion", { vpDetail, vpWarp, vpMirrorX, vpMirrorY, vpKaleido, vpTile, vpPixel, vpTwist, vpFisheye }, 0 },
         { "Motion", "Shape & motion", { vpSpeed, vpZoom, vpRotate, vpSpin, vpDriftX, vpDriftY }, 0 },
@@ -648,14 +660,15 @@ inline const std::vector<VisBlock>& visBlocks()
     };
     return b;
 }
+enum VisBlockId { vbSceneA = 0, vbScenesBC, vbMorph, vbText, vbShape, vbMotion, vbColour, vbEcho, vbLight, vbAtmosphere, vbFinish, vbFilter1, vbFilter2, vbFilter3, vbSound };   // (their places in visBlocks)
 inline bool visBlockActive (int b, const VisualSettings& s, const VisualRig& rig)
 {
     switch (b)
     {
-        case 1: return s.choice (vpLayer2) > 0 || s.choice (vpLayer3) > 0;
-        case 2: return rig.text.on;
-        case 8: return s.get (vpMist) > 0.0f || s.get (vpDust) > 0.0f || s.get (vpFocus) > 0.0f;
-        case 10: case 11: case 12: return s.choice (vpFx1 + (b - 10) * 3) > 0;
+        case vbScenesBC: return s.choice (vpLayer2) > 0 || s.choice (vpLayer3) > 0;
+        case vbText: return rig.text.on;
+        case vbAtmosphere: return s.get (vpMist) > 0.0f || s.get (vpDust) > 0.0f || s.get (vpFocus) > 0.0f;
+        case vbFilter1: case vbFilter2: case vbFilter3: return s.choice (vpFx1 + (b - vbFilter1) * 3) > 0;
         default: return true;
     }
 }
@@ -664,19 +677,20 @@ inline juce::String visBlockSummary (int b, const VisualSettings& s, const Visua
     using namespace visui;
     switch (b)
     {
-        case 0: return choiceName (vpScene, s.choice (vpScene)) + (s.choice (vpAuto) > 0 ? visDot() + choiceName (vpAuto, s.choice (vpAuto)).toLowerCase() : juce::String());
-        case 1:
+        case vbSceneA: return choiceName (vpScene, s.choice (vpScene)) + (s.choice (vpAuto) > 0 ? visDot() + choiceName (vpAuto, s.choice (vpAuto)).toLowerCase() : juce::String());
+        case vbMorph: return {};   // (VisRackList::update gives it)
+        case vbScenesBC:
         {
             juce::StringArray on;
             if (s.choice (vpLayer2) > 0) on.add (choiceName (vpLayer2, s.choice (vpLayer2)) + (s.choice (vpLayer3) > 0 ? juce::String() : visDot() + choiceName (vpBlend, s.choice (vpBlend)) + " " + percent (s.get (vpMix))));
             if (s.choice (vpLayer3) > 0) on.add (choiceName (vpLayer3, s.choice (vpLayer3)));
             return on.isEmpty() ? juce::String ("Off") : on.joinIntoString ("  +  ");
         }
-        case 2: return rig.text.on ? (rig.text.title.isNotEmpty() ? rig.text.title : rig.text.artist) + visDot() + juce::StringArray::fromTokens (TK_VIS_TEXT_SHOWN, "|", "")[rig.text.shown].toLowerCase() : juce::String ("Off");
-        case 5: return choiceName (vpPalette, s.choice (vpPalette)) + visDot() + "hue cycle " + juce::String (s.get (vpHueCycle), 2);
-        case 10: case 11: case 12:
+        case vbText: return rig.text.on ? (rig.text.title.isNotEmpty() ? rig.text.title : rig.text.artist) + visDot() + juce::StringArray::fromTokens (TK_VIS_TEXT_SHOWN, "|", "")[rig.text.shown].toLowerCase() : juce::String ("Off");
+        case vbColour: return choiceName (vpPalette, s.choice (vpPalette)) + visDot() + "hue cycle " + juce::String (s.get (vpHueCycle), 2);
+        case vbFilter1: case vbFilter2: case vbFilter3:
         {
-            const int slot = b - 10;
+            const int slot = b - vbFilter1;
             return s.choice (vpFx1 + slot * 3) == 0 ? juce::String ("Off") : choiceName (vpFx1, s.choice (vpFx1 + slot * 3)) + visDot() + percent (s.get (vpFx1Amt + slot * 3));
         }
         default: break;
@@ -698,14 +712,15 @@ inline void visBlockIcon (juce::Graphics& g, int b, juce::Rectangle<float> r, ju
     juce::Path p;
     switch (b)
     {
-        case 2: g.setFont (uiFont (k * 1.5f, true)); g.drawText ("Aa", r, juce::Justification::centred); return;
-        case 3: for (int i = 0; i < 4; ++i) { const float a = juce::MathConstants<float>::pi * i / 4.0f; p.startNewSubPath (m.x - std::cos (a) * k, m.y - std::sin (a) * k); p.lineTo (m.x + std::cos (a) * k, m.y + std::sin (a) * k); } break;
-        case 4: p.startNewSubPath (m.x - k, m.y); p.lineTo (m.x + k, m.y); p.startNewSubPath (m.x + k * 0.4f, m.y - k * 0.6f); p.lineTo (m.x + k, m.y); p.lineTo (m.x + k * 0.4f, m.y + k * 0.6f); break;
-        case 6: p.addRectangle (m.x - k, m.y - k * 0.8f, k * 1.2f, k * 1.2f); p.addRectangle (m.x - k * 0.2f, m.y - k * 0.4f, k * 1.2f, k * 1.2f); break;
-        case 8: for (int i = 0; i < 3; ++i) { const float y = m.y - k * 0.7f + i * k * 0.7f, d = i == 1 ? k * 0.35f : 0.0f; p.startNewSubPath (m.x - k + d, y); p.cubicTo (m.x - k * 0.4f + d, y - k * 0.4f, m.x + d * 0.5f, y + k * 0.4f, m.x + k * 0.7f + d, y); } break;
-        case 9: p.addEllipse (m.x - k * 0.85f, m.y - k * 0.85f, k * 1.7f, k * 1.7f); p.startNewSubPath (m.x, m.y - k * 0.85f); p.lineTo (m.x, m.y + k * 0.85f); break;
-        case 7: p.addEllipse (m.x - k * 0.35f, m.y - k * 0.35f, k * 0.7f, k * 0.7f); for (int i = 0; i < 8; ++i) { const float a = juce::MathConstants<float>::twoPi * i / 8.0f; p.startNewSubPath (m.x + std::cos (a) * k * 0.6f, m.y + std::sin (a) * k * 0.6f); p.lineTo (m.x + std::cos (a) * k, m.y + std::sin (a) * k); } break;
-        case 13: for (int i = 0; i <= 16; ++i) { const float x = m.x - k + 2.0f * k * i / 16.0f, y = m.y - std::sin (i / 16.0f * juce::MathConstants<float>::twoPi) * k * 0.6f; if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y); } break;
+        case vbMorph: p.addEllipse (m.x - k * 1.25f, m.y - k * 0.75f, k * 1.5f, k * 1.5f); p.addEllipse (m.x - k * 0.25f, m.y - k * 0.75f, k * 1.5f, k * 1.5f); break;
+        case vbText: g.setFont (uiFont (k * 1.5f, true)); g.drawText ("Aa", r, juce::Justification::centred); return;
+        case vbShape: for (int i = 0; i < 4; ++i) { const float a = juce::MathConstants<float>::pi * i / 4.0f; p.startNewSubPath (m.x - std::cos (a) * k, m.y - std::sin (a) * k); p.lineTo (m.x + std::cos (a) * k, m.y + std::sin (a) * k); } break;
+        case vbMotion: p.startNewSubPath (m.x - k, m.y); p.lineTo (m.x + k, m.y); p.startNewSubPath (m.x + k * 0.4f, m.y - k * 0.6f); p.lineTo (m.x + k, m.y); p.lineTo (m.x + k * 0.4f, m.y + k * 0.6f); break;
+        case vbEcho: p.addRectangle (m.x - k, m.y - k * 0.8f, k * 1.2f, k * 1.2f); p.addRectangle (m.x - k * 0.2f, m.y - k * 0.4f, k * 1.2f, k * 1.2f); break;
+        case vbAtmosphere: for (int i = 0; i < 3; ++i) { const float y = m.y - k * 0.7f + i * k * 0.7f, d = i == 1 ? k * 0.35f : 0.0f; p.startNewSubPath (m.x - k + d, y); p.cubicTo (m.x - k * 0.4f + d, y - k * 0.4f, m.x + d * 0.5f, y + k * 0.4f, m.x + k * 0.7f + d, y); } break;
+        case vbFinish: p.addEllipse (m.x - k * 0.85f, m.y - k * 0.85f, k * 1.7f, k * 1.7f); p.startNewSubPath (m.x, m.y - k * 0.85f); p.lineTo (m.x, m.y + k * 0.85f); break;
+        case vbLight: p.addEllipse (m.x - k * 0.35f, m.y - k * 0.35f, k * 0.7f, k * 0.7f); for (int i = 0; i < 8; ++i) { const float a = juce::MathConstants<float>::twoPi * i / 8.0f; p.startNewSubPath (m.x + std::cos (a) * k * 0.6f, m.y + std::sin (a) * k * 0.6f); p.lineTo (m.x + std::cos (a) * k, m.y + std::sin (a) * k); } break;
+        case vbSound: for (int i = 0; i <= 16; ++i) { const float x = m.x - k + 2.0f * k * i / 16.0f, y = m.y - std::sin (i / 16.0f * juce::MathConstants<float>::twoPi) * k * 0.6f; if (i == 0) p.startNewSubPath (x, y); else p.lineTo (x, y); } break;
         default: for (int i = 0; i < 3; ++i) { p.startNewSubPath (m.x - k, m.y - k + i * k); p.lineTo (m.x + k, m.y - k + i * k); p.startNewSubPath (m.x - k + i * k, m.y - k); p.lineTo (m.x - k + i * k, m.y + k); } break;
     }
     g.strokePath (p, juce::PathStrokeType (1.4f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
@@ -717,14 +732,16 @@ public:
     VisRackList() { VisThumbs::get().addChangeListener (this); }
     ~VisRackList() override { VisThumbs::get().removeChangeListener (this); }
     std::function<void (int)> onSelect;
-    int selected = 5;
+    int selected = vbColour;
 
-    void update (const VisualSettings& s, const VisualRig& rig)
+    void update (const VisualSettings& s, const VisualRig& rig, const juce::String& morph = {}, bool morphOn = false)
     {
+        if (morph != morphSays || morphOn != morphing) { morphSays = morph; morphing = morphOn; if (vbMorph < summaries.size()) { summaries.set (vbMorph, morph); active[(size_t) vbMorph] = morphOn; } repaint(); }
         if (s == look && VisualRig::JSON (rig.text.on ? juce::var (rig.text.title) : juce::var()) == textKey && rig.text.on == textOn) return;
         look = s; textKey = VisualRig::JSON (rig.text.on ? juce::var (rig.text.title) : juce::var()); textOn = rig.text.on;
         summaries.clear(); active.clear();
         for (int b = 0; b < (int) visBlocks().size(); ++b) { summaries.add (visBlockSummary (b, s, rig)); active.push_back (visBlockActive (b, s, rig)); }
+        summaries.set (vbMorph, morphSays); active[(size_t) vbMorph] = morphing;
         repaint();
     }
     void paint (juce::Graphics& g) override
@@ -787,8 +804,8 @@ private:
     int rowAt (juce::Point<int> p) const { for (int i = 0; i < (int) rows.size(); ++i) if (rows[(size_t) i].contains (p)) return i; return -1; }
     void changeListenerCallback (juce::ChangeBroadcaster*) override { repaint(); }
     VisualSettings look;
-    juce::String textKey;
-    bool textOn = false;
+    juce::String textKey, morphSays;
+    bool textOn = false, morphing = false;
     juce::StringArray summaries;
     std::vector<bool> active;
     std::vector<juce::Rectangle<int>> rows;
@@ -961,13 +978,177 @@ private:
 };
 
 //==============================================================================
+// The morph of the look into another scene or preset (the Morph block of the rack, and the Presets page): what it goes into, how, how far, and
+// "Keep this mix": what is on the screen is the scene from there on.
+class VisMorphPanel : public juce::Component, private juce::ChangeListener
+{
+public:
+    VisMorphPanel (VisualDirector& d, bool withScenes) : director (d), scenes (withScenes)
+    {
+        VisThumbs::get().addChangeListener (this);
+        pickB.setButtonText ("Choose...");
+        pickB.setTooltip ("What to morph into: another scene, a preset or one of your own looks");
+        pickB.onClick = [this] { chooseB(); };
+        how.setWantsKeyboardFocus (false);
+        how.addItemList (visMorphNames(), 1);
+        how.onChange = [this] { director.live.morphBlend = visMorphBlend (how.getSelectedId() - 1); sayHow(); };
+        slider.setSliderStyle (juce::Slider::LinearHorizontal);
+        slider.setRange (0.0, 1.0, 0.005);
+        slider.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+        slider.setWantsKeyboardFocus (false);
+        slider.setScrollWheelEnabled (false);
+        slider.setTooltip ("From A (the look now) to B. Every point between is a scene of its own");
+        slider.onValueChange = [this] { director.setMorph ((float) slider.getValue()); tick(); };
+        slider.onDragEnd = [this] { if (slider.getValue() <= 0.001) director.stopMorph(); else if (slider.getValue() >= 0.999) director.morphOver (0.0); tick(); };
+        time.setItems ({ "1 bar", "4 bars", "16 bars" });
+        time.setSelected (-1);
+        time.setTooltip ("Lets the morph go by itself, in time with the song. Press \"Keep this mix\" on the way to stop it there");
+        time.onChange = [this] (int i) { director.morphOver (i == 0 ? 4.0 : i == 1 ? 16.0 : 64.0); tick(); };
+        keep.setButtonText ("Keep this mix");
+        keep.setTooltip ("What you see now becomes the scene. You can change it, save it as a preset and morph on from it");
+        keep.onClick = [this] { director.keepMorph(); tick(); };
+        cancel.setButtonText ("Cancel");
+        cancel.setTooltip ("Back to the look from before the morph");
+        cancel.onClick = [this] { director.stopMorph(); tick(); };
+        for (auto* b : { &pickB, &keep, &cancel }) b->setWantsKeyboardFocus (false);
+        for (juce::Component* c : { (juce::Component*) &pickB, (juce::Component*) &how, (juce::Component*) &slider, (juce::Component*) &time, (juce::Component*) &keep, (juce::Component*) &cancel }) addAndMakeVisible (*c);
+        sayHow();
+        tick();
+    }
+    ~VisMorphPanel() override { VisThumbs::get().removeChangeListener (this); }
+
+    int wantedHeight (int width) const { return noteY (width) + 46 + (scenes ? 30 + gridRows() * (cellH (width) + 8) : 0); }
+    void tick()
+    {
+        const bool on = director.live.morphOn;
+        const float m = on ? director.live.morph : 0.0f;
+        if (! slider.isMouseButtonDown()) slider.setValue (m, juce::dontSendNotification);
+        if (! director.isMorphing()) time.setSelected (-1);
+        how.setSelectedId (visMorphIndex (director.live.morphBlend) + 1, juce::dontSendNotification);
+        keep.setEnabled (on && m > 0.001f); cancel.setEnabled (on && m > 0.001f);
+        if (percentAt != juce::roundToInt (m * 100.0f)) { percentAt = juce::roundToInt (m * 100.0f); repaint(); }
+        const int mode = visact::readRig (director.getSong()).mode;
+        const juce::String says = mode == 2 ? "The live mode has its own two decks and a crossfader (the Live page); the morph works on the look of the rack."
+                                : mode == 1 ? "Follow the song is on: a part with a look of its own shows that look. A mix you keep goes into the rack."
+                                : "Every point between A and B is a scene of its own. Keep the one you like, and morph on from there.";
+        if (says != note) { note = says; repaint(); }
+        // the two pictures, when nothing moved for a moment
+        const auto now = visact::read (director.getSong());
+        const auto target = on ? director.live.morphB : director.morphTarget();
+        const auto ms = juce::Time::getMillisecondCounter();
+        if (now != seen || target != seenB) { seen = now; seenB = target; movedAt = ms; if (first) { first = false; lookA = now; lookB = target; repaint(); } }
+        else if ((now != lookA || target != lookB) && ms - movedAt > 350) { lookA = now; lookB = target; repaint(); }
+        if (director.getMorphName() != nameB || director.getMorphScene() != sceneB) { nameB = director.getMorphName(); sceneB = director.getMorphScene(); repaint(); }
+    }
+    void paint (juce::Graphics& g) override
+    {
+        const auto t = visui::th();
+        const int w = getWidth();
+        const auto a = thumb (0, w).toFloat(), b = thumb (1, w).toFloat();
+        if (! first) { visDrawThumb (g, VisThumbs::get().of (lookA), a, 5.0f); visDrawThumb (g, VisThumbs::get().of (lookB), b, 5.0f); }
+        g.setColour (t.border); sqDraw (g, b.reduced (0.5f), 5.0f);
+        g.setColour (t.textDim);
+        g.setFont (uiFont (12.0f));
+        g.drawText ("A" + visDot() + "the look now", thumb (0, w).withY (thumb (0, w).getBottom() + 2).withHeight (20), juce::Justification::centredLeft, true);
+        g.drawText ("B" + visDot() + nameB, thumb (1, w).withY (thumb (1, w).getBottom() + 2).withHeight (20).withTrimmedRight (72), juce::Justification::centredLeft, true);
+        g.drawText ("How", 0, how.getY(), kLabel, how.getHeight(), juce::Justification::centredLeft);
+        g.drawText ("A <> B", 0, slider.getY(), kLabel, slider.getHeight(), juce::Justification::centredLeft);
+        g.drawText (juce::String (percentAt) + " %", slider.getRight(), slider.getY(), w - slider.getRight(), slider.getHeight(), juce::Justification::centredRight);
+        g.drawText ("By itself", 0, time.getY(), kLabel, time.getHeight(), juce::Justification::centredLeft);
+        g.drawFittedText (note, 0, noteY (w), w, 34, juce::Justification::topLeft, 2, 1.0f);
+        if (! scenes) return;
+        visui::caption (g, "Into a scene (double-click: in one bar)", { 0, noteY (w) + 44, w, 18 });
+        const auto names = juce::StringArray::fromTokens (visParams()[vpScene].choices, "|", "");
+        for (int i = 0; i < kNumVisDrawnScenes; ++i)
+        {
+            const auto r = cell (i, w);
+            if (! g.clipRegionIntersects (r)) continue;
+            const auto pic = r.withTrimmedBottom (17).toFloat();
+            visDrawThumb (g, VisThumbs::get().of (VisRackList::sceneLook (i)), pic, 4.0f);
+            if (i == sceneB || i == hover) { g.setColour (i == sceneB ? t.accent : t.text.withAlpha (0.5f)); sqDraw (g, pic.reduced (0.5f), 4.0f, i == sceneB ? 2.0f : 1.0f); }
+            g.setColour (i == sceneB ? t.text : t.textDim);
+            g.setFont (uiFont (11.0f, i == sceneB));
+            g.drawText (names[i], r.withTop (r.getBottom() - 16), juce::Justification::centredLeft, true);
+        }
+    }
+    void resized() override
+    {
+        const int w = getWidth();
+        int y = thumb (0, w).getBottom() + 2;
+        pickB.setBounds (w - 68, y, 68, 20);
+        y += 20 + 10;
+        how.setBounds (kLabel, y, w - kLabel, 24); y += 24 + 8;
+        slider.setBounds (kLabel - 6, y, w - kLabel - 34, 22); y += 22 + 8;
+        time.setBounds (kLabel, y, w - kLabel, 26); y += 26 + 10;
+        keep.setBounds (0, y, w * 3 / 5 - 4, 28);
+        cancel.setBounds (w * 3 / 5 + 4, y, w - w * 3 / 5 - 4, 28);
+    }
+    void mouseMove (const juce::MouseEvent& e) override { const int h = sceneAt (e.getPosition()); if (h != hover) { hover = h; repaint(); } }
+    void mouseExit (const juce::MouseEvent&) override { hover = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (thumb (1, getWidth()).contains (e.getPosition())) { chooseB(); return; }
+        if (const int i = sceneAt (e.getPosition()); i >= 0) { director.setMorphScene (i); tick(); }
+    }
+    void mouseDoubleClick (const juce::MouseEvent& e) override { if (sceneAt (e.getPosition()) >= 0) { director.morphOver (4.0); tick(); time.setSelected (0); } }
+
+private:
+    static constexpr int kLabel = 56;
+    juce::Rectangle<int> thumb (int i, int w) const { const int tw = (w - 10) / 2; return { i * (tw + 10), 0, tw, scenes ? tw * 9 / 16 : juce::jmin (78, tw * 9 / 16) }; }
+    int noteY (int w) const { return thumb (0, w).getBottom() + 2 + 20 + 10 + 24 + 8 + 22 + 8 + 26 + 10 + 28 + 8; }
+    static int cellW (int w) { return (w - 2 * 8) / 3; }
+    static int cellH (int w) { return cellW (w) * 9 / 16 + 17; }
+    static int gridRows() { return (kNumVisDrawnScenes + 2) / 3; }
+    juce::Rectangle<int> cell (int i, int w) const { return { (i % 3) * (cellW (w) + 8), noteY (w) + 46 + 22 + (i / 3) * (cellH (w) + 8), cellW (w), cellH (w) }; }
+    int sceneAt (juce::Point<int> p) const { if (scenes) for (int i = 0; i < kNumVisDrawnScenes; ++i) if (cell (i, getWidth()).contains (p)) return i; return -1; }
+    void sayHow() { how.setTooltip (juce::String ("How the one comes through the other. ") + visMorphNames()[visMorphIndex (director.live.morphBlend)] + ": " + visBlendTip (director.live.morphBlend)); }
+    void chooseB()
+    {
+        juce::PopupMenu m, only, built, mine;
+        const auto names = juce::StringArray::fromTokens (visParams()[vpScene].choices, "|", "");
+        for (int i = 0; i < kNumVisDrawnScenes; ++i) only.addItem (2000 + i, names[i], true, i == director.getMorphScene());
+        for (int i = 0; i < kNumVisPresets; ++i) built.addItem (100 + i, visPresetName (i));
+        const auto& user = VisUserPresets::get().all();
+        for (int i = 0; i < (int) user.size(); ++i) mine.addItem (5000 + i, user[(size_t) i].name);
+        m.addSubMenu ("Another scene (your colours and settings stay)", only);
+        m.addSubMenu ("Built-in presets", built);
+        m.addSubMenu ("My presets", mine, ! user.empty());
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&pickB), [sp = juce::Component::SafePointer<VisMorphPanel> (this)] (int r)
+        {
+            if (sp == nullptr || r <= 0) return;
+            auto& d = sp->director;
+            if (r >= 5000) { const auto& u = VisUserPresets::get().all(); if (r - 5000 < (int) u.size()) d.setMorphLook (u[(size_t) (r - 5000)].look, u[(size_t) (r - 5000)].name); }
+            else if (r >= 2000) d.setMorphScene (r - 2000);
+            else if (r >= 100) d.setMorphLook (visPreset (r - 100), visPresetName (r - 100));
+            sp->tick();
+        });
+    }
+    void changeListenerCallback (juce::ChangeBroadcaster*) override { repaint(); }
+
+    VisualDirector& director;
+    const bool scenes;
+    juce::TextButton pickB, keep, cancel;
+    juce::ComboBox how;
+    juce::Slider slider;
+    VisChips time;
+    VisualSettings lookA, lookB, seen, seenB;
+    juce::uint32 movedAt = 0;
+    bool first = true;
+    juce::String nameB, note;
+    int sceneB = -1, hover = -1, percentAt = 0;
+};
+
+//==============================================================================
 // The settings of the chosen block, on the right of the rack
 class VisBlockEditor : public juce::Component
 {
 public:
-    explicit VisBlockEditor (VisualDirector& d) : director (d), controls (d.getSong()), swatches (d.getSong()), text (d.getSong()), camera (d.getSong())
+    explicit VisBlockEditor (VisualDirector& d) : director (d), controls (d.getSong()), swatches (d.getSong()), text (d.getSong()), camera (d.getSong()), morph (d, true)
     {
         addChildComponent (camera);
+        morphScroll.setViewedComponent (&morph, false);
+        morphScroll.setScrollBarsShown (true, false);
+        addChildComponent (morphScroll);
         scroll.setViewedComponent (&controls, false);
         scroll.setScrollBarsShown (true, false);
         addAndMakeVisible (scroll);
@@ -981,9 +1162,10 @@ public:
         hint.setText ("Only the settings of the block you clicked are shown. Right-click a setting to put it on a macro or to let a sound move it. "
                       "Drag on the picture to turn the first scene's own settings (Shift: the other two).", juce::dontSendNotification);
         addAndMakeVisible (hint);
-        setBlock (5);
+        setBlock (vbColour);
     }
     VisualControls& getControls() { return controls; }
+    VisMorphPanel& getMorph() { return morph; }
     void setBlock (int b)
     {
         block = juce::jlimit (0, (int) visBlocks().size() - 1, b);
@@ -993,6 +1175,9 @@ public:
         camera.setVisible (bl.kind == 3);
         text.setVisible (bl.kind == 1);
         scroll.setVisible (! bl.params.empty());
+        morphScroll.setVisible (bl.kind == 4);
+        hint.setVisible (bl.kind != 4);
+        morph.tick();
         text.sync();
         resized();
         repaint();
@@ -1004,6 +1189,7 @@ public:
         controls.setModulated (director.getBrain().modulated());
         if (swatches.isVisible()) swatches.repaint();
         if (text.isVisible()) text.sync();
+        if (morphScroll.isVisible()) morph.tick();
     }
     void paint (juce::Graphics& g) override
     {
@@ -1014,6 +1200,13 @@ public:
     {
         auto r = getLocalBounds().reduced (14, 10);
         r.removeFromTop (30);
+        if (morphScroll.isVisible())
+        {
+            morphScroll.setBounds (r.withTrimmedRight (-10));
+            const int w = r.getWidth();
+            morph.setSize (w, morph.wantedHeight (w));
+            return;
+        }
         if (camera.isVisible()) { camera.setBounds (r.removeFromTop (VisCameraPanel::wantedHeight())); r.removeFromTop (8); }
         if (swatches.isVisible()) { swatches.setBounds (r.removeFromTop (swatches.wantedHeight (r.getWidth()))); r.removeFromTop (8); }
         if (text.isVisible()) { text.setBounds (r.removeFromTop (VisTextFields::wantedHeight())); r.removeFromTop (8); }
@@ -1031,8 +1224,10 @@ private:
     VisSwatches swatches;
     VisTextFields text;
     VisCameraPanel camera;
+    juce::Viewport morphScroll;
+    VisMorphPanel morph;
     juce::Label hint;
-    int block = 5;
+    int block = vbColour;
 };
 
 //==============================================================================
@@ -1218,11 +1413,13 @@ public:
         list.onSelect = [this] (int b) { editor.setBlock (b); };
     }
     VisualControls& getControls() { return editor.getControls(); }
+    VisMorphPanel& getMorph() { return editor.getMorph(); }
     void selectBlock (int b) { list.selected = b; list.repaint(); editor.setBlock (b); }
     juce::Rectangle<int> previewArea() const override { return preview; }
     void tick() override
     {
-        list.update (visact::read (song()), director.getRig());
+        const bool on = director.live.morphOn && director.live.morph > 0.0f;
+        list.update (visact::read (song()), director.getRig(), (on ? juce::String() : juce::String ("Into ")) + director.getMorphName() + (on ? visDot() + visui::percent (director.live.morph) : juce::String()), on);
         editor.tick();
         macros.tick();
     }

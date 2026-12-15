@@ -21,7 +21,7 @@ public:
     struct Snap
     {
         std::vector<std::shared_ptr<const PatSnap>> patterns;
-        std::vector<int> order;
+        std::vector<int> order, orderB;
         std::vector<TrackLite> tracks;
         float bpm = 125, master = 0.8f; int lpb = 4, ticks = 6, sigNum = 4, sigDen = 4;
     };
@@ -82,7 +82,7 @@ public:
                 for (auto& sc : p->cells) if (sc.row < pat.numRows) pat.at (sc.row, sc.track) = sc.c;
                 s.patterns.push_back (std::move (pat));
             }
-            s.order = sn.order;
+            s.order = sn.order; s.orderB = sn.orderB;
             for (size_t t = 0; t < sn.tracks.size() && t < (size_t) kMaxTracks; ++t)
             {
                 auto& d = s.tracks[t]; const auto& l = sn.tracks[t];
@@ -132,6 +132,7 @@ private:
         juce::uint64 h = 1469598103934665603ull;
         for (auto& p : s.patterns) mix (h, hashPattern (p));
         for (int o : s.order) mix (h, (juce::uint64) o + 1);
+        if (! s.orderB.empty()) { mix (h, 77777ull); for (int o : s.orderB) mix (h, (juce::uint64) o + 1); }
         mix (h, (juce::uint64) (s.bpm * 100.0f)); mix (h, (juce::uint64) (s.masterVol * 1000.0f)); mix (h, (juce::uint64) (s.lpb * 64 + s.ticks)); if (s.sigNum != 4 || s.sigDen != 4) mix (h, (juce::uint64) (s.sigNum * 64 + s.sigDen));
         for (int t = 0; t < s.numTracks; ++t)
         {
@@ -167,7 +168,7 @@ private:
             }
             sn->patterns.push_back (ps);
         }
-        sn->order = s.order;
+        sn->order = s.order; sn->orderB = s.orderB;
         for (int t = 0; t < kMaxTracks; ++t)
         {
             const auto& tr = s.tracks[t];
@@ -204,6 +205,7 @@ private:
             parts.add ("pattern " + juce::String::formatted ("%02d", (int) i) + (d > 0 ? ": " + juce::String (d) + (d == 1 ? " cell" : " cells") : " edited"));
         }
         if (a.order != b.order) parts.add ("order list");
+        if (a.orderB != b.orderB) parts.add ("deck B");
         if (a.bpm != b.bpm || a.lpb != b.lpb || a.ticks != b.ticks) parts.add ("tempo " + juce::String (b.bpm, 1));
         if (a.master != b.master) parts.add ("master volume");
         for (size_t t = 0; t < a.tracks.size(); ++t)

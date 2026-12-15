@@ -1,20 +1,28 @@
 #pragma once
 #include "Evolve.h"
+#include "DeckUi.h"
 
 namespace tk
 {
 // Song map: the whole arrangement on one screen. Every order slot is a block (width = its length in time, colour = its pattern),
 // below it the note density per slot and a heat map of which tracks play where. Blocks can be dragged to re-arrange the song,
 // and a "boredom detector" points at stretches that repeat unchanged or never build up, with one-click variations.
+// A song with two decks (0.3.267) shows both arrangements above each other with the crossfader between them; everything below the blocks is about deck A.
 class SongMap : public juce::Component, private juce::Timer
 {
 public:
     std::function<void (int)> onJump;      // select an order slot
     std::function<void()> onChanged;       // the order / patterns were changed
     std::function<int()> currentSlot;      // which order slot the pattern editor shows
+    std::function<void (int)> onOpenPattern;   // open a pattern in a piano roll of its own (the patterns of deck B are not in the order list)
 
-    SongMap (Song& s, Engine& e) : song (s), engine (e)
+    SongMap (Song& s, Engine& e) : song (s), engine (e), strip (s, e)
     {
+        strip.onChanged = [this] { changed(); };
+        addChildComponent (strip);
+        addDeck.setTooltip ("A second arrangement in this song, to cross over to while it plays: build the breakdown in one deck and the drop in the other");
+        addDeck.onClick = [this] { addDeckMenu(); };
+        addAndMakeVisible (addDeck);
         recompute();
         startTimerHz (15);
         setSize (1040, 660);
@@ -52,23 +60,19 @@ public:
                 bars += slots[i].rows / (double) song.rowsPerBar();
             }
         }
-        // blocks
-        for (size_t i = 0; i < slots.size(); ++i)
+        paintBlocks (g, th, 0, sel);
+        if (two())
         {
-            auto r = rects[i].toFloat().reduced (1.0f, 0.0f);
-            const auto col = patColour (slots[i].pat, th);
-            const bool dragged = dragging && (int) i == dragFrom;
-            g.setColour (col.withAlpha (dragged ? 0.35f : 0.85f));
-            tk::sqFill (g, r, 7.0f);
-            if ((int) i == sel) { g.setColour (th.text); tk::sqDraw (g, r.reduced (1.0f), 7.0f, 2.0f); }
-            g.setColour (th.card);
-            g.setFont (uiFont (13.0f, true));
-            const auto& pn = song.patterns[(size_t) slots[i].pat].name;
-            g.drawText (patLetter (slots[i].pat), r.toNearestInt().withTrimmedLeft (7).withHeight (22), juce::Justification::centredLeft);
-            if (r.getWidth() > 60)
+            paintBlocks (g, th, 1, -1);
+            for (int d = 0; d < 2; ++d)
             {
-                g.setFont (uiFont (10.5f));
-                g.drawFittedText (pn.isEmpty() ? juce::String ("slot ") + juce::String ((int) i + 1) : pn, r.toNearestInt().withTrimmedLeft (7).withTrimmedRight (4).withTrimmedTop (22), juce::Justification::topLeft, 2);
+                const int y = d == 0 ? blockY : blockBY;
+                const auto state = strip.stateOf (d);
+                g.setColour (state.isNotEmpty() && state != "silent" ? th.accent2 : th.text);
+                g.setFont (uiFont (13.0f, true));
+                g.drawText (d == 0 ? "DECK A" : "DECK B", 12, y + 4, labelW - 16, 18, juce::Justification::left);
+                g.setColour (th.textDim); g.setFont (uiFont (10.5f));
+                g.drawText (state.isNotEmpty() ? state : d == 0 ? juce::String ("the order list") : juce::String ((int) slotsB.size()) + (slotsB.size() == 1 ? " slot" : " slots"), 12, y + 22, labelW - 16, 14, juce::Justification::left);
             }
         }
         // repeat brackets
@@ -84,8 +88,12 @@ public:
         if (dragging)
         {
             g.setColour (th.accent);
-            const int x = dropSlot >= (int) rects.size() ? rects.back().getRight() : rects[(size_t) dropSlot].getX();
-            g.fillRect (x - 1, blockY - 3, 3, blockH + 6);
+            const auto& rr = dropDeck == 0 ? rects : rectsB;
+            if (! rr.empty())
+            {
+                const int x = dropSlot >= (int) rr.size() ? rr.back().getRight() : rr[(size_t) dropSlot].getX();
+                g.fillRect (x - 1, rr.front().getY() - 3, 3, blockH + 6);
+            }
         }
         // density
         {
@@ -127,7 +135,22 @@ public:
             }
         }
         // playhead
-        if (engine.isPlaying())
+        if (engine.isPlaying() && two() && ! engine.isLive())
+        {
+            for (int d = 0; d < 2; ++d)
+            {
+                const auto& ss = d == 0 ? slots : slotsB; const auto& rr = d == 0 ? rects : rectsB;
+                const int op = engine.getDeckPos (d);
+                if (op < 0 || op >= (int) ss.size() || op >= (int) rr.size()) continue;
+                const float share = d == 0 ? 1.0f - engine.getDeckNow() : engine.getDeckNow();
+                const float fr = juce::jlimit (0.0f, 1.0f, (float) engine.getDeckRow (d) / (float) juce::jmax (1, ss[(size_t) op].rows));
+                const float x = (float) rr[(size_t) op].getX() + fr * (float) rr[(size_t) op].getWidth();
+                g.setColour (th.text.withAlpha (0.25f + 0.75f * share));   // (a silent deck only shows where it would come in)
+                g.fillRect (x - 1.0f, (float) rr.front().getY() - 4.0f, 2.0f, (float) blockH + 8.0f);
+                if (d == 0) g.fillRect (x - 1.0f, (float) densityY, 2.0f, (float) (heatBottom - densityY));
+            }
+        }
+        else if (engine.isPlaying())
         {
             const int op = engine.getOrderPos();
             if (op >= 0 && op < (int) slots.size())
@@ -160,16 +183,17 @@ public:
         }
         g.setColour (th.textDim);
         g.setFont (uiFont (10.5f));
-        g.drawText ("Click a block to open it, drag it to move it, double-click to rename the pattern, right-click for more.", 12, getHeight() - 18, getWidth() - 24, 14, juce::Justification::centredLeft);
+        g.drawText (two() ? "Click a block of deck A to open it, one of deck B to let deck B go on from there. Drag to move, or onto the other deck to copy; right-click for more."
+                          : "Click a block to open it, drag it to move it, double-click to rename the pattern, right-click for more.", 12, getHeight() - 18, getWidth() - 24, 14, juce::Justification::centredLeft);
     }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
-        const int i = slotAt (e.x, e.y);
-        downSlot = i; dragging = false; dragFrom = i;
+        const auto [deck, i] = blockAt (e.x, e.y);
+        downSlot = i; downDeck = deck; dragging = false; dragFrom = i;
         if (i < 0) return;
-        if (e.mods.isPopupMenu()) { showMenu (i); downSlot = -1; return; }
-        if (onJump) onJump (i);
+        if (e.mods.isPopupMenu()) { showMenu (deck, i); downSlot = -1; return; }
+        if (deck == 0) { if (onJump) onJump (i); }
         repaint();
     }
 
@@ -179,36 +203,63 @@ public:
         if (! dragging && e.getDistanceFromDragStart() > 8) dragging = true;
         if (dragging)
         {
-            dropSlot = (int) slots.size();
-            for (size_t i = 0; i < rects.size(); ++i) if (e.x < rects[i].getCentreX()) { dropSlot = (int) i; break; }
+            dropDeck = ! two() ? 0 : e.y > (blockY + blockH + blockBY) / 2 ? 1 : 0;
+            const auto& rr = dropDeck == 0 ? rects : rectsB;
+            dropSlot = (int) rr.size();
+            for (size_t i = 0; i < rr.size(); ++i) if (e.x < rr[i].getCentreX()) { dropSlot = (int) i; break; }
             repaint();
         }
     }
 
-    void mouseUp (const juce::MouseEvent&) override
+    void mouseUp (const juce::MouseEvent& e) override
     {
-        if (dragging && downSlot >= 0)
-        {
-            int to = dropSlot > downSlot ? dropSlot - 1 : dropSlot;
-            to = juce::jlimit (0, (int) slots.size() - 1, to);
-            if (to != downSlot)
-            {
-                { const juce::ScopedLock sl (song.lock);
-                  const int v = song.order[(size_t) downSlot];
-                  song.order.erase (song.order.begin() + downSlot);
-                  song.order.insert (song.order.begin() + to, v); }
-                if (onJump) onJump (to);
-                changed();
-            }
-        }
+        if (dragging && downSlot >= 0) dropBlock (downDeck, downSlot, dropDeck, dropSlot);
+        else if (downSlot >= 0 && downDeck == 1 && ! e.mods.isPopupMenu()) engine.cueDeck (1, downSlot);
         dragging = false; downSlot = -1;
         repaint();
     }
 
+    // A block dropped on another place of its deck moves there; dropped on the other deck it is copied to it. (Also used by the tests.)
+    void dropBlock (int fromDeck, int from, int toDeck, int to)
+    {
+        if (from < 0 || from >= (int) list (fromDeck).size()) return;
+        if (fromDeck != toDeck)
+        {
+            { const juce::ScopedLock sl (song.lock);
+              const int v = list (fromDeck)[(size_t) from];
+              auto& o = list (toDeck); o.insert (o.begin() + juce::jlimit (0, (int) o.size(), to), v); }
+            changed();
+            return;
+        }
+        auto& o = list (fromDeck);
+        if (to > from) --to;
+        to = juce::jlimit (0, (int) o.size() - 1, to);
+        if (to == from) return;
+        { const juce::ScopedLock sl (song.lock);
+          const int v = o[(size_t) from];
+          o.erase (o.begin() + from);
+          o.insert (o.begin() + to, v); }
+        if (fromDeck == 0 && onJump) onJump (to);
+        changed();
+    }
+
+    // Deck B is made: a copy of deck A, or one slot with a pattern. (Also used by the tests.)
+    void makeDeckB (bool copy)
+    {
+        {
+            const juce::ScopedLock sl (song.lock);
+            if (copy) song.orderB = song.order;
+            else song.orderB = { song.order.empty() ? 0 : song.order[(size_t) juce::jlimit (0, (int) song.order.size() - 1, currentSlot ? currentSlot() : 0)] };
+        }
+        changed();
+    }
+
+    std::pair<int, int> testBlockAt (int x, int y) const { return blockAt (x, y); }   // (tests)
+
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
-        const int i = slotAt (e.x, e.y);
-        if (i >= 0) rename (slots[(size_t) i].pat);
+        const auto [deck, i] = blockAt (e.x, e.y);
+        if (i >= 0) rename ((deck == 0 ? slots : slotsB)[(size_t) i].pat);
     }
 
 private:
@@ -217,11 +268,49 @@ private:
     struct Finding { juce::String text; int severity = 1; juce::String actionLabel; std::function<void()> action; };
 
     static constexpr int labelW = 112;
+    int blockBY = 0;   // deck B
     int rulerY = 34, blockY = 52, blockH = 54, densityY = 128, densityH = 64, heatY = 206, heatRowH = 11, heatBottom = 206, findY = 0;
 
     juce::Colour patColour (int pat, const Theme& th) const
     {
         return juce::Colour::fromHSV (std::fmod ((float) pat * 0.137f + 0.58f, 1.0f), th.dark ? 0.5f : 0.45f, th.dark ? 0.82f : 0.85f, 1.0f);
+    }
+
+    bool two() const { return ! slotsB.empty(); }
+    std::vector<int>& list (int deck) { return deck == 0 ? song.order : song.orderB; }
+
+    void paintBlocks (juce::Graphics& g, const Theme& th, int deck, int sel)
+    {
+        const auto& ss = deck == 0 ? slots : slotsB; const auto& rr = deck == 0 ? rects : rectsB;
+        const int cue = two() ? engine.getDeckCue (deck) : -1;
+        for (size_t i = 0; i < ss.size() && i < rr.size(); ++i)
+        {
+            auto r = rr[i].toFloat().reduced (1.0f, 0.0f);
+            const auto col = patColour (ss[i].pat, th);
+            const bool dragged = dragging && downDeck == deck && (int) i == dragFrom;
+            g.setColour (col.withAlpha (dragged ? 0.35f : 0.85f));
+            tk::sqFill (g, r, 7.0f);
+            if ((int) i == sel) { g.setColour (th.text); tk::sqDraw (g, r.reduced (1.0f), 7.0f, 2.0f); }
+            if ((int) i == cue) { g.setColour (th.accent); tk::sqDraw (g, r.reduced (1.0f), 7.0f, 2.5f); }
+            g.setColour (th.card);
+            g.setFont (uiFont (13.0f, true));
+            const auto& pn = song.patterns[(size_t) ss[i].pat].name;
+            g.drawText (patLetter (ss[i].pat), r.toNearestInt().withTrimmedLeft (7).withHeight (22), juce::Justification::centredLeft);
+            if (r.getWidth() > 60)
+            {
+                g.setFont (uiFont (10.5f));
+                g.drawFittedText (pn.isEmpty() ? juce::String ("slot ") + juce::String ((int) i + 1) : pn, r.toNearestInt().withTrimmedLeft (7).withTrimmedRight (4).withTrimmedTop (22), juce::Justification::topLeft, 2);
+            }
+        }
+    }
+
+    void addDeckMenu()
+    {
+        juce::PopupMenu m;
+        m.addSectionHeader ("Deck B, a second arrangement of this song");
+        m.addItem (1, "Start with a copy of deck A (the order list)");
+        m.addItem (2, "Start with only the pattern of the selected slot");
+        m.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (addDeck), [this, sp = juce::Component::SafePointer<SongMap> (this)] (int r) { if (sp != nullptr && r > 0) makeDeckB (r == 1); });
     }
 
     juce::String summaryText() const
@@ -244,11 +333,14 @@ private:
 
     juce::Rectangle<int> findRect (int i) const { return { 12, findY + i * 52, getWidth() - 24, 46 }; }
 
-    int slotAt (int x, int y) const
+    std::pair<int, int> blockAt (int x, int y) const   // deck, slot (-1: none)
     {
-        if (y < blockY || y > blockY + blockH) return -1;
-        for (size_t i = 0; i < rects.size(); ++i) if (rects[i].contains (x, blockY + 2)) return (int) i;
-        return -1;
+        for (int d = 0; d < 2; ++d)
+        {
+            const auto& rr = d == 0 ? rects : rectsB;
+            for (size_t i = 0; i < rr.size(); ++i) if (rr[i].contains (x, y)) return { d, (int) i };
+        }
+        return { 0, -1 };
     }
 
     void timerCallback() override
@@ -259,7 +351,7 @@ private:
             const auto sig = signature();
             if (sig != lastSig) { lastSig = sig; recompute(); repaint(); }
         }
-        if (engine.isPlaying()) repaint (rects.empty() ? getLocalBounds() : getLocalBounds().withTop (rulerY).withBottom (heatBottom + 2));
+        if (engine.isPlaying() || two()) repaint (rects.empty() ? getLocalBounds() : getLocalBounds().withTop (rulerY).withBottom (heatBottom + 2));
     }
 
     juce::int64 signature()
@@ -268,6 +360,7 @@ private:
         auto mix = [&] (juce::int64 v) { h = (h ^ v) * 1099511628211LL; };
         const juce::ScopedLock sl (song.lock);
         mix (song.order.size()); mix (song.lpb); mix (song.rowsPerBar()); mix ((juce::int64) (song.bpm * 100.0f)); mix (song.numTracks);
+        mix (song.orderB.size()); for (int pi : song.orderB) mix (pi);
         for (int pi : song.order)
         {
             mix (pi);
@@ -281,7 +374,13 @@ private:
     void recompute()
     {
         const juce::ScopedLock sl (song.lock);
-        slots.clear(); leaders.clear(); leaderNames.clear();
+        slots.clear(); slotsB.clear(); leaders.clear(); leaderNames.clear();
+        for (int pi : song.orderB)
+        {
+            Slot s; s.pat = juce::jlimit (0, (int) song.patterns.size() - 1, pi); s.rows = song.patterns[(size_t) s.pat].numRows;
+            s.sec = s.rows * 60.0 / juce::jmax (1.0f, song.bpm) / juce::jmax (1, song.lpb);
+            slotsB.push_back (std::move (s));
+        }
         const int nt = song.numTracks;
         std::vector<int> lead;
         for (int t = 0; t < nt; ++t) if (! song.tracks[t].joined) lead.push_back (t);
@@ -376,27 +475,48 @@ private:
     void layout()
     {
         const int w = getWidth();
-        rects.clear();
+        rects.clear(); rectsB.clear();
+        addDeck.setVisible (! two()); strip.setVisible (two());
+        addDeck.setBounds (w - 132, 5, 120, 24);
         if (slots.empty()) return;
-        const int x0 = labelW, availW = juce::jmax (100, w - 12 - labelW);
-        double totalSec = 0.0;
-        for (auto& s : slots) totalSec += s.sec;
-        const int minW = 22;
-        double pps = availW / juce::jmax (0.001, totalSec);
-        std::vector<bool> small (slots.size(), false);
-        for (int pass = 0; pass < 3; ++pass)
+        // With two decks both rows have the same scale, so bars stand above each other as far as they can
+        const int availW = juce::jmax (100, w - 12 - labelW), minW = 22;
+        const auto fit = [&] (const std::vector<Slot>& v, std::vector<bool>& small)
         {
-            double reserve = 0.0, rest = 0.0;
-            for (size_t i = 0; i < slots.size(); ++i) { if (slots[i].sec * pps < minW) small[i] = true; if (small[i]) reserve += minW; else rest += slots[i].sec; }
-            pps = rest > 0.0 ? (availW - reserve) / rest : pps;
-        }
-        double x = x0;
-        for (size_t i = 0; i < slots.size(); ++i)
+            double total = 0.0;
+            for (auto& s : v) total += s.sec;
+            double pps = availW / juce::jmax (0.001, total);
+            small.assign (v.size(), false);
+            for (int pass = 0; pass < 3; ++pass)
+            {
+                double reserve = 0.0, rest = 0.0;
+                for (size_t i = 0; i < v.size(); ++i) { if (v[i].sec * pps < minW) small[i] = true; if (small[i]) reserve += minW; else rest += v[i].sec; }
+                pps = rest > 0.0 ? (availW - reserve) / rest : pps;
+            }
+            return pps;
+        };
+        const auto place = [&] (const std::vector<Slot>& v, const std::vector<bool>& small, double pps, int y, std::vector<juce::Rectangle<int>>& out)
         {
-            const double bw = small[i] ? minW : slots[i].sec * pps;
-            rects.push_back ({ (int) std::round (x), blockY, juce::jmax (4, (int) std::round (x + bw) - (int) std::round (x)), blockH });
-            x += bw;
+            double x = labelW;
+            for (size_t i = 0; i < v.size(); ++i)
+            {
+                const double bw = small[i] || v[i].sec * pps < minW ? minW : v[i].sec * pps;
+                out.push_back ({ (int) std::round (x), y, juce::jmax (4, (int) std::round (x + bw) - (int) std::round (x)), blockH });
+                x += bw;
+            }
+        };
+        std::vector<bool> sa, sb;
+        double pps = fit (slots, sa);
+        blockH = two() ? 46 : 54;
+        blockBY = two() ? blockY + blockH + 66 : 0;
+        densityY = two() ? blockBY + blockH + 20 : 128;
+        if (two())
+        {
+            pps = juce::jmin (pps, fit (slotsB, sb));
+            place (slotsB, sb, pps, blockBY, rectsB);
+            strip.setBounds (labelW, blockY + blockH + 20, availW, 34);
         }
+        place (slots, sa, pps, blockY, rects);
         heatY = densityY + densityH + 14;
         heatRowH = (int) juce::jlimit (9, 14, 190 / juce::jmax (1, (int) leaders.size()));
         heatBottom = heatY + (int) leaders.size() * heatRowH;
@@ -454,26 +574,34 @@ private:
         changed();
     }
 
-    void showMenu (int slot)
+    void showMenu (int deck, int slot)
     {
         juce::PopupMenu m;
+        const bool other = two();
+        if (deck == 1) { m.addItem (8, "Deck B goes on from here"); m.addSeparator(); }
         m.addItem (1, "Duplicate this slot (same pattern)");
         m.addItem (2, "Duplicate as a new pattern");
         m.addItem (3, "New variation of this pattern (mutated copy)");
         m.addItem (4, "Rename pattern...");
+        if (onOpenPattern) m.addItem (7, "Edit this pattern in a piano roll");
+        if (other) m.addItem (6, deck == 0 ? "Copy to the end of deck B" : "Copy to the end of deck A");
         m.addSeparator();
-        m.addItem (5, "Remove this slot", song.order.size() > 1);
-        m.showMenuAsync (juce::PopupMenu::Options(), [this, slot, sp = juce::Component::SafePointer<SongMap> (this)] (int r)
+        m.addItem (5, "Remove this slot", list (deck).size() > 1);
+        m.showMenuAsync (juce::PopupMenu::Options(), [this, deck, slot, sp = juce::Component::SafePointer<SongMap> (this)] (int r)
         {
-            if (sp == nullptr || slot >= (int) slots.size()) return;
-            const int pat = slots[(size_t) slot].pat;
+            if (sp == nullptr || slot >= (int) list (deck).size()) return;
+            auto& o = list (deck);
+            const int pat = juce::jlimit (0, (int) song.patterns.size() - 1, o[(size_t) slot]);
             switch (r)
             {
-                case 1: { const juce::ScopedLock sl (song.lock); song.order.insert (song.order.begin() + slot + 1, pat); } break;
-                case 2: { const juce::ScopedLock sl (song.lock); Pattern c = song.patterns[(size_t) pat]; song.patterns.push_back (std::move (c)); song.order.insert (song.order.begin() + slot + 1, (int) song.patterns.size() - 1); } break;
-                case 3: { const int idx = newVariation (pat, 0.3f); const juce::ScopedLock sl (song.lock); song.order.insert (song.order.begin() + slot + 1, idx); } break;
+                case 1: { const juce::ScopedLock sl (song.lock); o.insert (o.begin() + slot + 1, pat); } break;
+                case 2: { const juce::ScopedLock sl (song.lock); Pattern c = song.patterns[(size_t) pat]; song.patterns.push_back (std::move (c)); o.insert (o.begin() + slot + 1, (int) song.patterns.size() - 1); } break;
+                case 3: { const int idx = newVariation (pat, 0.3f); const juce::ScopedLock sl (song.lock); o.insert (o.begin() + slot + 1, idx); } break;
                 case 4: rename (pat); return;
-                case 5: { const juce::ScopedLock sl (song.lock); if (song.order.size() > 1) song.order.erase (song.order.begin() + slot); } break;
+                case 5: { const juce::ScopedLock sl (song.lock); if (o.size() > 1) o.erase (o.begin() + slot); } break;
+                case 6: { const juce::ScopedLock sl (song.lock); list (1 - deck).push_back (pat); } break;
+                case 7: if (onOpenPattern) onOpenPattern (pat); return;
+                case 8: engine.cueDeck (1, slot); return;
                 default: return;
             }
             changed();
@@ -499,7 +627,11 @@ private:
     std::vector<Slot> slots;
     std::vector<int> leaders;
     std::vector<juce::String> leaderNames;
-    std::vector<juce::Rectangle<int>> rects;
+    std::vector<juce::Rectangle<int>> rects, rectsB;
+    std::vector<Slot> slotsB;
+    DeckStrip strip;
+    juce::TextButton addDeck { "Add deck B..." };
+    int downDeck = 0, dropDeck = 0;
     std::vector<Run> runs;
     std::vector<Finding> findings;
     std::vector<std::unique_ptr<juce::TextButton>> buttons;
